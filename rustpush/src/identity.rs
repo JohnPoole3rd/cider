@@ -98,7 +98,7 @@ impl HardwareIdentity {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| {
             format!(
-                "reading hardware identity at {} (create one with `rustpush-bridge init --out {}`)",
+                "reading hardware identity at {} (create one with `cider init --out {}`)",
                 path.display(),
                 path.display()
             )

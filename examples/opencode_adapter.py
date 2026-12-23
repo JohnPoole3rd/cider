@@ -10,7 +10,7 @@ The bridge POSTs each inbound iMessage here; this forwards it to OpenCode
 Run:
     PORT=8080 python3 opencode_adapter.py
 Then set the bridge env:
-    IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
+    CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
 
 Tune via env:
     OPENCODE_CMD      default "opencode"

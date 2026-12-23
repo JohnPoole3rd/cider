@@ -1,5 +1,5 @@
 //! Sidecar runtime configuration — everything is env-driven with sensible
-//! defaults, so a bare `rustpush-bridge run` just works next to
+//! defaults, so a bare `cider run` just works next to
 //! `hardware-identity.json`. The `init` subcommand creates that identity file.
 //!
 //! Apple credentials are deliberately *not* read from env — they are typed at the
@@ -13,7 +13,7 @@ use anyhow::Result;
 
 /// Runtime settings, all from the environment. Every field has a working default,
 /// so the daemon runs even with no env set (you just won't forward until you set
-/// `IMESSAGE_AGENT_WEBHOOK_URL`).
+/// `CIDER_AGENT_WEBHOOK_URL`).
 #[derive(Debug, Clone)]
 pub struct SidecarConfig {
     // -- device / transport ---------------------------------------------------
@@ -53,31 +53,31 @@ impl SidecarConfig {
     /// Build from the environment. Every field has a working default.
     pub fn from_env() -> Result<Self> {
         Ok(Self {
-            hw_identity: env_path("IMESSAGE_HW_IDENTITY", "hardware-identity.json"),
-            anisette_url: env::var("IMESSAGE_ANISETTE_URL").unwrap_or_else(|_| {
+            hw_identity: env_path("CIDER_HW_IDENTITY", "hardware-identity.json"),
+            anisette_url: env::var("CIDER_ANISETTE_URL").unwrap_or_else(|_| {
                 // SideStore's public anisette-v3 server; self-host and override if
                 // you'd rather not depend on a third party. iMessage *content* is
                 // never routed through it — only anisette provisioning material.
                 "https://ani.sidestore.io".to_string()
             }),
-            state_dir: env::var("IMESSAGE_STATE_DIR")
+            state_dir: env::var("CIDER_STATE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| {
                     env::var("HOME")
-                        .map(|h| PathBuf::from(h).join(".local/share/rustpush-bridge"))
+                        .map(|h| PathBuf::from(h).join(".local/share/cider"))
                         .unwrap_or_else(|_| PathBuf::from("./state"))
                 }),
-            device_name: env::var("IMESSAGE_DEVICE_NAME")
-                .unwrap_or_else(|_| "iMessage Bridge".to_string()),
+            device_name: env::var("CIDER_DEVICE_NAME")
+                .unwrap_or_else(|_| "cider".to_string()),
 
-            agent_webhook_url: env::var("IMESSAGE_AGENT_WEBHOOK_URL").unwrap_or_default(),
-            agent_webhook_headers: env::var("IMESSAGE_AGENT_WEBHOOK_HEADERS")
+            agent_webhook_url: env::var("CIDER_AGENT_WEBHOOK_URL").unwrap_or_default(),
+            agent_webhook_headers: env::var("CIDER_AGENT_WEBHOOK_HEADERS")
                 .ok()
                 .and_then(|v| serde_json::from_str(&v).ok())
                 .unwrap_or_default(),
-            agent_timeout_s: env_u64("IMESSAGE_AGENT_TIMEOUT_S", 60),
+            agent_timeout_s: env_u64("CIDER_AGENT_TIMEOUT_S", 60),
 
-            chat_filter: env::var("IMESSAGE_CHAT_FILTER")
+            chat_filter: env::var("CIDER_CHAT_FILTER")
                 .ok()
                 .map(|v| {
                     v.split(',')
@@ -85,10 +85,10 @@ impl SidecarConfig {
                         .collect()
                 })
                 .unwrap_or_default(),
-            group_only: env_bool("IMESSAGE_GROUP_ONLY", true),
-            skip_from_me: env_bool("IMESSAGE_SKIP_FROM_ME", true),
+            group_only: env_bool("CIDER_GROUP_ONLY", true),
+            skip_from_me: env_bool("CIDER_SKIP_FROM_ME", true),
 
-            reconnect_delay_s: env_u64("IMESSAGE_RECONNECT_DELAY_S", 5),
+            reconnect_delay_s: env_u64("CIDER_RECONNECT_DELAY_S", 5),
         })
     }
 }

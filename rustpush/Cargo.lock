@@ -475,6 +475,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cider"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "env_logger",
+ "log",
+ "omnisette",
+ "plist",
+ "rand 0.8.8",
+ "reqwest",
+ "rustpush",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3472,26 +3492,6 @@ dependencies = [
  "x509-cert",
  "xml-rs",
  "zip",
-]
-
-[[package]]
-name = "rustpush-bridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clap",
- "env_logger",
- "log",
- "omnisette",
- "plist",
- "rand 0.8.8",
- "reqwest",
- "rustpush",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
 ]
 
 [[package]]

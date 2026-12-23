@@ -1,14 +1,14 @@
-# rustpush-bridge — the Linux-native iMessage bridge
+# cider — the Linux-native iMessage bridge
 
-This folder holds **the whole bridge**: one Rust program, `rustpush-bridge`, that wraps
+This folder holds **the whole bridge**: one Rust program, `cider`, that wraps
 [rustpush](https://github.com/OpenBubbles/rustpush). rustpush registers your Linux process as an
 Apple device and speaks iMessage directly (APNs + IDS) — no macOS, no VM. It's the "lightest"
 route in [`docs/findings.md`](../docs/findings.md) (option D).
 
 The binary has two commands:
 
-- `rustpush-bridge init` — fabricate a hardware identity JSON and exit (no sign-in).
-- `rustpush-bridge run` *(default)* — sign into a **dedicated Apple ID**, register the device,
+- `cider init` — fabricate a hardware identity JSON and exit (no sign-in).
+- `cider run` *(default)* — sign into a **dedicated Apple ID**, register the device,
   stream inbound group/DM messages, filter them, POST each to your **agent webhook**, and send the
   agent's reply back over iMessage.
 
@@ -38,36 +38,36 @@ in Apple's real FairPlay certs under `vendor/rustpush/certs/fairplay/` if you ha
 
 ```bash
 cd rustpush
-./build.sh                       # -> target/release/rustpush-bridge
+./build.sh                       # -> target/release/cider
 
 # 1. fabricate a device identity (keep it stable — don't regenerate between sign-ins)
-./target/release/rustpush-bridge init --seed mybot --out hardware-identity.json
+./target/release/cider init --seed mybot --out hardware-identity.json
 
 # 2. sign in + run (the FIRST run prompts at the TTY for Apple ID + password + 2FA)
-IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
-IMESSAGE_HW_IDENTITY=hardware-identity.json \
-./target/release/rustpush-bridge run
+CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
+CIDER_HW_IDENTITY=hardware-identity.json \
+./target/release/cider run
 ```
 
 The **first run is interactive** — it reads the Apple ID, password, and (if asked) the 2FA code
-from `/dev/tty` (never env/argv). It persists tokens + IDS identity under `IMESSAGE_STATE_DIR`,
+from `/dev/tty` (never env/argv). It persists tokens + IDS identity under `CIDER_STATE_DIR`,
 so later runs re-register automatically.
 
 ### Settings (all env, working defaults)
 
 | Env | Default | What |
 |---|---|---|
-| `IMESSAGE_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
-| `IMESSAGE_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
-| `IMESSAGE_STATE_DIR` | `~/.local/share/rustpush-bridge` | where tokens / IDS identity / activation persist |
-| `IMESSAGE_DEVICE_NAME` | `iMessage Bridge` | the device name Apple shows |
-| `IMESSAGE_ANISETTE_URL` | `https://ani.sidestore.io` | anisette-v3 endpoint (self-host to avoid a 3rd party) |
-| `IMESSAGE_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
-| `IMESSAGE_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
-| `IMESSAGE_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
-| `IMESSAGE_GROUP_ONLY` | `true` | only reply inside group chats |
-| `IMESSAGE_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
-| `IMESSAGE_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
+| `CIDER_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
+| `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
+| `CIDER_STATE_DIR` | `~/.local/share/cider` | where tokens / IDS identity / activation persist |
+| `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
+| `CIDER_ANISETTE_URL` | `https://ani.sidestore.io` | anisette-v3 endpoint (self-host to avoid a 3rd party) |
+| `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
+| `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
+| `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
+| `CIDER_GROUP_ONLY` | `true` | only reply inside group chats |
+| `CIDER_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
+| `CIDER_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
 
 > **Build note:** `build.sh` vendors rustpush (clone + submodules), generates the FairPlay cert
 > pairs, patches the `ActivationInfo` re-export, and ensures `protoc` is installed before running
@@ -81,7 +81,7 @@ rustpush presents your process as an Apple device, so it needs a plausible, self
 identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** — no Mac required:
 
 ```bash
-./target/release/rustpush-bridge init --seed myproject --out hardware-identity.json
+./target/release/cider init --seed myproject --out hardware-identity.json
 ```
 
 `hardware-identity.example.json` shows the shape. Fields map onto rustpush's `OSConfig` trait
@@ -106,10 +106,10 @@ identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** 
 
 ## From identity to signed-in bot
 
-1. `rustpush-bridge init` → one consistent identity (above).
+1. `cider init` → one consistent identity (above).
 2. Anisette data is derived from it by an anisette-v3 server (default SideStore's; self-host via
-   `IMESSAGE_ANISETTE_URL`).
-3. `rustpush-bridge run` signs in **once** with the dedicated Apple ID (password + 2FA at the TTY)
+   `CIDER_ANISETTE_URL`).
+3. `cider run` signs in **once** with the dedicated Apple ID (password + 2FA at the TTY)
    → GSA login → device activation → IDS registration. It re-registers itself afterward.
 4. Prereq: **Contact Key Verification disabled** on the bot's Apple ID.
 

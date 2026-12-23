@@ -1,4 +1,4 @@
-//! rustpush-bridge — a Linux-native iMessage bridge, fully in Rust.
+//! cider — a Linux-native iMessage bridge, fully in Rust.
 //!
 //! One binary, two commands:
 //!
@@ -14,7 +14,7 @@
 //!   agent.rs     — the webhook client (POST inbound -> agent, reply -> iMessage)
 //!
 //! The first `run` is interactive (Apple ID + password + 2FA at /dev/tty); later
-//! runs reload persisted state from `IMESSAGE_STATE_DIR` and re-register.
+//! runs reload persisted state from `CIDER_STATE_DIR` and re-register.
 
 mod agent;
 mod config;
@@ -37,7 +37,7 @@ use transport::{ImessageTransport, InboundMessage};
 
 #[derive(Parser)]
 #[command(
-    name = "rustpush-bridge",
+    name = "cider",
     version,
     about = "Linux-native iMessage bridge: signs into Apple, forwards group-chat messages to an AI agent webhook"
 )]
@@ -135,7 +135,7 @@ async fn cmd_run() -> Result<()> {
 
     if !agent.enabled() {
         log::warn!(
-            "IMESSAGE_AGENT_WEBHOOK_URL is empty; messages will be received but not forwarded"
+            "CIDER_AGENT_WEBHOOK_URL is empty; messages will be received but not forwarded"
         );
     }
 

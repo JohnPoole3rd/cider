@@ -22,7 +22,7 @@ cd rustpush
 ./build.sh           # vendors rustpush, generates FairPlay certs, cargo build --release
 ```
 
-Produces `rustpush/target/release/rustpush-bridge` — the whole bridge in one binary. (Add
+Produces `rustpush/target/release/cider` — the whole bridge in one binary. (Add
 `--check` to `build.sh` for a fast type-check instead of a full build.)
 
 ## 2. Fabricate a hardware identity
@@ -32,8 +32,8 @@ identity (serial, MLB, UDID, MAC, model). The `init` command generates one from 
 conventions — no Mac required:
 
 ```bash
-./target/release/rustpush-bridge init --seed mybot --out hardware-identity.json
-./target/release/rustpush-bridge init --list-models   # see the model table
+./target/release/cider init --seed mybot --out hardware-identity.json
+./target/release/cider init --list-models   # see the model table
 ```
 
 See [`rustpush/README.md`](../rustpush/README.md) for the field → `OSConfig` mapping. **Keep this
@@ -43,9 +43,9 @@ device" every time.
 ## 3. Sign in + run
 
 ```bash
-IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
-IMESSAGE_HW_IDENTITY=hardware-identity.json \
-./target/release/rustpush-bridge run
+CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
+CIDER_HW_IDENTITY=hardware-identity.json \
+./target/release/cider run
 ```
 
 `run` (the default — you can also omit it) signs the bot into the **dedicated Apple ID** like
@@ -65,17 +65,17 @@ Every setting has a working default; set what you need:
 
 | Env | Default | What |
 |---|---|---|
-| `IMESSAGE_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
-| `IMESSAGE_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
-| `IMESSAGE_STATE_DIR` | `~/.local/share/rustpush-bridge` | tokens / IDS identity / activation persist here |
-| `IMESSAGE_DEVICE_NAME` | `iMessage Bridge` | the device name Apple shows |
-| `IMESSAGE_ANISETTE_URL` | `https://ani.sidestore.io` | anisette-v3 endpoint (self-host to avoid a 3rd party) |
-| `IMESSAGE_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
-| `IMESSAGE_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
-| `IMESSAGE_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
-| `IMESSAGE_GROUP_ONLY` | `true` | only reply inside group chats |
-| `IMESSAGE_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
-| `IMESSAGE_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
+| `CIDER_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
+| `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
+| `CIDER_STATE_DIR` | `~/.local/share/cider` | tokens / IDS identity / activation persist here |
+| `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
+| `CIDER_ANISETTE_URL` | `https://ani.sidestore.io` | anisette-v3 endpoint (self-host to avoid a 3rd party) |
+| `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
+| `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
+| `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
+| `CIDER_GROUP_ONLY` | `true` | only reply inside group chats |
+| `CIDER_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
+| `CIDER_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
 
 ### Run as a service (systemd)
 
@@ -89,9 +89,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=john
-Environment=IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
-Environment=IMESSAGE_HW_IDENTITY=/home/john/imessage-bridge/rustpush/hardware-identity.json
-ExecStart=/home/john/imessage-bridge/rustpush/target/release/rustpush-bridge run
+Environment=CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
+Environment=CIDER_HW_IDENTITY=/home/john/imessage-bridge/rustpush/hardware-identity.json
+ExecStart=/home/john/imessage-bridge/rustpush/target/release/cider run
 Restart=on-failure
 RestartSec=5
 
@@ -109,12 +109,12 @@ journalctl -u imessage-bridge -f
 
 Start an iMessage conversation and add the bot's Apple ID/number + your ~19 people.
 (All-Apple group = up to 32; mixed with Android = 20.) To bridge only that group, set
-`IMESSAGE_CHAT_FILTER` to its chat id (shown in the logs as messages arrive); leave it empty to
+`CIDER_CHAT_FILTER` to its chat id (shown in the logs as messages arrive); leave it empty to
 bridge *all* chats.
 
 ## 5. Wire up the AI agent
 
-The bridge POSTs each inbound message to `IMESSAGE_AGENT_WEBHOOK_URL` and expects a reply.
+The bridge POSTs each inbound message to `CIDER_AGENT_WEBHOOK_URL` and expects a reply.
 Minimal agent endpoint (any framework):
 
 ```python
@@ -132,7 +132,7 @@ def imessage():
 app.run(port=8080)
 ```
 
-Then set `IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage`.
+Then set `CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage`.
 
 > Ready-made adapters for **OpenCode** and **Hermes Agent** live in `examples/` — run one and
 > point the webhook at it. Full contract: [`docs/agent-integration.md`](agent-integration.md).
@@ -145,9 +145,9 @@ Then set `IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage`.
 | Symptom | Fix |
 |---|---|
 | iMessage won't activate | Ensure an SMS-capable number is attached to the Apple ID; retry. Contact Key Verification must be off. |
-| Bridge won't sign in | Check the hardware identity is stable + anisette endpoint is reachable (`IMESSAGE_ANISETTE_URL`). |
-| Messages received but no reply | Set `IMESSAGE_AGENT_WEBHOOK_URL`; check the agent is up and returns `{"text": ...}`. |
-| No inbound messages | Confirm the group includes the bot's Apple ID; check `IMESSAGE_GROUP_ONLY` / `IMESSAGE_CHAT_FILTER`. |
+| Bridge won't sign in | Check the hardware identity is stable + anisette endpoint is reachable (`CIDER_ANISETTE_URL`). |
+| Messages received but no reply | Set `CIDER_AGENT_WEBHOOK_URL`; check the agent is up and returns `{"text": ...}`. |
+| No inbound messages | Confirm the group includes the bot's Apple ID; check `CIDER_GROUP_ONLY` / `CIDER_CHAT_FILTER`. |
 | Replies duplicate | Don't auto-retry uncertain sends; the bridge logs these. |
 | Group has an Android user | Limit is **20** (not 32). Keep the group ≤20 or all-Apple. |
 | Apple changes the protocol | rustpush is private-protocol; watch upstream for updates. The dedicated Apple ID keeps this low-stakes. |

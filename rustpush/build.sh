@@ -101,11 +101,11 @@ fi
 echo "==> cargo build --release"
 cargo build --release
 
-BIN="$(pwd)/target/release/rustpush-bridge"
+BIN="$(pwd)/target/release/cider"
 echo
 echo "Built: $BIN"
 echo
 echo "Next:"
 echo "  1. fabricate a device identity:  $BIN init --seed mybot --out hardware-identity.json"
-echo "  2. sign in + run:                IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \\"
-echo "                                     IMESSAGE_HW_IDENTITY=hardware-identity.json $BIN run"
+echo "  2. sign in + run:                CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \\"
+echo "                                     CIDER_HW_IDENTITY=hardware-identity.json $BIN run"

@@ -1,9 +1,9 @@
-# iMessage Bridge — Linux-native, no Mac/VM, group-chat ready
+# cider — the Linux-native iMessage bridge, no Mac/VM, group-chat ready
 
 A **simple, local** way to run an AI agent (like Claude) over **iMessage group chats** for
 ~20 people, with the agent having **its own Apple ID** — **no Mac, no VM, no macOS**.
 
-It's **one Rust binary**. `rustpush-bridge init` fabricates a device identity; `rustpush-bridge
+It's **one Rust binary**. `cider init` fabricates a device identity; `cider
 run` signs into Apple, forwards every inbound group message to your agent's webhook, and sends
 the agent's reply back over iMessage.
 
@@ -12,7 +12,7 @@ the agent's reply back over iMessage.
 ```
         ┌──────────────────────────── Linux host (your machine) ────────────────────────────┐
         │                                                                                     │
-        │   iMessage group  ◄──────────►  rustpush-bridge  ◄──────────►  your AI agent        │
+        │   iMessage group  ◄──────────►  cider  ◄──────────►  your AI agent        │
         │   (≈20 people)                  (one Rust binary)                (webhook)          │
         │                            init: fabricate a device                   │             │
         │                            run:  sign in, receive, filter,            │             │
@@ -22,14 +22,14 @@ the agent's reply back over iMessage.
         │                                          no Mac, no VM                               │
         └─────────────────────────────────────────────────────────────────────────────────────┘
 
-  20 people in one iMessage group → rustpush-bridge receives it → POSTs to your agent webhook
-  → agent replies {"text": "..."} → rustpush-bridge sends it back over iMessage
+  20 people in one iMessage group → cider receives it → POSTs to your agent webhook
+  → agent replies {"text": "..."} → cider sends it back over iMessage
 ```
 
 **Why rustpush?** Linux can't talk iMessage natively (Apple has no public server API).
 [rustpush](https://github.com/OpenBubbles/rustpush) implements Apple's private protocols
 (APNs, IDS, iMessage), so a plain Linux process can register as an Apple device and send/
-receive — **no macOS, no VM**. `rustpush-bridge` wraps it and adds the agent webhook.
+receive — **no macOS, no VM**. `cider` wraps it and adds the agent webhook.
 
 ## Why this is the "good, simple" choice
 
@@ -45,11 +45,11 @@ receive — **no macOS, no VM**. `rustpush-bridge` wraps it and adds the agent w
 
 ## Quick start (5 steps)
 
-1. **Build** — `cd rustpush && ./build.sh` (vendors rustpush, generates FairPlay certs, compiles `rustpush-bridge`).
-2. **Fabricate a device identity** — `./target/release/rustpush-bridge init --seed mybot` (writes `hardware-identity.json`; **keep it stable**, don't regenerate between sign-ins).
-3. **Sign in + run** — `IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage ./target/release/rustpush-bridge run`. First run prompts at the TTY for a **dedicated Apple ID** + password (+ 2FA); later runs reload persisted state.
+1. **Build** — `cd rustpush && ./build.sh` (vendors rustpush, generates FairPlay certs, compiles `cider`).
+2. **Fabricate a device identity** — `./target/release/cider init --seed mybot` (writes `hardware-identity.json`; **keep it stable**, don't regenerate between sign-ins).
+3. **Sign in + run** — `CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage ./target/release/cider run`. First run prompts at the TTY for a **dedicated Apple ID** + password (+ 2FA); later runs reload persisted state.
 4. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group.
-5. **Wire the agent** — point `IMESSAGE_AGENT_WEBHOOK_URL` at your agent (OpenCode + Hermes examples in `examples/`).
+5. **Wire the agent** — point `CIDER_AGENT_WEBHOOK_URL` at your agent (OpenCode + Hermes examples in `examples/`).
 
 Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md)
 

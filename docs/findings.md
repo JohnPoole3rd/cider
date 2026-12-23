@@ -56,7 +56,7 @@ voice messages, typing indicators, read receipts.
 - **Cons / risks:** private protocol (Apple can change it anytime); **SSPL v1** license (fine for
   self‑hosting); young project (one‑line README, no docs/releases); **Contact Key Verification
   must be disabled**; sign‑in exchanges anisette data with a third‑party server by default
-  (self‑hostable via `IMESSAGE_ANISETTE_URL`).
+  (self‑hostable via `CIDER_ANISETTE_URL`).
 - **Ecosystem:** [jasonlaguidice/imessage](https://github.com/jasonlaguidice/imessage)
   (Rustpush‑Matrix, mautrix bridgev2, Linux‑ready), [boobutler/hermes-rustpush-imessage](https://github.com/boobutler/hermes-rustpush-imessage)
   (Hermes Agent iMessage plugin), OpenBubbles apps (Android/Windows).
@@ -73,7 +73,7 @@ voice messages, typing indicators, read receipts.
      generally works (maintainer guidance), with slightly more risk of odd activation behavior.
 2. **Anisette data.** Device‑fingerprint headers (`X-Apple-I-MD`, `X-Apple-I-MD-M`) for GSA
    login. On Linux these come from a remote anisette‑v3 server (default SideStore's,
-   `https://ani.sidestore.io`; override `IMESSAGE_ANISETTE_URL`; self‑hostable). Your Apple ID,
+   `https://ani.sidestore.io`; override `CIDER_ANISETTE_URL`; self‑hostable). Your Apple ID,
    password, and 2FA never go to that server.
 3. **Interactive sign‑in** (like first‑time Messages setup on a new Mac): Apple ID + password +
    2FA (typed at TTY, never env/argv) → GSA login → IDS + MobileMe delegates → device
@@ -86,7 +86,7 @@ voice messages, typing indicators, read receipts.
 #### Fabricating the hardware identity from public data (no Mac)
 
 You don't need to extract anything from real hardware — Apple validates *plausibility*, not
-authenticity. `rustpush-bridge init` fabricates a consistent set from public format
+authenticity. `cider init` fabricates a consistent set from public format
 conventions (OpenCore `macserial/FORMAT.md` for serial/MLB, The Apple Wiki for the Mac UDID,
 IEEE OUI registry for the MAC, public Mac model lists for model + board ID).
 
@@ -95,7 +95,7 @@ era), and **stable** — `--seed` a set and reuse it across sign-ins; never rege
 them.
 
 ```bash
-rustpush-bridge init --seed myproject --out rustpush/hardware-identity.json
+cider init --seed myproject --out rustpush/hardware-identity.json
 ```
 
 Only the identity is yours to supply; FairPlay keys are bundled in rustpush and anisette/NAC

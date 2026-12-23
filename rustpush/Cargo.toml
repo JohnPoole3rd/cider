@@ -1,14 +1,14 @@
 [package]
-name = "rustpush-bridge"
+name = "cider"
 version = "0.1.0"
 edition = "2021"
 description = "Linux-native iMessage bridge: wraps rustpush, forwards group chats to an AI agent webhook"
 license = "MIT"
 
-# One self-contained binary: `rustpush-bridge init` fabricates a hardware
-# identity; `rustpush-bridge run` (the default) signs in and forwards messages.
+# One self-contained binary: `cider init` fabricates a hardware
+# identity; `cider run` (the default) signs in and forwards messages.
 [[bin]]
-name = "rustpush-bridge"
+name = "cider"
 path = "src/main.rs"
 
 [dependencies]

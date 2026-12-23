@@ -7,7 +7,7 @@ bridge**.
 
 ## The contract
 
-**Bridge → agent** (POST to `IMESSAGE_AGENT_WEBHOOK_URL`):
+**Bridge → agent** (POST to `CIDER_AGENT_WEBHOOK_URL`):
 
 ```json
 {
@@ -30,7 +30,7 @@ bridge**.
 
 The bridge also accepts `reply` or `message` as the key — or a bare JSON string. It sends **one
 reply per inbound message** back over iMessage (to the same `chat_id`). Extra headers (e.g. an
-auth token) can be set via `IMESSAGE_AGENT_WEBHOOK_HEADERS` (a JSON object).
+auth token) can be set via `CIDER_AGENT_WEBHOOK_HEADERS` (a JSON object).
 
 ## Connect OpenCode
 
@@ -44,7 +44,7 @@ Run the adapter, then point the bridge at it:
 
 ```bash
 PORT=8080 python3 examples/opencode_adapter.py
-# bridge env -> IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
+# bridge env -> CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
 ```
 
 Tune the reply with the `PROMPT_TEMPLATE` env var (shape how OpenCode answers in a group
@@ -71,8 +71,8 @@ parsing, reply formatting — is already done.
 ## Run any of them
 
 1. Start an adapter (OpenCode or Hermes) on some port.
-2. Set `IMESSAGE_AGENT_WEBHOOK_URL` to that adapter.
-3. `rustpush-bridge run`.
+2. Set `CIDER_AGENT_WEBHOOK_URL` to that adapter.
+3. `cider run`.
 
 Each inbound group message → adapter → your agent → `{"text": ...}` → back to the group.
 
