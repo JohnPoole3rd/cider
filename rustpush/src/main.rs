@@ -1,63 +1,217 @@
-//! rustpush-bridge — a Linux-native iMessage sidecar.
+//! rustpush-bridge — a Linux-native iMessage bridge, fully in Rust.
 //!
-//! Wraps [rustpush](https://github.com/OpenBubbles/rustpush) (Apple's private
-//! iMessage protocols: APNs, IDS, Messages) and exposes a JSON-lines-over-stdio
-//! contract for `bridge.py`. No Mac, no VM — this one process *is* the Apple
-//! device.
+//! One binary, two commands:
 //!
-//!   config.rs    — runtime settings (env) + the fabricated hardware identity (JSON)
+//!   * `init`  — fabricate a hardware identity JSON and exit (no sign-in).
+//!   * `run`   — (default) sign into Apple, register the device, then forward
+//!              every inbound group message to an AI agent webhook and send the
+//!              agent's reply back over iMessage.
+//!
+//!   config.rs    — runtime settings (env)
+//!   identity.rs  — the fabricated hardware identity + its generator
 //!   os_config.rs — "what device am I?": the OSConfig impl built from that identity
-//!   protocol.rs  — the JSON-lines wire contract with the bridge
 //!   transport.rs — sign-in, device registration, inbound pump, outbound send
+//!   agent.rs     — the webhook client (POST inbound -> agent, reply -> iMessage)
 //!
-//! The first run is interactive (Apple ID + password + 2FA at /dev/tty); later
+//! The first `run` is interactive (Apple ID + password + 2FA at /dev/tty); later
 //! runs reload persisted state from `IMESSAGE_STATE_DIR` and re-register.
 
+mod agent;
 mod config;
+mod identity;
 mod os_config;
-mod protocol;
 mod transport;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use clap::{Parser, Subcommand};
+use tokio::sync::mpsc;
 
-use config::{HardwareIdentity, SidecarConfig};
+use agent::AgentClient;
+use config::SidecarConfig;
+use identity::HardwareIdentity;
 use os_config::MacBotConfig;
-use transport::ImessageTransport;
+use transport::{ImessageTransport, InboundMessage};
+
+#[derive(Parser)]
+#[command(
+    name = "rustpush-bridge",
+    version,
+    about = "Linux-native iMessage bridge: signs into Apple, forwards group-chat messages to an AI agent webhook"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Fabricate a hardware identity JSON and exit (no sign-in)
+    Init {
+        /// Mac model identifier (e.g. MacBookPro16,1); random if omitted
+        #[arg(long)]
+        model: Option<String>,
+        /// Seed for a reproducible identity (int or string)
+        #[arg(long)]
+        seed: Option<String>,
+        /// Write the JSON here (default: hardware-identity.json)
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Print the known model table and exit
+        #[arg(long)]
+        list_models: bool,
+    },
+    /// Run the bridge: sign in, receive messages, forward to the agent webhook
+    /// (this is the default when no subcommand is given)
+    Run,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Logs go to stderr; stdout is reserved for the JSON-lines protocol.
+    // Logs go to stderr; the agent webhook is the only outbound channel.
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .target(env_logger::Target::Stderr)
         .init();
 
-    // 1. Settings + hardware identity -> the device we present to Apple.
+    match Cli::parse().command {
+        Some(Command::Init { model, seed, out, list_models }) => {
+            cmd_init(model, seed, out, list_models)
+        }
+        // No subcommand given -> run (the daemon).
+        Some(Command::Run) | None => cmd_run().await,
+    }
+}
+
+/// `init`: fabricate a hardware identity, print a summary, write the JSON.
+fn cmd_init(
+    model: Option<String>,
+    seed: Option<String>,
+    out: Option<PathBuf>,
+    list_models: bool,
+) -> Result<()> {
+    if list_models {
+        println!("{:<18} {:<6} Board ID / description", "Model identifier", "Year");
+        for (m, board, year, desc) in identity::INTEL_MODELS {
+            println!("{m:<18} {year:<6} {board}  ({desc})");
+        }
+        return Ok(());
+    }
+
+    let id = HardwareIdentity::generate(model.as_deref(), seed.as_deref());
+    let path = out.unwrap_or_else(|| PathBuf::from("hardware-identity.json"));
+    id.to_json_file(&path)?;
+
+    println!("Fabricated Apple hardware identity");
+    println!("  Model (product_type) : {}  ({})", id.product_type, id.model_description);
+    println!("  Board ID             : {}", id.board_id);
+    println!("  Serial               : {}   (12-char, new format)", id.serial);
+    println!("  MLB                  : {}  (17-char, new format)", id.mlb);
+    println!("  UDID                 : {}", id.udid);
+    println!("  MAC (ROM)            : {}   (rom: {})", id.mac, id.mac_rom);
+    println!();
+    println!("Reuse this set across sign-ins; don't regenerate between them.");
+    println!("Wrote JSON -> {}", path.display());
+    Ok(())
+}
+
+/// `run`: the daemon — sign in + register (background, retrying), then forward
+/// inbound messages to the agent webhook and send the replies back.
+async fn cmd_run() -> Result<()> {
     let cfg = SidecarConfig::from_env()?;
     let identity = HardwareIdentity::load(&cfg.hw_identity)?;
     let os_config = MacBotConfig::new(identity, cfg.device_name.clone());
 
-    // 2. Wire the transport: an mpsc channel carries inbound messages from the
-    //    rustpush pump to the protocol server.
-    let (tx, rx) = tokio::sync::mpsc::channel(256);
-    let transport = Arc::new(ImessageTransport::new(cfg, os_config, tx));
+    // Wire the transport: an mpsc channel carries inbound messages from the
+    // rustpush pump to the forwarder below.
+    let (tx, mut rx) = mpsc::channel(256);
+    let transport = Arc::new(ImessageTransport::new(cfg.clone(), os_config, tx));
+    let agent = Arc::new(AgentClient::new(
+        cfg.agent_webhook_url.clone(),
+        cfg.agent_webhook_headers.clone(),
+        cfg.agent_timeout_s,
+    ));
 
-    // 3. Sign-in + device registration run in the *background* so the protocol can
-    //    serve immediately — the bridge's `initialize` shouldn't block on a slow,
-    //    interactive sign-in. First run prompts at /dev/tty; later runs load
-    //    persisted state and re-register automatically.
+    if !agent.enabled() {
+        log::warn!(
+            "IMESSAGE_AGENT_WEBHOOK_URL is empty; messages will be received but not forwarded"
+        );
+    }
+
+    // Connector: sign-in + registration run in the *background*, retrying on
+    // failure so a transient network error doesn't kill the daemon. The forwarder
+    // below simply waits on the channel until the pump starts delivering.
     {
         let t = transport.clone();
+        let delay = cfg.reconnect_delay_s;
         tokio::spawn(async move {
-            if let Err(e) = t.connect().await {
-                log::error!("background sign-in/registration failed: {}", e.message);
+            loop {
+                match t.connect().await {
+                    Ok(()) => {
+                        log::info!("signed in + registered; listening for messages");
+                        break;
+                    }
+                    Err(e) => {
+                        log::error!("sign-in failed: {e:#}; retrying in {delay}s");
+                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    }
+                }
             }
         });
     }
 
-    // 4. Serve the JSON-lines protocol until the bridge closes stdin (then the
-    //    bridge's reconnect loop respawns us).
-    protocol::serve(transport, rx).await?;
+    // Forwarder: consume inbound messages, apply the filters, ask the agent, and
+    // send the reply. Each message is handled in its own task so a slow agent
+    // can't block the stream.
+    loop {
+        match rx.recv().await {
+            Some(m) => {
+                if !should_forward(&cfg, &m) {
+                    continue;
+                }
+                let t = transport.clone();
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    let chat = m
+                        .chat_name
+                        .clone()
+                        .unwrap_or_else(|| format!("chat {}", m.chat_id));
+                    log::info!(
+                        "inbound [{}] {}: {}",
+                        chat,
+                        m.sender.as_deref().unwrap_or("?"),
+                        m.text.as_deref().unwrap_or("").chars().take(80).collect::<String>()
+                    );
+                    if let Some(reply) = agent.reply(&m).await {
+                        match t.send_reply(m.chat_id, reply).await {
+                            Ok(()) => log::info!("replied to {}", chat),
+                            Err(e) => log::error!("send failed: {e:#}"),
+                        }
+                    }
+                });
+            }
+            // All senders dropped (the pump ended); nothing more to forward.
+            None => break,
+        }
+    }
     Ok(())
+}
+
+/// The bridge's filtering policy: skip the bot's own
+/// echo, honor group_only + chat_filter, and ignore non-text messages.
+fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
+    if cfg.skip_from_me && m.is_from_me {
+        return false;
+    }
+    if cfg.group_only && !m.is_group {
+        return false;
+    }
+    if !cfg.chat_filter.is_empty() && !cfg.chat_filter.contains(&m.chat_id) {
+        return false;
+    }
+    match &m.text {
+        Some(t) => !t.trim().is_empty(),
+        None => false,
+    }
 }

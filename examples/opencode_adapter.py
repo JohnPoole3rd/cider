@@ -3,14 +3,14 @@
 OpenCode adapter — put this behind the bridge's webhook.
 
 The bridge POSTs each inbound iMessage here; this forwards it to OpenCode
-(headless) and returns the reply, so bridge.py can send it to the chat.
+(headless) and returns the reply, so the bridge can send it to the chat.
 
     opencode run "<prompt>"     # non-interactive, one-shot
 
 Run:
     PORT=8080 python3 opencode_adapter.py
-Then in bridge/config.json:
-    "agent_webhook_url": "http://localhost:8080/imessage"
+Then set the bridge env:
+    IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
 
 Tune via env:
     OPENCODE_CMD      default "opencode"

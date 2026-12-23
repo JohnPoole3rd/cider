@@ -86,7 +86,7 @@ voice messages, typing indicators, read receipts.
 #### Fabricating the hardware identity from public data (no Mac)
 
 You don't need to extract anything from real hardware — Apple validates *plausibility*, not
-authenticity. `scripts/generate_hw_ids.py` fabricates a consistent set from public format
+authenticity. `rustpush-bridge init` fabricates a consistent set from public format
 conventions (OpenCore `macserial/FORMAT.md` for serial/MLB, The Apple Wiki for the Mac UDID,
 IEEE OUI registry for the MAC, public Mac model lists for model + board ID).
 
@@ -95,8 +95,7 @@ era), and **stable** — `--seed` a set and reuse it across sign-ins; never rege
 them.
 
 ```bash
-python3 scripts/generate_hw_ids.py --seed myproject --format json \
-  --out rustpush/hardware-identity.json
+rustpush-bridge init --seed myproject --out rustpush/hardware-identity.json
 ```
 
 Only the identity is yours to supply; FairPlay keys are bundled in rustpush and anisette/NAC

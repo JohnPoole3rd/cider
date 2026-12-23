@@ -17,8 +17,8 @@ how your Hermes Agent is configured.
 
 Run:
     PORT=8081 HERMES_MODE=cli python3 hermes_adapter.py
-Then in bridge/config.json:
-    "agent_webhook_url": "http://localhost:8081/imessage"
+Then set the bridge env:
+    IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8081/imessage
 """
 import json
 import os

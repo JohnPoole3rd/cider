@@ -2,10 +2,11 @@
 name = "rustpush-bridge"
 version = "0.1.0"
 edition = "2021"
-description = "Linux-native iMessage sidecar: wraps rustpush, speaks JSON-lines over stdio for bridge.py"
+description = "Linux-native iMessage bridge: wraps rustpush, forwards group chats to an AI agent webhook"
 license = "MIT"
 
-# The binary name matches bridge/config.example.json -> "transport_cmd": "rustpush-bridge".
+# One self-contained binary: `rustpush-bridge init` fabricates a hardware
+# identity; `rustpush-bridge run` (the default) signs in and forwards messages.
 [[bin]]
 name = "rustpush-bridge"
 path = "src/main.rs"
@@ -32,6 +33,12 @@ log = "0.4"
 env_logger = "0.10"
 anyhow = "1"
 async-trait = "0.1"
+# CLI (init / run subcommands + --help).
+clap = { version = "4", features = ["derive"] }
+# Agent webhook client (already in the graph via rustpush; declared for direct use).
+reqwest = { version = "0.11", features = ["json", "rustls-tls"] }
+# Seeded hardware-identity generation (already in the graph via rustpush).
+rand = "0.8"
 
 [patch.crates-io]
 # rustpush's own [patch.crates-io] is ignored when it is used as a dependency

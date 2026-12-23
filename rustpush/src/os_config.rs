@@ -12,7 +12,7 @@ use omnisette::LoginClientInfo;
 use plist::{Dictionary, Value};
 use rustpush::{ActivationInfo, DebugMeta, OSConfig, PushError, RegisterMeta};
 
-use crate::config::HardwareIdentity;
+use crate::identity::HardwareIdentity;
 
 /// macOS version knobs. A 2019-era MacBook Pro plausibly runs macOS 14 (Sonoma);
 /// bump these if you impersonate a newer model. They flow into the activation

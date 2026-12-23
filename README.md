@@ -3,53 +3,53 @@
 A **simple, local** way to run an AI agent (like Claude) over **iMessage group chats** for
 ~20 people, with the agent having **its own Apple ID** — **no Mac, no VM, no macOS**.
 
+It's **one Rust binary**. `rustpush-bridge init` fabricates a device identity; `rustpush-bridge
+run` signs into Apple, forwards every inbound group message to your agent's webhook, and sends
+the agent's reply back over iMessage.
+
 ## The idea in one picture
 
 ```
         ┌──────────────────────────── Linux host (your machine) ────────────────────────────┐
         │                                                                                     │
-        │   ┌────────────────────┐   JSON lines (stdio)   ┌──────────────────────────────┐   │
-        │   │  rustpush sidecar  │ ◄───────────────────► │  Apple iMessage servers       │   │
-        │   │  (registered as an │                       │  (APNs + IDS, private proto)  │   │
-        │   │   Apple device)    │                       └──────────────────────────────┘   │
-        │   └─────────┬──────────┘                                                          │
-        │             │ inbound messages                             replies                 │
-        │             ▼                                                                   │
-        │   ┌──────────────┐   HTTP webhook      ┌──────────────┐                          │
-        │   │  bridge.py   │ ──────────────────► │  AI agent    │  (Claude / OpenCode /    │
-        │   │  (this repo) │ ◄────────────────── │  (any model) │   Hermes / your own)     │
-        │   └──────────────┘     {"text": "..."} └──────────────┘                          │
-        │                                                                                     │
+        │   iMessage group  ◄──────────►  rustpush-bridge  ◄──────────►  your AI agent        │
+        │   (≈20 people)                  (one Rust binary)                (webhook)          │
+        │                            init: fabricate a device                   │             │
+        │                            run:  sign in, receive, filter,            │             │
+        │                                  POST to webhook, send reply           │             │
+        │                                          ▲                              │             │
+        │              (Apple APNs + IDS protocols) └──────── {"text": "..."} ────┘             │
+        │                                          no Mac, no VM                               │
         └─────────────────────────────────────────────────────────────────────────────────────┘
 
-  20 people in one iMessage group  →  rustpush sidecar receives it  →  bridge.py forwards to
-  the agent  →  agent replies  →  bridge.py sends back through the sidecar
+  20 people in one iMessage group → rustpush-bridge receives it → POSTs to your agent webhook
+  → agent replies {"text": "..."} → rustpush-bridge sends it back over iMessage
 ```
 
 **Why rustpush?** Linux can't talk iMessage natively (Apple has no public server API).
 [rustpush](https://github.com/OpenBubbles/rustpush) implements Apple's private protocols
 (APNs, IDS, iMessage), so a plain Linux process can register as an Apple device and send/
-receive — **no macOS, no VM**. A tiny **bridge daemon** moves messages between the sidecar
-and your agent.
+receive — **no macOS, no VM**. `rustpush-bridge` wraps it and adds the agent webhook.
 
 ## Why this is the "good, simple" choice
 
 | Requirement | How this meets it |
 |---|---|
 | **No Mac at all** | rustpush speaks Apple's protocols directly from Linux. No Apple hardware, no VM. |
-| **Linux only** | The sidecar, the bridge, and the agent all live on Linux. |
+| **Linux only** | One Rust binary lives on Linux; the agent can be anywhere. |
 | **Runs locally** | Everything is self-hosted on your machine. No SaaS, no per-message fees. |
 | **20-person group chat** | iMessage groups hold **32** (all-Apple) / **20** (mixed). rustpush is group-aware. |
-| **Its own Apple ID** | Sign the sidecar into a **dedicated Apple ID** so the agent is its own identity. |
-| **Connect an AI agent** | The bridge forwards every inbound message to an **agent webhook**. Works with Claude, OpenCode, Hermes, or any model. |
+| **Its own Apple ID** | Sign into a **dedicated Apple ID** so the agent is its own identity. |
+| **Connect an AI agent** | The bridge POSTs every inbound message to an **agent webhook**. Works with Claude, OpenCode, Hermes, or any model. |
+| **Fully Rust** | The bridge is a single binary — `init` + `run`. No Python, no subprocesses to manage. |
 
 ## Quick start (5 steps)
 
-1. **Fabricate a hardware identity** — `python3 scripts/generate_hw_ids.py --seed mybot --out rustpush/hardware-identity.json` (rustpush presents your process as an Apple device; you supply the IDs).
-2. **Build the rustpush sidecar** — `cd rustpush && ./build.sh` (a ready-made Rust program wrapping rustpush; see [`rustpush/README.md`](rustpush/README.md)). Sign it into a **dedicated Apple ID** once.
-3. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group.
-4. **Run the bridge** — copy `bridge/config.example.json` → `config.json`, set `transport_cmd` (your sidecar) + `agent_webhook_url`, then `python3 bridge/bridge.py`.
-5. **Wire the agent** — point the webhook at an agent adapter (OpenCode + Hermes examples in `bridge/agents/`).
+1. **Build** — `cd rustpush && ./build.sh` (vendors rustpush, generates FairPlay certs, compiles `rustpush-bridge`).
+2. **Fabricate a device identity** — `./target/release/rustpush-bridge init --seed mybot` (writes `hardware-identity.json`; **keep it stable**, don't regenerate between sign-ins).
+3. **Sign in + run** — `IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage ./target/release/rustpush-bridge run`. First run prompts at the TTY for a **dedicated Apple ID** + password (+ 2FA); later runs reload persisted state.
+4. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group.
+5. **Wire the agent** — point `IMESSAGE_AGENT_WEBHOOK_URL` at your agent (OpenCode + Hermes examples in `examples/`).
 
 Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md)
 
@@ -61,27 +61,27 @@ imessage-bridge/
 ├── docs/
 │   ├── findings.md            ← research: every option considered (incl. the VM route)
 │   ├── architecture.md        ← the design, data flow, scaling to 20, failure modes
-│   ├── setup-guide.md         ← step-by-step: identity → sidecar → sign-in → group → bridge → agent
+│   ├── setup-guide.md         ← step-by-step: identity → build → sign-in → group → webhook → agent
 │   └── agent-integration.md   ← webhook contract + connecting Hermes / OpenCode
-├── bridge/
-│   ├── bridge.py              ← working daemon (stdlib only, no pip deps)
-│   ├── config.example.json    ← copy to config.json and edit
-│   └── agents/                ← example webhook→agent adapters (OpenCode, Hermes)
-├── rustpush/                  ← the sidecar: ONE Rust program wrapping rustpush
-│   ├── Cargo.toml             ← path deps on the vendored rustpush (remote-anisette-v3)
-│   ├── build.sh               ← install protoc + `cargo build --release`
-│   ├── README.md              ← sidecar guide + identity→OSConfig mapping
-│   ├── hardware-identity.example.json
-│   └── src/                   ← main / config / os_config / protocol / transport
-├── scripts/
-│   └── generate_hw_ids.py     ← fabricate an Apple hardware identity (rustpush)
-└── .gitignore
+├── examples/                  ← optional agent-side webhook receivers (OpenCode, Hermes)
+└── rustpush/                  ← the bridge: ONE Rust program wrapping rustpush
+    ├── Cargo.toml             ← path deps on the vendored rustpush (remote-anisette-v3)
+    ├── build.sh               ← vendor rustpush + generate FairPlay certs + cargo build
+    ├── README.md              ← bridge guide + identity→OSConfig mapping
+    ├── hardware-identity.example.json
+    └── src/
+        ├── main.rs            ← CLI: `init` (fabricate identity) | `run` (the daemon)
+        ├── identity.rs        ← the fabricated hardware identity + its generator
+        ├── config.rs          ← runtime settings (env)
+        ├── os_config.rs       ← the OSConfig impl: "what device am I?"
+        ├── transport.rs       ← sign-in, registration, inbound pump, send
+        └── agent.rs           ← the webhook client (POST inbound → agent, reply → iMessage)
 ```
 
 ## The one trade-off to know
 
 rustpush uses Apple's **private** protocols, so you own a few things a hosted API would hide:
-keeping the **sidecar running and signed in**, and the risk that Apple could change the
+keeping the **bridge running and signed in**, and the risk that Apple could change the
 protocol (the bot's dedicated Apple ID makes this low-stakes — your personal account is never
 at risk). You'll also need **Contact Key Verification disabled** on the bot's Apple ID. Details
 + fixes are in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get

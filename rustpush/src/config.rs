@@ -1,24 +1,23 @@
-//! Sidecar configuration: runtime settings (from the environment) and the
-//! fabricated hardware identity (from JSON).
+//! Sidecar runtime configuration — everything is env-driven with sensible
+//! defaults, so a bare `rustpush-bridge run` just works next to
+//! `hardware-identity.json`. The `init` subcommand creates that identity file.
 //!
-//! The bridge spawns this program and passes settings via `transport_env`, so
-//! everything here is env-driven with sensible defaults. Apple credentials are
-//! deliberately *not* read from env — they are typed at the TTY during the one-time
-//! interactive sign-in (see `transport.rs`).
+//! Apple credentials are deliberately *not* read from env — they are typed at the
+//! TTY during the one-time interactive sign-in (see `transport.rs`).
 
+use std::collections::HashMap;
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
 
-/// Runtime settings, all from the environment (the bridge forwards them via
-/// `transport_env`). Defaults are chosen so a bare `rustpush-bridge` just works
-/// next to `hardware-identity.json`.
+/// Runtime settings, all from the environment. Every field has a working default,
+/// so the daemon runs even with no env set (you just won't forward until you set
+/// `IMESSAGE_AGENT_WEBHOOK_URL`).
 #[derive(Debug, Clone)]
 pub struct SidecarConfig {
-    /// Path to the fabricated hardware identity JSON.
+    // -- device / transport ---------------------------------------------------
+    /// Path to the fabricated hardware identity JSON (made by `init`).
     pub hw_identity: PathBuf,
     /// anisette-v3 endpoint used to derive anisette data from the identity.
     pub anisette_url: String,
@@ -26,84 +25,90 @@ pub struct SidecarConfig {
     pub state_dir: PathBuf,
     /// Display name Apple shows for this device (Messages "this device").
     pub device_name: String,
+
+    // -- agent webhook --------------------------------------------------------
+    /// The agent's webhook URL. Each inbound message is POSTed here; the JSON
+    /// reply (`{"text": ...}` / `{"reply": ...}` / `{"message": ...}` / a bare
+    /// string) is sent back over iMessage. Empty = receive but don't forward.
+    pub agent_webhook_url: String,
+    /// Extra headers added to the webhook POST (e.g. an auth token).
+    pub agent_webhook_headers: HashMap<String, String>,
+    /// How long to wait for the agent to reply before giving up on that message.
+    pub agent_timeout_s: u64,
+
+    // -- filtering ------------------------------------------------------------
+    /// Empty = bridge every chat; otherwise only these integer chat ids.
+    pub chat_filter: Vec<i64>,
+    /// Only reply inside group chats (skip 1:1 DMs).
+    pub group_only: bool,
+    /// Don't react to the bot's own outgoing messages.
+    pub skip_from_me: bool,
+
+    // -- resilience -----------------------------------------------------------
+    /// Seconds to wait before retrying a failed sign-in / registration.
+    pub reconnect_delay_s: u64,
 }
 
 impl SidecarConfig {
-    /// Build from the environment. Every field has a working default, so the
-    /// bridge can spawn the sidecar with an empty `transport_env` and still run.
+    /// Build from the environment. Every field has a working default.
     pub fn from_env() -> Result<Self> {
-        let hw_identity = env::var("IMESSAGE_HW_IDENTITY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("hardware-identity.json"));
-        let anisette_url = env::var("IMESSAGE_ANISETTE_URL").unwrap_or_else(|_| {
-            // SideStore's public anisette-v3 server; self-host and override if you
-            //'d rather not depend on a third party. iMessage *content* is never
-            // routed through it — only anisette provisioning material.
-            "https://ani.sidestore.io".to_string()
-        });
-        let state_dir = env::var("IMESSAGE_STATE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                env::var("HOME")
-                    .map(|h| PathBuf::from(h).join(".local/share/rustpush-bridge"))
-                    .unwrap_or_else(|_| PathBuf::from("./state"))
-            });
-        let device_name = env::var("IMESSAGE_DEVICE_NAME")
-            .unwrap_or_else(|_| "iMessage Bridge".to_string());
-
         Ok(Self {
-            hw_identity,
-            anisette_url,
-            state_dir,
-            device_name,
+            hw_identity: env_path("IMESSAGE_HW_IDENTITY", "hardware-identity.json"),
+            anisette_url: env::var("IMESSAGE_ANISETTE_URL").unwrap_or_else(|_| {
+                // SideStore's public anisette-v3 server; self-host and override if
+                // you'd rather not depend on a third party. iMessage *content* is
+                // never routed through it — only anisette provisioning material.
+                "https://ani.sidestore.io".to_string()
+            }),
+            state_dir: env::var("IMESSAGE_STATE_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    env::var("HOME")
+                        .map(|h| PathBuf::from(h).join(".local/share/rustpush-bridge"))
+                        .unwrap_or_else(|_| PathBuf::from("./state"))
+                }),
+            device_name: env::var("IMESSAGE_DEVICE_NAME")
+                .unwrap_or_else(|_| "iMessage Bridge".to_string()),
+
+            agent_webhook_url: env::var("IMESSAGE_AGENT_WEBHOOK_URL").unwrap_or_default(),
+            agent_webhook_headers: env::var("IMESSAGE_AGENT_WEBHOOK_HEADERS")
+                .ok()
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_default(),
+            agent_timeout_s: env_u64("IMESSAGE_AGENT_TIMEOUT_S", 60),
+
+            chat_filter: env::var("IMESSAGE_CHAT_FILTER")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|s| s.trim().parse::<i64>().ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            group_only: env_bool("IMESSAGE_GROUP_ONLY", true),
+            skip_from_me: env_bool("IMESSAGE_SKIP_FROM_ME", true),
+
+            reconnect_delay_s: env_u64("IMESSAGE_RECONNECT_DELAY_S", 5),
         })
     }
 }
 
-/// The fabricated Apple hardware identity. Generated by
-/// `scripts/generate_hw_ids.py` (see `hardware-identity.example.json`). Keep it
-/// **stable** — reuse the same set across sign-ins; never regenerate between them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HardwareIdentity {
-    /// e.g. "MacBookPro16,1" — goes into activation `product_type` / `product_version`.
-    pub product_type: String,
-    /// Human-readable model, e.g. "MacBook Pro 16-inch (Late 2019)".
-    pub model_description: String,
-    /// Logic-board id, e.g. "Mac-E1008331FDC96864" (activation/recovery plausibility).
-    pub board_id: String,
-    /// Era year (e.g. 2019) — used to keep serial/MLB year-week self-consistent.
-    pub era_year: u32,
-    /// Device serial — `get_serial_number`, activation `serial_number`.
-    pub serial: String,
-    /// Main logic board serial — IDS registration plausibility.
-    pub mlb: String,
-    /// UDID — `get_device_uuid` / `get_udid`, activation `UniqueDeviceID`.
-    pub udid: String,
-    /// MAC address (colon form) — network identity / ROM field.
-    pub mac: String,
-    /// MAC without separators — the "ROM" field Apple uses for network identity.
-    pub mac_rom: String,
+// ------------------------------------------------------------------ env helpers
+
+fn env_path(key: &str, default: &str) -> PathBuf {
+    env::var(key).map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(default))
 }
 
-impl HardwareIdentity {
-    /// Load + parse the identity JSON. Fails loudly if the file is missing or
-    /// malformed, since a wrong identity breaks activation in subtle ways.
-    pub fn load(path: &std::path::Path) -> Result<Self> {
-        let raw = fs::read_to_string(path).with_context(|| {
-            format!(
-                "reading hardware identity at {} (generate one with \
-                 `python3 scripts/generate_hw_ids.py --format json --out {}`)",
-                path.display(),
-                path.display()
-            )
-        })?;
-        let id: HardwareIdentity = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing hardware identity at {}", path.display()))?;
-        Ok(id)
-    }
+fn env_u64(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
 
-    /// Lowercased UDID, as Apple's `X-Client-UDID` header expects it.
-    pub fn udid_lower(&self) -> String {
-        self.udid.to_lowercase()
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(v) => matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Err(_) => default,
     }
 }

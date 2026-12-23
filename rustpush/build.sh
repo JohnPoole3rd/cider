@@ -105,7 +105,7 @@ BIN="$(pwd)/target/release/rustpush-bridge"
 echo
 echo "Built: $BIN"
 echo
-echo "Next: point bridge/config.json at it, e.g."
-echo "  \"transport_cmd\": \"$BIN\""
-echo "and make sure IMESSAGE_HW_IDENTITY points at your hardware-identity.json"
-echo "(via bridge config's transport_env, or the sidecar's default path)."
+echo "Next:"
+echo "  1. fabricate a device identity:  $BIN init --seed mybot --out hardware-identity.json"
+echo "  2. sign in + run:                IMESSAGE_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \\"
+echo "                                     IMESSAGE_HW_IDENTITY=hardware-identity.json $BIN run"

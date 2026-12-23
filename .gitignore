@@ -1,6 +1,6 @@
-# local config + secrets
-bridge/config.json
-rustpush/hardware-identity.json
+# local config + generated files (the committed *.example.* files stay tracked)
+hardware-identity.json
+.env
 *.log
 
 # python

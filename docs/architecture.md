@@ -4,12 +4,12 @@
 
 | Component | Runs on | Job |
 |---|---|---|
-| **rustpush sidecar** | Linux host | Wraps [rustpush](https://github.com/OpenBubbles/rustpush); registers as an Apple device, streams inbound messages, sends replies. Speaks JSON-lines over stdio. |
-| **bridge.py** | Linux host | The brain. Spawns the sidecar, forwards inbound to the agent, sends replies back. Group-aware. |
+| **rustpush-bridge** | Linux host | One Rust binary. `init` fabricates a device identity; `run` signs into Apple, registers the device, streams inbound messages, filters them, POSTs to the agent webhook, and sends replies back. Wraps [rustpush](https://github.com/OpenBubbles/rustpush) (APNs / IDS / iMessage). |
 | **AI agent** | anywhere (usually Linux) | Receives each message as a webhook, decides the reply. Claude / GPT / OpenCode / Hermes / any model. |
 
 > No macOS, no VM — rustpush implements Apple's private protocols (APNs, IDS, iMessage) directly,
-> so a plain Linux process *is* the Apple device.
+> so a plain Linux process *is* the Apple device. The bridge is a **single binary**: no separate
+> daemon, no subprocesses, no second language.
 
 ## Data flow (one group message)
 
@@ -18,47 +18,43 @@
         ▼
 2. Apple's iMessage servers push it to your registered device (APNs + IDS)
         ▼
-3. rustpush sidecar receives it and emits a JSON-lines notification:
-   { "method": "message", "params": { "message": { chat_id, chat_name, is_group,
-     participants, sender, text, is_from_me, ... } } }
-        ▼
-4. bridge.py reads it from the sidecar's stdout, filters:
+3. rustpush-bridge receives + decodes it, assigns a stable chat_id, and filters:
        - skip is_from_me (the bot's own echo)
        - skip chats not in the configured allow-list (if set)
        - optionally group_only
         ▼
-5. bridge.py POSTs to the agent webhook:
+4. rustpush-bridge POSTs to the agent webhook:
    { chat_id, chat_name, is_group, from, text, participants }
         ▼
-6. Agent (Claude/…) generates a reply → returns { "text": "..." }
+5. Agent (Claude/…) generates a reply → returns { "text": "..." }
         ▼
-7. bridge.py sends { "method": "send", "params": { chat_id, text } } to the sidecar
+6. rustpush-bridge sends the reply as an iMessage to the same chat_id
    → reply lands in the group
 ```
 
-## Why a sidecar + stdio contract
+## Why a single binary
 
-rustpush is a Rust *library*, not a daemon — so the bridge spawns a small **sidecar** that wraps
-it and exposes a minimal **JSON-lines-over-stdio** contract (request/response + notifications).
-This keeps the bridge **stdlib-only** and transport-agnostic:
+rustpush is a Rust *library*, not a daemon — so `rustpush-bridge` wraps it into one self-contained
+program. A single process does everything: sign-in, registration, inbound pump, filtering, the
+agent webhook, and replies. No subprocesses, no IPC, no second language to run. Configuration is
+env-driven (no config file to parse), with working defaults.
 
-- `initialize` / `status` — readiness probe.
-- `watch.subscribe` — stream inbound messages (with `watch.overflow` resume if you buffer).
-- `send` — reply to a chat by `chat_id` (groups included).
+The module layout mirrors the responsibilities:
 
-You can implement the sidecar yourself with rustpush, or put a thin shim over an existing
-rustpush-based bridge (Rustpush-Matrix, the Hermes rustpush plugin). The bridge doesn't care
-what's inside — it just speaks the contract.
+- `identity.rs` — the fabricated hardware identity + `generate()` (the `init` command).
+- `os_config.rs` — the `OSConfig` impl: "what device am I?" (built from the identity).
+- `transport.rs` — sign-in, device registration, inbound pump, `send_reply`.
+- `agent.rs` — the webhook client (POST inbound → agent, parse reply).
+- `config.rs` — env settings.
+- `main.rs` — the `init` / `run` CLI + the forwarder loop.
 
 ## Scaling to 20 concurrent people
 
-- **Inbound is a stream, not a queue you manage.** The sidecar emits every new message as it
-  arrives; 20 people talking just means more notifications flowing through the same subscription.
-- **Outbound is serialized** by the sidecar, so concurrent replies can't interleave/corrupt. If
-  the agent is slow, the bridge queues agent calls in a small thread pool without blocking the
-  stream.
-- **Per-message independence:** each group message is handled on its own; no shared state beyond
-  the optional cursor. A burst of 20 messages = 20 independent agent round-trips.
+- **Inbound is a stream, not a queue you manage.** The pump emits every new message as it arrives;
+  20 people talking just means more messages flowing through the same connection.
+- **Each message is handled in its own task**, so a slow agent can't block the stream.
+- **Per-message independence:** each group message is handled on its own; the only shared state is
+  the chat registry (stable `chat_id`s). A burst of 20 messages = 20 independent agent round-trips.
 - **No per-message fees / rate caps** (unlike hosted APIs) — the only limits are your machine and
   iMessage/Apple's general anti-spam behavior. Keep replies human-paced to stay safe.
 
@@ -66,24 +62,22 @@ what's inside — it just speaks the contract.
 
 | Failure | Handling |
 |---|---|
-| Sidecar crashes / restarts | Bridge reconnects the sidecar child and re-subscribes (retry loop). |
-| Sign-in / activation lost | Sidecar re-authenticates; bridge backs off and retries. |
+| Sign-in / registration fails | The connector retries with backoff (`IMESSAGE_RECONNECT_DELAY_S`); the daemon stays up. |
 | Agent webhook timeout/error | Log + skip that reply (don't crash the stream); optionally retry. |
-| Buffer overflow | Resume from `resume_after_rowid` per the sidecar contract. |
 | Send outcome uncertain | Don't auto-retry (would duplicate); log for review. |
 | Apple changes the private protocol | Watch rustpush upstream for updates; the dedicated Apple ID keeps this low-stakes. |
 
 ## Design choices worth knowing
 
-- **Everything on Linux** (sidecar, bridge, agent) keeps the "Linux-only, local" intent — no
-  macOS, no VM, nothing to keep a graphical session alive.
-- **stdlib-only bridge** (`bridge.py` uses just `json`, `subprocess`, `urllib`, `threading`) —
-  no pip install, easy to run anywhere and to audit.
-- **Pluggable transport:** the sidecar contract is minimal, so you can swap implementations
-  (custom rustpush program, or a shim over an existing bridge) without touching the bridge.
+- **One Rust binary** (`init` + `run`) — no Python, no subprocess management, easy to run anywhere
+  and to audit.
+- **Env-driven config** — sensible defaults; set only what you need (`IMESSAGE_AGENT_WEBHOOK_URL`,
+  filters, state dir).
+- **Pluggable agent** — the webhook contract is minimal, so any model/framework can be the brain
+  without touching the bridge.
 - **Dedicated Apple ID** isolates the agent's identity from your personal account.
 - **Group-first but DM-capable:** the bridge filters by `is_group` but can be told to also
-  handle DMs (`group_only: false`).
+  handle DMs (`IMESSAGE_GROUP_ONLY=false`).
 
 ## Alternatives considered
 
