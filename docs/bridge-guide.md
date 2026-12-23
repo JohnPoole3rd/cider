@@ -15,7 +15,7 @@ The binary has two commands:
 ## The program
 
 ```
-rustpush/
+cider/
 ├── Cargo.toml                  # path deps on the vendored rustpush (+ quinn patch)
 ├── build.sh                    # vendor rustpush, generate FairPlay certs, build
 ├── hardware-identity.example.json

@@ -5,9 +5,21 @@ End-to-end: build → hardware identity → sign-in → group chat → webhook �
 ## 0. Prerequisites (Linux host)
 
 - Rust toolchain (rustpush needs **Rust 1.95+**) + the Protocol Buffers compiler (`protoc`).
-- A **dedicated Apple ID** for the bot (eligible for iMessage, with access to its 2FA).
-- An **SMS-capable phone number** to activate iMessage on that Apple ID (cheap prepaid SIM or
-  SMS-capable VoIP). The email can be added as a send/receive address *after* activation.
+- An Apple ID for the bot (eligible for iMessage, with access to its 2FA). A **dedicated** Apple ID
+  is cleanest — it keeps the bot's identity separate from your personal account — but the email and
+  phone behind it can be everyday ones.
+- An **SMS-capable phone number** to activate iMessage on that Apple ID. Your personal mobile works
+  fine (2FA codes land on it); a cheap prepaid SIM or VoIP number is only needed if you want to keep
+  the bot's number fully separate. The email can be added as a send/receive address *after*
+  activation.
+
+> **Will the bot get banned?** Not by the email/number you pick — those don't trigger bans. Bans come
+> from *behavior*: spamming, mass-adding people, or getting reported. For a ~20-person group where the
+> bot replies at a sane rate, risk is low. Two things to keep in mind: (1) the bot's Apple ID **email
+> must be unique** — it can't already be the login of another Apple ID (if your Gmail is your personal
+> Apple ID, use a fresh one or a `+` alias like `you+imessagebot@gmail.com`); (2) the only trade-off of
+> reusing your personal number is *blast radius* — if the bot were ever flagged, the taint could stick
+> to your number's reputation. Rate-limit replies and let the group know it's a bot, and you're fine.
 
 ```bash
 # sanity checks
@@ -22,7 +34,7 @@ cd rustpush
 ./build.sh           # vendors rustpush, generates FairPlay certs, cargo build --release
 ```
 
-Produces `rustpush/target/release/cider` — the whole bridge in one binary. (Add
+Produces `target/release/cider` — the whole bridge in one binary. (Add
 `--check` to `build.sh` for a fast type-check instead of a full build.)
 
 ## 2. Fabricate a hardware identity
@@ -36,7 +48,7 @@ conventions — no Mac required:
 ./target/release/cider init --list-models   # see the model table
 ```
 
-See [`rustpush/README.md`](../rustpush/README.md) for the field → `OSConfig` mapping. **Keep this
+See [`bridge-guide.md`](../bridge-guide.md) for the field → `OSConfig` mapping. **Keep this
 set stable** — reuse it across sign-ins; don't regenerate between them, or Apple sees a "new
 device" every time.
 
@@ -90,8 +102,8 @@ Wants=network-online.target
 Type=simple
 User=john
 Environment=CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
-Environment=CIDER_HW_IDENTITY=/home/john/imessage-bridge/rustpush/hardware-identity.json
-ExecStart=/home/john/imessage-bridge/rustpush/target/release/cider run
+Environment=CIDER_HW_IDENTITY=/home/john/imessage-bridge/hardware-identity.json
+ExecStart=/home/john/imessage-bridge/target/release/cider run
 Restart=on-failure
 RestartSec=5
 

@@ -95,11 +95,11 @@ era), and **stable** — `--seed` a set and reuse it across sign-ins; never rege
 them.
 
 ```bash
-cider init --seed myproject --out rustpush/hardware-identity.json
+cider init --seed myproject --out hardware-identity.json
 ```
 
 Only the identity is yours to supply; FairPlay keys are bundled in rustpush and anisette/NAC
-are derived from it. See [`rustpush/README.md`](../rustpush/README.md) for the
+are derived from it. See [`bridge-guide.md`](../bridge-guide.md) for the
 identity→`OSConfig` mapping.
 
 ### E) Historical note — pure‑Linux via cloud bridges (ruled out)

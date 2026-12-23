@@ -51,7 +51,7 @@ Linux can't talk iMessage natively (Apple has no public server API), so **cider*
 
 ```bash
 # 1. build — vendors rustpush, generates FairPlay certs, compiles the binary
-cd rustpush && ./build.sh
+./build.sh
 
 # 2. fabricate a stable device identity (keep it; don't regenerate between sign-ins)
 ./target/release/cider init --seed mybot
@@ -70,24 +70,23 @@ Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md).
 cider/
 ├── README.md                  ← you are here
 ├── LICENSE                    ← GPL-3.0
+├── Cargo.toml                 ← path deps on the vendored rustpush (remote-anisette-v3)
+├── build.sh                   ← vendor rustpush + generate FairPlay certs + cargo build
+├── hardware-identity.example.json
 ├── docs/
 │   ├── findings.md            ← research: every option considered (incl. the VM route)
 │   ├── architecture.md        ← the design, data flow, scaling to 20, failure modes
 │   ├── setup-guide.md         ← step-by-step: identity → build → sign-in → group → webhook → agent
-│   └── agent-integration.md   ← webhook contract + connecting Hermes / OpenCode
+│   ├── agent-integration.md   ← webhook contract + connecting Hermes / OpenCode
+│   └── bridge-guide.md        ← identity→OSConfig mapping + running the bridge
 ├── examples/                  ← optional agent-side webhook receivers (OpenCode, Hermes)
-└── rustpush/                  ← the bridge: ONE Rust program wrapping rustpush
-    ├── Cargo.toml             ← path deps on the vendored rustpush (remote-anisette-v3)
-    ├── build.sh               ← vendor rustpush + generate FairPlay certs + cargo build
-    ├── README.md              ← bridge guide + identity→OSConfig mapping
-    ├── hardware-identity.example.json
-    └── src/
-        ├── main.rs            ← CLI: `init` (fabricate identity) | `run` (the daemon)
-        ├── identity.rs        ← the fabricated hardware identity + its generator
-        ├── config.rs          ← runtime settings (env)
-        ├── os_config.rs       ← the OSConfig impl: "what device am I?"
-        ├── transport.rs       ← sign-in, registration, inbound pump, send
-        └── agent.rs           ← the webhook client (POST inbound → agent, reply → iMessage)
+└── src/
+    ├── main.rs                ← CLI: `init` (fabricate identity) | `run` (the daemon)
+    ├── identity.rs            ← the fabricated hardware identity + its generator
+    ├── config.rs              ← runtime settings (env)
+    ├── os_config.rs           ← the OSConfig impl: "what device am I?"
+    ├── transport.rs           ← sign-in, registration, inbound pump, send
+    └── agent.rs               ← the webhook client (POST inbound → agent, reply → iMessage)
 ```
 
 ## The one trade-off to know
