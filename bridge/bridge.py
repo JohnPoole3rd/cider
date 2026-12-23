@@ -2,13 +2,14 @@
 """
 imessage-bridge
 ===============
-Linux-hosted daemon that bridges iMessage (via a macOS VM running `imsg`)
-to an AI agent.
+Linux-hosted daemon that bridges iMessage (via a rustpush sidecar — no Mac,
+no VM) to an AI agent.
 
-  * runs `imsg rpc` (JSON-RPC 2.0 over stdio) inside the macOS VM over SSH
+  * spawns a rustpush sidecar (JSON lines over stdio) that speaks Apple's
+    iMessage protocols directly (contract in docs/setup-guide.md)
   * streams inbound messages (group chats + DMs) via watch.subscribe
   * forwards each message to an agent webhook, then sends the agent's reply
-    back through imsg
+    back through the sidecar
   * group-aware: filters by is_group / chat allow-list, skips the bot's own echo
 
 Stdlib only — no pip dependencies.
@@ -20,7 +21,9 @@ Usage:
 
 import json
 import logging
+import os
 import queue
+import shlex
 import signal
 import subprocess
 import threading
@@ -38,9 +41,10 @@ log = logging.getLogger("imessage-bridge")
 
 @dataclass
 class Config:
-    ssh_host: str = "localhost"
-    ssh_port: int = 50922
-    ssh_user: str = "user"
+    # Transport: the rustpush sidecar command (string or list) + extra env passed
+    # to it. The sidecar implements the JSON-lines stdio contract (see docs).
+    transport_cmd: str = "rustpush-bridge"
+    transport_env: dict = field(default_factory=dict)
 
     agent_webhook_url: str = ""
     agent_webhook_headers: dict = field(default_factory=dict)
@@ -68,11 +72,21 @@ class Config:
         return cfg
 
 
-# --------------------------------------------------------------------------- imsg rpc
+# --------------------------------------------------------------------------- sidecar
 
 
-class ImsgRpc:
-    """Minimal JSON-RPC 2.0 client driving `ssh ... imsg rpc`."""
+class SidecarTransport:
+    """JSON-lines client driving a rustpush sidecar over stdio.
+
+    Contract (one JSON object per line, both directions):
+      -> request   {"id": int, "method": str, "params"?: dict}
+      <- response  {"id": int, "result"?: any, "error"?: {"code", "message"}}
+      <- notify    {"method": str, "params"?: dict}          (no "id")
+
+    Methods the sidecar should support: initialize, watch.subscribe, send
+    (+ optional status, chats.list). Notifications: message, watch.overflow.
+    See docs/setup-guide.md for the full contract.
+    """
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -84,16 +98,11 @@ class ImsgRpc:
 
     # -- lifecycle ----------------------------------------------------------
     def start(self):
-        cmd = [
-            "ssh",
-            "-p", str(self.cfg.ssh_port),
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
-            f"{self.cfg.ssh_user}@{self.cfg.ssh_host}",
-            "imsg", "rpc",
-        ]
-        log.info("starting imsg rpc: %s", " ".join(cmd))
+        cmd = self.cfg.transport_cmd
+        if isinstance(cmd, str):
+            cmd = shlex.split(cmd)
+        env = {**os.environ, **(self.cfg.transport_env or {})}
+        log.info("starting rustpush sidecar: %s", " ".join(cmd))
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -101,6 +110,7 @@ class ImsgRpc:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env=env,
         )
         threading.Thread(target=self._reader, daemon=True).start()
 
@@ -127,7 +137,7 @@ class ImsgRpc:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
-                log.debug("non-JSON from imsg: %s", line[:200])
+                log.debug("non-JSON from sidecar: %s", line[:200])
                 continue
             if "id" in msg and ("result" in msg or "error" in msg):
                 q = self._pending.get(msg["id"])
@@ -136,12 +146,12 @@ class ImsgRpc:
             else:
                 # notification (method=message / watch.overflow / ...)
                 self.notifications.put(msg)
-        log.info("imsg rpc stdout closed")
+        log.info("sidecar stdout closed")
 
     # -- request / response ---------------------------------------------------
     def request(self, method: str, params: Optional[dict] = None, timeout: int = 30) -> Any:
         if not self._proc or not self._proc.stdin:
-            raise RuntimeError("imsg rpc not started")
+            raise RuntimeError("sidecar not started")
         with self._lock:
             self._next_id += 1
             rid = self._next_id
@@ -155,16 +165,16 @@ class ImsgRpc:
             self._proc.stdin.flush()
         except BrokenPipeError:
             self._pending.pop(rid, None)
-            raise RuntimeError("imsg rpc stdin broken")
+            raise RuntimeError("sidecar stdin broken")
         try:
             resp = q.get(timeout=timeout)
         except queue.Empty:
             self._pending.pop(rid, None)
-            raise TimeoutError(f"imsg rpc timeout: {method}")
+            raise TimeoutError(f"sidecar timeout: {method}")
         self._pending.pop(rid, None)
         if "error" in resp:
             err = resp["error"]
-            raise RuntimeError(f"imsg rpc error {err.get('code')}: {err.get('message')}")
+            raise RuntimeError(f"sidecar error {err.get('code')}: {err.get('message')}")
         return resp.get("result")
 
 
@@ -228,7 +238,7 @@ class Bridge:
     def run(self):
         log.info("bridge starting")
         while not self._stop.is_set():
-            rpc = ImsgRpc(self.cfg)
+            rpc = SidecarTransport(self.cfg)
             try:
                 rpc.start()
                 self._session(rpc)
@@ -240,16 +250,15 @@ class Bridge:
                 break
             time.sleep(self.cfg.reconnect_delay_s)
 
-    def _session(self, rpc: ImsgRpc):
+    def _session(self, rpc: SidecarTransport):
         session_stop = threading.Event()
 
         rpc.request("initialize")
-        status = rpc.request("status")
-        log.info(
-            "imsg status: version=%s db_ready=%s",
-            status.get("version"),
-            status.get("database", {}).get("ready"),
-        )
+        try:
+            status = rpc.request("status") or {}
+            log.info("sidecar status: %s", status)
+        except Exception as e:  # noqa: BLE001 - status is optional
+            log.debug("status probe failed (optional): %s", e)
 
         # discover chats (useful log + lets you copy a group's chat_id)
         try:
@@ -296,7 +305,7 @@ class Bridge:
         finally:
             session_stop.set()
 
-    def _worker(self, work: "queue.Queue[dict]", rpc: ImsgRpc, session_stop: threading.Event):
+    def _worker(self, work: "queue.Queue[dict]", rpc: SidecarTransport, session_stop: threading.Event):
         while not session_stop.is_set() and not self._stop.is_set():
             try:
                 m = work.get(timeout=1)
@@ -307,7 +316,7 @@ class Bridge:
             except Exception as e:  # noqa: BLE001
                 log.error("handling message failed: %s", e)
 
-    def _handle_message(self, m: dict, rpc: ImsgRpc):
+    def _handle_message(self, m: dict, rpc: SidecarTransport):
         if self.cfg.skip_from_me and m.get("is_from_me"):
             return
         if self.cfg.group_only and not m.get("is_group"):

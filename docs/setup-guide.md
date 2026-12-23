@@ -1,86 +1,85 @@
 # Setup guide
 
-End‑to‑end: VM → Apple ID → imsg → group chat → bridge → agent.
+End-to-end: hardware identity → rustpush sidecar → sign-in → group chat → bridge → agent.
 
 ## 0. Prerequisites (Linux host)
 
-- x86_64 Linux with **KVM** (`grep -e vmx -e svm /proc/cpuinfo`, and `/dev/kvm` exists).
-- Docker + compose plugin.
-- ~20 GB+ free disk (more is better), BIOS virtualization enabled.
+- Rust toolchain (rustpush needs **Rust 1.95+**) + the Protocol Buffers compiler (`protoc`).
 - Python 3.9+ for the bridge (stdlib only — no pip packages).
+- A **dedicated Apple ID** for the bot (eligible for iMessage, with access to its 2FA).
+- An **SMS-capable phone number** to activate iMessage on that Apple ID (cheap prepaid SIM or
+  SMS-capable VoIP). The email can be added as a send/receive address *after* activation.
 
 ```bash
 # sanity checks
-ls -l /dev/kvm                 # should exist
-docker --version
+cargo --version      # Rust 1.95+
+protoc --version     # protobuf compiler
 python3 --version
 ```
 
-## 1. Start the macOS VM
+## 1. Fabricate a hardware identity
+
+rustpush presents your Linux process as an Apple device, so it needs a plausible, self-consistent
+identity (serial, MLB, UDID, MAC, model). Generate one from public format conventions:
 
 ```bash
-cd imessage-bridge
-docker compose -f infra/docker-compose.yml up -d
-# Podman (no Docker): ./scripts/run-podman.sh
-#   or: podman-compose -f infra/docker-compose.yml up -d
+python3 scripts/generate_hw_ids.py --seed mybot --format json \
+  --out rustpush/hardware-identity.json
 ```
 
-This launches **Docker‑OSX** (QEMU/KVM) with macOS. Wait a few minutes for first boot.
+See [`rustpush/README.md`](../rustpush/README.md) for the field → `OSConfig` mapping. **Keep this
+set stable** — reuse it across sign-ins; don't regenerate between them.
 
-- **VNC** (to see the macOS desktop): `localhost:8888`
-- **SSH** (for the bridge + imsg): `localhost:50922`
+## 2. Build & run the rustpush sidecar
 
-> Prefer no Docker? Use [OSX‑KVM](https://github.com/kholia/OSX-KVM) instead — same idea,
-> more manual (QEMU scripts + OpenCore). The rest of this guide is identical.
+rustpush is a Rust *library*, so you need a small program ("sidecar") that wraps it and exposes a
+simple **JSON-lines-over-stdio** contract the bridge can drive. The sidecar:
 
-## 2. Create & sign in with a dedicated Apple ID
+- registers your hardware identity + an Apple ID with Apple's IDS layer,
+- streams inbound messages,
+- sends replies.
 
-1. VNC into `localhost:8888`.
-2. Go to <https://account.apple.com> (or System Settings → Sign in) and **create a new Apple
-   ID** for the bot (e.g. `yourbot.name@icloud.com`). **Don't** use your personal one.
-3. **Plan a phone number for activation.** iMessage activation needs a number that can receive
-   an SMS. Options: a cheap prepaid SIM, or an SMS‑capable VoIP number. The email can be added
-   as a send/receive address *after* activation.
-4. In the VM, open **Messages**, sign in with the new Apple ID, and enable **iMessage**.
-   - Activation can take a few minutes / one retry. A VM needs a valid serial/MLB/MAC —
-     Docker‑OSX generates these automatically (`GENERATE_UNIQUE=true`).
-5. Keep the VM **running and signed in**. Messages.app may be launched on demand by imsg.
+**Sidecar contract** (one JSON object per line, both directions):
 
-## 3. Install imsg inside the VM
-
-From the Linux host:
-
-```bash
-./scripts/install-imsg-in-vm.sh
+```
+→ request   {"id": 1, "method": "initialize"}
+← response  {"id": 1, "result": {...}}
+← notify    {"method": "message", "params": {"message": {...}}}
 ```
 
-That SSHes into the VM and:
-- installs imsg (Homebrew or the signed release binary),
-- reminds you to grant **Full Disk Access** (read `chat.db`) and **Automation → Messages**
-  (send) — do these in the VM's System Settings → Privacy & Security, then reopen Messages.
+Methods the sidecar must support:
+- `initialize` — readiness probe.
+- `watch.subscribe` (params `{}`) — start streaming; the sidecar emits
+  `{"method":"message","params":{"message":{chat_id, chat_name, is_group,
+  participants, sender, text, is_from_me, guid}}}` notifications.
+- `send` (params `{chat_id, text}`) — deliver a reply.
 
-Verify:
+Optional: `status`, `chats.list` (discovery), and a `watch.overflow` notification
+(params `resume_after_rowid`) if you buffer.
 
-```bash
-ssh -p 50922 user@localhost 'imsg --version'
-ssh -p 50922 user@localhost 'imsg chats --limit 5 --json'
-```
+> You can build this yourself with rustpush, or adapt an existing rustpush-based bridge
+> (e.g. [Rustpush-Matrix](https://github.com/jasonlaguidice/imessage) or the
+> [Hermes rustpush iMessage plugin](https://github.com/boobutler/hermes-rustpush-imessage))
+> behind a thin shim that matches the contract above.
 
-## 4. Create the 20‑person group chat
+Set the anisette endpoint via env if you don't want the default remote server:
+`IMESSAGE_ANISETTE_URL=https://your-anisette.example.com` (the bridge passes `transport_env`
+through to the sidecar).
 
-Either:
-- **In Messages (VM):** start a new iMessage conversation, add the bot's Apple ID/number +
-  your ~19 people. (All‑Apple group = up to 32; mixed with Android = 20.)
+## 3. Sign in (once)
 
-Or **via imsg** (once the bot is reachable):
+Sign the sidecar into the **dedicated Apple ID** — like first-time Messages setup on a new Mac:
+Apple ID + password + 2FA (typed at the TTY, never in env/argv) → GSA login → device activation
+→ IDS registration. The sidecar persists tokens and re-registers itself afterward.
 
-```bash
-ssh -p 50922 user@localhost \
-  'imsg chat-create --addresses "+14155551234,+14155551235,..." --name "My Group"'
-```
+> Prereq: **Contact Key Verification disabled** on the bot's Apple ID. Expect a "new device
+> signed in" notification — normal.
 
-Note the group's **`chat_id`** (from `imsg chats --json` → the row with `is_group: true`).
-You'll put it in the bridge config (or leave the filter empty to bridge *all* chats).
+## 4. Create the 20-person group chat
+
+Start an iMessage conversation and add the bot's Apple ID/number + your ~19 people.
+(All-Apple group = up to 32; mixed with Android = 20.) Note the group's **`chat_id`** —
+you'll put it in the bridge config (or leave the filter empty to bridge *all* chats).
 
 ## 5. Configure & run the bridge
 
@@ -88,10 +87,11 @@ You'll put it in the bridge config (or leave the filter empty to bridge *all* ch
 cd bridge
 cp config.example.json config.json
 # edit config.json:
-#   ssh_host / ssh_port / ssh_user  → match the VM (defaults: localhost / 50922 / user)
-#   agent_webhook_url               → where to POST each inbound message
-#   chat_filter                     → [] for all chats, or [42] for just your group
-#   group_only                      → true to only reply in group chats
+#   transport_cmd        → your sidecar command, e.g. "rustpush-bridge" (or a path)
+#   transport_env        → extra env for the sidecar (e.g. IMESSAGE_ANISETTE_URL)
+#   agent_webhook_url    → where to POST each inbound message
+#   chat_filter          → [] for all chats, or [42] for just your group
+#   group_only           → true to only reply in group chats
 ```
 
 Run it (foreground to start):
@@ -100,17 +100,17 @@ Run it (foreground to start):
 python3 bridge.py
 ```
 
-You should see it `initialize`, list chats, subscribe, and start forwarding. Send a test
-message to the group from another phone — the bridge should POST it to your agent webhook and
-send the reply back.
+You should see it `initialize`, subscribe, and start forwarding. Send a test message to the
+group from another phone — the bridge should POST it to your agent webhook and send the reply
+back.
 
 ### Run as a service (systemd)
 
 ```ini
 # /etc/systemd/system/imessage-bridge.service
 [Unit]
-Description=iMessage bridge (Linux -> macOS VM -> AI agent)
-After=network-online.target docker.service
+Description=iMessage bridge (rustpush -> AI agent)
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -153,7 +153,7 @@ app.run(port=8080)
 
 Then set `"agent_webhook_url": "http://localhost:8080/imessage"` in `config.json`.
 
-> Ready‑made adapters for **OpenCode** and **Hermes Agent** live in `bridge/agents/` — run one
+> Ready-made adapters for **OpenCode** and **Hermes Agent** live in `bridge/agents/` — run one
 > and point the webhook at it. Full contract: [`docs/agent-integration.md`](agent-integration.md).
 
 > **Claude specifically:** point the webhook at a small service that calls the Claude API
@@ -163,17 +163,16 @@ Then set `"agent_webhook_url": "http://localhost:8080/imessage"` in `config.json
 
 | Symptom | Fix |
 |---|---|
-| iMessage won't activate in the VM | Needs valid serial/MLB/MAC. Docker‑OSX generates them (`GENERATE_UNIQUE=true`). Retry activation; ensure a SMS‑capable number is attached to the Apple ID. |
-| `imsg chats` empty / no messages | Grant **Full Disk Access** to the terminal/Messages in the VM, then relaunch Messages. |
-| `imsg send` fails | Grant **Automation → Messages** in the VM. Ensure Messages.app can launch (keep VM running). |
-| Bridge can't connect | Check `ssh -p 50922 user@localhost` works; confirm VM is up (`docker ps`). |
-| Replies duplicate | Don't auto‑retry uncertain sends (`may_have_completed`). Bridge logs these. |
-| Group has an Android user | Limit is **20** (not 32). Keep the group ≤20 or all‑Apple. |
-| VM slow | Give it more CPU/RAM in `infra/docker-compose.yml` (`EXTRA='-smp 8'`, memory). |
+| iMessage won't activate | Ensure an SMS-capable number is attached to the Apple ID; retry. Contact Key Verification must be off. |
+| Sidecar won't sign in | Check the hardware identity is stable + anisette endpoint is reachable (`IMESSAGE_ANISETTE_URL`). |
+| Bridge can't start sidecar | Verify `transport_cmd` resolves (on PATH / correct path); check `transport_env`. |
+| No inbound messages | Confirm the sidecar emits `watch.subscribe` notifications in the documented shape. |
+| Replies duplicate | Don't auto-retry uncertain sends; the bridge logs these. |
+| Group has an Android user | Limit is **20** (not 32). Keep the group ≤20 or all-Apple. |
+| Apple changes the protocol | rustpush is private-protocol; watch upstream for updates. The dedicated Apple ID keeps this low-stakes. |
 
 ## Costs
 
-- **$0/mo** for the bridge itself (self‑hosted, stdlib Python, no SaaS).
+- **$0/mo** for the bridge + sidecar (self-hosted, stdlib Python, no SaaS).
 - Optional: a dedicated phone number for the bot's Apple ID (prepaid/VoIP, a few $/mo).
-- Optional: cloud Mac (~$70/mo) if you'd rather not run the VM locally — but that breaks
-  "runs locally," so it's not the default here.
+- Optional: self-hosting an anisette server (if you don't want the default remote one).

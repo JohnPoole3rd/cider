@@ -1,62 +1,57 @@
-# iMessage Bridge — Linux‑hosted, no physical Mac, group‑chat ready
+# iMessage Bridge — Linux-native, no Mac/VM, group-chat ready
 
 A **simple, local** way to run an AI agent (like Claude) over **iMessage group chats** for
-~20 people, with the agent having **its own Apple ID** — and **no Mac hardware required**.
+~20 people, with the agent having **its own Apple ID** — **no Mac, no VM, no macOS**.
 
 ## The idea in one picture
 
 ```
         ┌──────────────────────────── Linux host (your machine) ────────────────────────────┐
         │                                                                                     │
-        │   ┌──────────────┐   SSH (port 50922)   ┌─────────────────────────────────────┐    │
-        │   │  bridge.py   │ ───────────────────► │  macOS VM  (Docker-OSX / QEMU-KVM)  │    │
-        │   │  (this repo) │ ◄─────────────────── │  • signed in w/ DEDICATED Apple ID  │    │
-        │   └──────┬───────┘   imsg rpc (JSON)    │  • Messages.app                     │    │
-        │          │                              │  • imsg CLI (watch / send / rpc)    │    │
-        │          │ HTTP webhook                 └─────────────────────────────────────┘    │
-        │          ▼                                                                         │
-        │   ┌──────────────┐                                                                  │
-        │   │  AI agent    │  (Claude / any model)  — decides the reply                       │
-        │   └──────────────┘                                                                  │
+        │   ┌────────────────────┐   JSON lines (stdio)   ┌──────────────────────────────┐   │
+        │   │  rustpush sidecar  │ ◄───────────────────► │  Apple iMessage servers       │   │
+        │   │  (registered as an │                       │  (APNs + IDS, private proto)  │   │
+        │   │   Apple device)    │                       └──────────────────────────────┘   │
+        │   └─────────┬──────────┘                                                          │
+        │             │ inbound messages                             replies                 │
+        │             ▼                                                                   │
+        │   ┌──────────────┐   HTTP webhook      ┌──────────────┐                          │
+        │   │  bridge.py   │ ──────────────────► │  AI agent    │  (Claude / OpenCode /    │
+        │   │  (this repo) │ ◄────────────────── │  (any model) │   Hermes / your own)     │
+        │   └──────────────┘     {"text": "..."} └──────────────┘                          │
+        │                                                                                     │
         └─────────────────────────────────────────────────────────────────────────────────────┘
 
-  20 people in one iMessage group  →  message lands in chat.db  →  imsg streams it  →
-  bridge.py forwards to the agent  →  agent replies  →  bridge.py sends back via imsg
+  20 people in one iMessage group  →  rustpush sidecar receives it  →  bridge.py forwards to
+  the agent  →  agent replies  →  bridge.py sends back through the sidecar
 ```
 
-**Why a VM?** Linux cannot talk iMessage natively (Apple has no public server API). The
-lightweight, fully‑local answer is a **macOS VM on your Linux box** running **imsg**, with a
-tiny **bridge daemon on Linux** that moves messages between iMessage and your agent.
+**Why rustpush?** Linux can't talk iMessage natively (Apple has no public server API).
+[rustpush](https://github.com/OpenBubbles/rustpush) implements Apple's private protocols
+(APNs, IDS, iMessage), so a plain Linux process can register as an Apple device and send/
+receive — **no macOS, no VM**. A tiny **bridge daemon** moves messages between the sidecar
+and your agent.
 
 ## Why this is the "good, simple" choice
 
 | Requirement | How this meets it |
 |---|---|
-| **No Mac at all** | macOS runs as a VM (Docker‑OSX) on your existing Linux server. No Apple hardware. |
-| **Linux only** | The host, the bridge, and the agent all live on Linux. The VM is just the iMessage transport. |
-| **Runs locally** | Everything is self‑hosted on your machine. No SaaS, no per‑message fees. |
-| **20‑person group chat** | iMessage groups hold **32** (all‑Apple) / **20** (mixed). imsg is group‑aware (`is_group`, `participants`, `--chat-id` sends). |
-| **Its own Apple ID** | Sign the VM into a **dedicated Apple ID** so the agent is its own identity and your personal account is never at risk. |
-| **Connect an AI agent** | The bridge forwards every inbound message to an **agent webhook** and sends the reply back. Works with Claude, GPT, or any model. |
+| **No Mac at all** | rustpush speaks Apple's protocols directly from Linux. No Apple hardware, no VM. |
+| **Linux only** | The sidecar, the bridge, and the agent all live on Linux. |
+| **Runs locally** | Everything is self-hosted on your machine. No SaaS, no per-message fees. |
+| **20-person group chat** | iMessage groups hold **32** (all-Apple) / **20** (mixed). rustpush is group-aware. |
+| **Its own Apple ID** | Sign the sidecar into a **dedicated Apple ID** so the agent is its own identity. |
+| **Connect an AI agent** | The bridge forwards every inbound message to an **agent webhook**. Works with Claude, OpenCode, Hermes, or any model. |
 
 ## Quick start (5 steps)
 
-1. **Start the macOS VM** — `./scripts/setup-vm.sh` (Docker/compose) **or** `./scripts/run-podman.sh` (Podman, no Docker)
-2. **Sign in** — VNC into the VM, create/sign in with a **dedicated Apple ID**, enable iMessage in Messages.
-3. **Install imsg in the VM** — `scripts/install-imsg-in-vm.sh` (grants Full Disk Access + Automation).
-4. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group (or `imsg chat-create`).
-5. **Run the bridge** — copy `bridge/config.example.json` → `config.json`, point `agent_webhook_url` at an agent adapter (OpenCode + Hermes examples in `bridge/agents/`), then `python3 bridge/bridge.py`.
+1. **Fabricate a hardware identity** — `python3 scripts/generate_hw_ids.py --seed mybot --out rustpush/hardware-identity.json` (rustpush presents your process as an Apple device; you supply the IDs).
+2. **Build/run the rustpush sidecar** — a small program wrapping rustpush that exposes the JSON-lines stdio contract (see [`docs/setup-guide.md`](docs/setup-guide.md)). Sign it into a **dedicated Apple ID** once.
+3. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group.
+4. **Run the bridge** — copy `bridge/config.example.json` → `config.json`, set `transport_cmd` (your sidecar) + `agent_webhook_url`, then `python3 bridge/bridge.py`.
+5. **Wire the agent** — point the webhook at an agent adapter (OpenCode + Hermes examples in `bridge/agents/`).
 
 Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md)
-
-## Lighter alternative: rustpush (no VM)
-
-If you'd rather skip the VM entirely, the repo also documents a **Linux-native** path using
-[rustpush](https://github.com/OpenBubbles/rustpush) — it registers your process as an Apple
-device and speaks iMessage directly. Fabricate the required hardware identity from public data
-with `scripts/generate_hw_ids.py` (see [`rustpush/README.md`](rustpush/README.md)). Trade-off:
-private-protocol risk + Contact Key Verification must be off, but no macOS and a much smaller
-footprint. Full comparison in [`docs/findings.md`](docs/findings.md).
 
 ## What's in this folder
 
@@ -64,38 +59,31 @@ footprint. Full comparison in [`docs/findings.md`](docs/findings.md).
 imessage-bridge/
 ├── README.md                  ← you are here
 ├── docs/
-│   ├── findings.md            ← research: every option considered + why this won
+│   ├── findings.md            ← research: every option considered (incl. the VM route)
 │   ├── architecture.md        ← the design, data flow, scaling to 20, failure modes
-│   ├── setup-guide.md         ← step‑by‑step: VM → Apple ID → imsg → bridge → agent
-│   ├── vm-tuning.md           ← making the VM lighter (resources, services, headless)
+│   ├── setup-guide.md         ← step-by-step: identity → sidecar → sign-in → group → bridge → agent
 │   └── agent-integration.md   ← webhook contract + connecting Hermes / OpenCode
-├── infra/
-│   ├── docker-compose.yml     ← macOS VM (Docker-OSX)
-│   └── .env.example
 ├── bridge/
 │   ├── bridge.py              ← working daemon (stdlib only, no pip deps)
 │   ├── config.example.json    ← copy to config.json and edit
 │   └── agents/                ← example webhook→agent adapters (OpenCode, Hermes)
 ├── rustpush/
-│   ├── README.md              ← Linux-native (no VM) path + identity→OSConfig mapping
+│   ├── README.md              ← rustpush path + identity→OSConfig mapping
 │   └── hardware-identity.example.json
 ├── scripts/
-│   ├── setup-vm.sh            ← bootstrap the VM (Docker/compose)
-│   ├── run-podman.sh          ← bootstrap the VM with Podman (no Docker)
-│   ├── install-imsg-in-vm.sh  ← install imsg inside the VM over SSH
 │   └── generate_hw_ids.py     ← fabricate an Apple hardware identity (rustpush)
 └── .gitignore
 ```
 
-## The one trade‑off to know
+## The one trade-off to know
 
-You're running macOS in a VM, so you own a few things a hosted API would hide:
-keeping the VM **running and signed in**, and occasional **iMessage activation** hiccups
-(a VM needs a valid serial/MLB/MAC — Docker‑OSX generates these for you). Details + fixes
-are in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get
-**zero running costs**, **full control**, and **your own Apple ID**.
+rustpush uses Apple's **private** protocols, so you own a few things a hosted API would hide:
+keeping the **sidecar running and signed in**, and the risk that Apple could change the
+protocol (the bot's dedicated Apple ID makes this low-stakes — your personal account is never
+at risk). You'll also need **Contact Key Verification disabled** on the bot's Apple ID. Details
++ fixes are in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get
+**zero running costs**, **full control**, **no Mac/VM**, and **your own Apple ID**.
 
-> Prefer zero VM maintenance and don't mind a monthly fee? A hosted iMessage API
-> (Sendblue, Blooio, Claw Messenger) also does group chats — but it's cloud‑dependent and
-> the "own Apple ID" story is weaker. See [`docs/findings.md`](docs/findings.md) for the
-> full comparison.
+> Prefer a battle-tested transport and don't mind running a VM? A **macOS VM + imsg** route is
+> also documented in [`docs/findings.md`](docs/findings.md) — same webhook contract, heavier
+> footprint. Hosted APIs (Sendblue, Blooio, Claw) are the zero-ops alternative.

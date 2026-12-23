@@ -1,7 +1,6 @@
 {
-  "ssh_host": "localhost",
-  "ssh_port": 50922,
-  "ssh_user": "user",
+  "transport_cmd": "rustpush-bridge",
+  "transport_env": {},
 
   "agent_webhook_url": "http://localhost:8080/imessage",
   "agent_webhook_headers": {},
