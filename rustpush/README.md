@@ -19,8 +19,8 @@ A single Cargo binary, `rustpush-bridge`, that:
 
 ```
 rustpush/
-├── Cargo.toml                  # git pin on rustpush (remote-anisette-v3)
-├── build.sh                    # installs protoc if needed, then `cargo build --release`
+├── Cargo.toml                  # path deps on the vendored rustpush (+ quinn patch)
+├── build.sh                    # vendor rustpush, generate FairPlay certs, build
 ├── hardware-identity.example.json
 └── src/
     ├── main.rs                 # entry: config -> OSConfig -> connect -> serve protocol
@@ -29,6 +29,13 @@ rustpush/
     ├── protocol.rs             # JSON-lines wire contract with the bridge
     └── transport.rs            # sign-in, registration, inbound pump, send
 ```
+
+`build.sh` also creates `vendor/rustpush/` (gitignored): a shallow clone of
+rustpush + submodules. It's vendored — not a plain git dep — because upstream
+never committed the FairPlay certs that `activation.rs` `include_bytes!()`s
+(the script generates 10 plausible self-signed pairs) and keeps `ActivationInfo`
+in a private module (the script adds a one-line re-export). Swap in Apple's real
+FairPlay certs under `vendor/rustpush/certs/fairplay/` if you have them.
 
 ### Build & run
 
@@ -62,9 +69,11 @@ persists tokens + IDS identity under `IMESSAGE_STATE_DIR`, so later runs re-regi
 | `IMESSAGE_STATE_DIR` | `~/.local/share/rustpush-bridge` | where tokens / IDS identity / activation persist |
 | `IMESSAGE_DEVICE_NAME` | `iMessage Bridge` | the device name Apple shows |
 
-> **Build note:** rustpush needs the Protocol Buffers compiler (`protoc`); `build.sh` installs it
-> if missing. rustpush has no stable API — the call sites marked `// verify:` in
-> `src/transport.rs` are the ones to confirm against the git pin in `Cargo.toml`.
+> **Build note:** `build.sh` vendors rustpush (clone + submodules), generates the FairPlay
+> cert pairs, patches the `ActivationInfo` re-export, and ensures `protoc` is installed before
+> running `cargo build --release`. rustpush has no stable API — the pinned revision is recorded
+> in `vendor/RUSTPUSH_REV`; re-check the sign-in/pump call sites in `src/transport.rs` when you
+> bump it.
 
 ## Hardware identity
 

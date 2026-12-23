@@ -12,9 +12,16 @@ path = "src/main.rs"
 
 [dependencies]
 # rustpush implements Apple's private iMessage protocols (APNs, IDS, Messages).
-# `remote-anisette-v3` points anisette at a v3 server (default SideStore's), which is
-# the Linux-friendly path — no closed-source NAC emulator / macOS validation data.
-rustpush = { git = "https://github.com/OpenBubbles/rustpush.git", default-features = false, features = ["remote-anisette-v3"] }
+# It is *vendored* by build.sh (shallow clone into vendor/rustpush + submodules),
+# because upstream (a) never committed the FairPlay certs that activation.rs
+# include_bytes!()s — build.sh generates them — and (b) keeps ActivationInfo
+# (needed to implement OSConfig) in a private module — build.sh adds a one-line
+# re-export. `remote-anisette-v3` is the Linux-friendly anisette path: no
+# closed-source NAC emulator / macOS validation data.
+rustpush = { path = "vendor/rustpush", default-features = false, features = ["remote-anisette-v3"] }
+# Direct access to the anisette client + LoginClientInfo for sign-in (the same
+# crate rustpush uses, so features unify — no duplicate types).
+omnisette = { path = "vendor/rustpush/third_party/apple-private-apis/omnisette", features = ["remote-anisette-v3"] }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +32,13 @@ log = "0.4"
 env_logger = "0.10"
 anyhow = "1"
 async-trait = "0.1"
+
+[patch.crates-io]
+# rustpush's own [patch.crates-io] is ignored when it is used as a dependency
+# (patches only apply from the workspace root), so h3-quinn would otherwise pull
+# a *different* quinn from crates.io than the vendored fork rustpush uses — two
+# incompatible Connection types. Point crates.io's quinn at the vendored fork.
+quinn = { path = "vendor/rustpush/third_party/quinn/quinn" }
 
 [profile.release]
 lto = "thin"

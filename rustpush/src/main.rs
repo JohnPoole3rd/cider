@@ -18,6 +18,8 @@ mod os_config;
 mod protocol;
 mod transport;
 
+use std::sync::Arc;
+
 use anyhow::Result;
 
 use config::{HardwareIdentity, SidecarConfig};
@@ -39,14 +41,20 @@ async fn main() -> Result<()> {
     // 2. Wire the transport: an mpsc channel carries inbound messages from the
     //    rustpush pump to the protocol server.
     let (tx, rx) = tokio::sync::mpsc::channel(256);
-    let transport = ImessageTransport::new(cfg, os_config, tx);
+    let transport = Arc::new(ImessageTransport::new(cfg, os_config, tx));
 
-    // 3. One-time interactive sign-in + device registration. Persists state so
-    //    subsequent runs skip the prompts (and re-register automatically).
-    transport
-        .connect()
-        .await
-        .map_err(|e| anyhow::anyhow!("connect failed: {}", e.message))?;
+    // 3. Sign-in + device registration run in the *background* so the protocol can
+    //    serve immediately — the bridge's `initialize` shouldn't block on a slow,
+    //    interactive sign-in. First run prompts at /dev/tty; later runs load
+    //    persisted state and re-register automatically.
+    {
+        let t = transport.clone();
+        tokio::spawn(async move {
+            if let Err(e) = t.connect().await {
+                log::error!("background sign-in/registration failed: {}", e.message);
+            }
+        });
+    }
 
     // 4. Serve the JSON-lines protocol until the bridge closes stdin (then the
     //    bridge's reconnect loop respawns us).

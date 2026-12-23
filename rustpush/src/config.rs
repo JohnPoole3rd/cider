@@ -6,7 +6,6 @@
 //! deliberately *not* read from env — they are typed at the TTY during the one-time
 //! interactive sign-in (see `transport.rs`).
 
-use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -106,16 +105,5 @@ impl HardwareIdentity {
     /// Lowercased UDID, as Apple's `X-Client-UDID` header expects it.
     pub fn udid_lower(&self) -> String {
         self.udid.to_lowercase()
-    }
-
-    /// A small map of identity-derived fields, handy for the MME client-info blob.
-    pub fn as_map(&self) -> HashMap<String, String> {
-        let mut m = HashMap::new();
-        m.insert("product_type".into(), self.product_type.clone());
-        m.insert("serial".into(), self.serial.clone());
-        m.insert("mlb".into(), self.mlb.clone());
-        m.insert("board_id".into(), self.board_id.clone());
-        m.insert("mac_rom".into(), self.mac_rom.clone());
-        m
     }
 }

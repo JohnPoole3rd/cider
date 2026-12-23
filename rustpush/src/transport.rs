@@ -5,34 +5,37 @@
 //!
 //!   1. read Apple ID + password (+ 2FA if asked) from **/dev/tty** — never stdin,
 //!      which the bridge owns for the JSON-lines protocol, and never env/argv;
-//!   2. GSA sign-in -> IDS/MME delegate tokens (`accept_terms`);
+//!   2. GSA sign-in (`AppleAccount::login`) -> IDS/MME delegate tokens
+//!      (`request_update_account` + `accept_terms`);
 //!   3. authenticate the IDS user from the delegate token (`authenticate_apple`);
-//!   4. device activation (APNs cert) + push connection + IDS registration;
-//!   5. build the `IMClient` (handles inbound + outbound);
-//!   6. pump inbound push -> `IMClient::handle` -> `InboundMessage` -> channel;
-//!   7. `send` builds a `MessageInst` and hands it to `IMClient::send`.
+//!   4. generate the IDS identity + open the push connection — device activation
+//!      (APNs cert via FairPlay) and IDS registration happen *inside*
+//!      `APSConnectionResource` / `IMClient`, we just supply identity + OS config;
+//!   5. pump inbound push -> `IMClient::handle` -> `InboundMessage` -> channel;
+//!   6. `send` builds a `MessageInst` and hands it to `IMClient::send`.
 //!
 //! State (tokens, IDS identity, activation) is persisted under `state_dir` so
 //! only the *first* run is interactive; later runs reload and re-register.
 //!
-//! NOTE: rustpush has no stable API and pins its own sub-revisions. The call
-//! sites marked `// verify:` are the ones to confirm against the revision you
-//! build (see Cargo.toml's git pin). The architecture around them is solid.
+//! Signatures verified against the vendored rustpush revision (see
+//! `vendor/RUSTPUSH_REV`); rustpush has no stable API, so re-check them when you
+//! bump the vendor pin.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use log::info;
+use omnisette::{AnisetteClient, DefaultAnisetteProvider};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use rustpush::{
-    authenticate_apple, request_update_account, ConversationData, IMClient, LoginDelegate,
-    Message, MessageInst, NormalMessage,
+    authenticate_apple, request_update_account, ConversationData, IDSNGMIdentity, IMClient,
+    LoginDelegate, Message, MessageInst, MessagePart, MessageType, NormalMessage,
 };
 
-use crate::config::{HardwareIdentity, SidecarConfig};
+use crate::config::SidecarConfig;
 use crate::os_config::MacBotConfig;
 use crate::protocol::{ChatInfo, Handler, InboundMessage, SidecarError};
 
@@ -132,6 +135,24 @@ fn read_tty_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
+/// Read a line with terminal echo **off** (for passwords). `stty` is POSIX and
+/// present on every Linux/macOS terminal.
+fn read_tty_secret(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    let stty = |arg: &str| -> std::io::Result<()> {
+        let tty = std::fs::File::options().read(true).write(true).open("/dev/tty")?;
+        std::process::Command::new("stty").arg(arg).stdin(tty).status()?;
+        Ok(())
+    };
+    stty("-echo")?;
+    let result = read_tty_line(prompt);
+    stty("echo")?;
+    // newline after the hidden input, written to the tty (stdout is the protocol!)
+    let mut tty = std::fs::File::options().write(true).open("/dev/tty")?;
+    let _ = writeln!(tty);
+    result
+}
+
 // ------------------------------------------------------------------ transport
 
 pub struct ImessageTransport {
@@ -166,23 +187,35 @@ impl ImessageTransport {
         std::fs::create_dir_all(&self.cfg.state_dir)
             .map_err(|e| SidecarError::internal(format!("state dir: {e}")))?;
 
-        // --- 1. Apple account (interactive on first run) ---------------------
-        // verify: AppleAccount / anisette provider construction against the pinned
-        // icloud-auth revision. The anisette endpoint is cfg.anisette_url
-        // (IMESSAGE_ANISETTE_URL); default_provider() targets the v3 default.
+        // --- 1. Interactive sign-in: Apple ID + password (+ 2FA) at /dev/tty ----
         let apple_id = read_tty_line("Apple ID (email or phone): ")
             .map_err(|e| SidecarError::internal(format!("tty: {e}")))?;
-        let password = read_tty_line("Password (not echoed): ")
+        let password = read_tty_secret("Password: ")
             .map_err(|e| SidecarError::internal(format!("tty: {e}")))?;
 
-        let anisette = rustpush::default_provider()
-            .map_err(|e| SidecarError::internal(format!("anisette provider: {e}")))?;
-        // verify: exact AppleAccount::new signature (email, password, anisette, os_config).
-        let account = rustpush::AppleAccount::new(apple_id, password, anisette, self.os_config.clone())
-            .map_err(|e| SidecarError::internal(format!("apple account: {e}")))?;
+        // --- 2. GSA sign-in -> IDS/MME delegate tokens --------------------------
+        // Remote anisette-v3 provider (derives anisette data from our identity via
+        // cfg.anisette_url), persisting its cache under state_dir. The login
+        // closures feed credentials to the sign-in flow — 2FA, if Apple asks, is
+        // read from /dev/tty here (never env/argv).
+        let login_info = self.os_config.login_client_info();
+        let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(
+            DefaultAnisetteProvider::new(
+                self.cfg.anisette_url.clone(),
+                login_info.clone(),
+                self.cfg.state_dir.join("anisette"),
+            ),
+        )));
+        let account = rustpush::AppleAccount::login(
+            move || (apple_id.clone(), password.clone().into_bytes()),
+            move || read_tty_line("2FA code: ").unwrap_or_default(),
+            login_info,
+            anisette,
+        )
+        .await
+        .map_err(|e| SidecarError::internal(format!("apple account: {e}")))?;
 
-        // --- 2. GSA sign-in -> IDS/MME delegate tokens -----------------------
-        // (Handles first-run terms acceptance; 2FA, if required, is prompted here.)
+        // --- 3. IDS/MME delegate tokens + authenticate the IDS user -------------
         let (_, finish) = request_update_account(&account, &*self.os_config)
             .await
             .map_err(|e| SidecarError::internal(format!("update account: {e}")))?;
@@ -195,7 +228,6 @@ impl ImessageTransport {
             .await
             .map_err(|e| SidecarError::internal(format!("accept terms: {e}")))?;
 
-        // --- 3. Authenticate the IDS user from the delegate token ------------
         let ids_delegate = delegates
             .ids
             .ok_or_else(|| SidecarError::internal("no IDS delegate in sign-in response"))?;
@@ -204,35 +236,32 @@ impl ImessageTransport {
             .map_err(|e| SidecarError::internal(format!("authenticate_apple: {e}")))?;
 
         // Remember the bot's own handle so outbound messages have a `sender`.
-        // (The GSA email / registered phone; adjust to the persisted identity.)
         self.my_handles.lock().unwrap().push(ids_user.user_id.clone());
 
-        // --- 4..6. Activation + push + IDS registration + IMClient ------------
-        // verify: these three steps against the pinned rustpush revision. The
-        // shapes below match the re-exported API (activate/APSConnection/register/
-        // IMClient::new); the exact argument lists may differ slightly.
-        let apns_cert = rustpush::activation::activate(&*self.os_config)
-            .await
-            .map_err(|e| SidecarError::internal(format!("activate: {e}")))?;
-        let conn = rustpush::APSConnection::new(apns_cert, self.os_config.clone())
-            .await
-            .map_err(|e| SidecarError::internal(format!("aps connection: {e}")))?;
-        let (ngm_identity, users) = rustpush::register(conn.clone(), vec![ids_user], &*self.os_config)
-            .await
-            .map_err(|e| SidecarError::internal(format!("ids register: {e}")))?;
-
+        // --- 4. Device identity + push connection + IMClient ---------------------
+        // Activation (APNs cert via FairPlay) and IDS registration happen inside
+        // APSConnectionResource / IMClient — we supply the identity + OS config.
+        let identity = IDSNGMIdentity::new()
+            .map_err(|e| SidecarError::internal(format!("ids identity: {e}")))?;
+        let (conn, conn_err) =
+            rustpush::APSConnectionResource::new(self.os_config.clone(), None).await;
+        if let Some(e) = conn_err {
+            return Err(SidecarError::internal(format!("aps connection: {e}")));
+        }
         let im_client = IMClient::new(
-            conn.clone(),
-            users,
-            ngm_identity,
+            conn,
+            vec![ids_user],
+            identity,
             &[&rustpush::MADRID_SERVICE],
             self.cfg.state_dir.join("ids-cache"),
             self.os_config.clone(),
-            Box::new(|_updated| {}), // keys_updated callback (no-op)
+            Box::new(|users: Vec<rustpush::IDSUser>| {
+                info!("ids keys updated for {} user(s)", users.len());
+            }),
         )
         .await;
 
-        // --- 7. Store the client + start the inbound pump --------------------
+        // --- 5. Store the client + start the inbound pump ------------------------
         *self.client.lock().unwrap() = Some(Arc::new(im_client));
         self.spawn_pump();
         Ok(())
@@ -246,9 +275,8 @@ impl ImessageTransport {
         let tx = self.tx.clone();
         let registry = self.registry.clone();
         tokio::spawn(async move {
-            // verify: the APSConnection push-delivery API against the pinned
-            // revision (subscribe()/stream shape). The loop below feeds every
-            // push frame into IMClient::handle.
+            // Every push frame goes into IMClient::handle; only real messages
+            // (Message::Message) become InboundMessages (see to_inbound).
             let mut push = conn.subscribe().await;
             loop {
                 match push.recv().await {
@@ -273,8 +301,8 @@ impl ImessageTransport {
 /// `None` for non-message events (typing, delivered/read receipts, errors) which
 /// the bridge doesn't forward to the agent.
 fn to_inbound(inst: &MessageInst, registry: &Arc<Mutex<ChatRegistry>>) -> Option<InboundMessage> {
-    // verify: the Message enum variants + NormalMessage text field against the
-    // pinned revision. Text messages arrive as a NormalMessage carrying the body.
+    // Text messages arrive as Message::Message(NormalMessage); receipts/typing/
+    // errors are skipped (the bridge only forwards real messages to the agent).
     let (text, participants, cv_name) = match &inst.message {
         Message::Message(nm) => {
             let text = normal_message_text(nm);
@@ -304,13 +332,23 @@ fn to_inbound(inst: &MessageInst, registry: &Arc<Mutex<ChatRegistry>>) -> Option
     })
 }
 
-/// Extract plain text from a `NormalMessage`. verify: the exact field/variant
-/// holding the body against the pinned revision.
+/// Extract plain text from a `NormalMessage`: its `parts` are an ordered list of
+/// `MessagePart`s; we concatenate the text ones (skipping attachments).
 fn normal_message_text(nm: &NormalMessage) -> Option<String> {
-    // Most likely a `text`/`contents` string field, or a parts list; adapt as needed.
-    nm.text.clone().or_else(|| {
-        nm.parts.as_ref().and_then(|p| p.first()).and_then(|part| part.text.clone())
-    })
+    let texts: Vec<String> = nm
+        .parts
+        .0
+        .iter()
+        .filter_map(|indexed| match &indexed.part {
+            MessagePart::Text(t, _format) => Some(t.clone()),
+            _ => None, // attachments etc. — the bridge forwards text only
+        })
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join(""))
+    }
 }
 
 // ------------------------------------------------------------------ Handler impl
@@ -318,12 +356,15 @@ fn normal_message_text(nm: &NormalMessage) -> Option<String> {
 #[async_trait::async_trait]
 impl Handler for ImessageTransport {
     async fn initialize(&self) -> std::result::Result<Value, SidecarError> {
-        // connect() has already run by the time the protocol serves; confirm readiness.
-        if self.client.lock().unwrap().is_some() {
-            Ok(json!({"ready": true, "state_dir": self.cfg.state_dir.display().to_string()}))
-        } else {
-            Err(SidecarError::internal("not connected — call connect() first"))
-        }
+        // The protocol is up as soon as serve() runs; iMessage sign-in +
+        // registration happen in the background (see main.rs). `signed_in` tells
+        // the bridge whether messages can flow yet.
+        let signed_in = self.client.lock().unwrap().is_some();
+        Ok(json!({
+            "ready": true,
+            "signed_in": signed_in,
+            "state_dir": self.cfg.state_dir.display().to_string(),
+        }))
     }
 
     async fn status(&self) -> std::result::Result<Value, SidecarError> {
@@ -381,15 +422,18 @@ impl Handler for ImessageTransport {
         let conv = ConversationData {
             participants: entry.participants.clone(),
             cv_name: entry.chat_name.clone(),
+            // A fresh GUID per send, as rustpush's own send path does; threading
+            // fields stay None for a plain reply.
             sender_guid: Some(uuid::Uuid::new_v4().to_string()),
             after_guid: None,
         };
-        // verify: the text-message variant + NormalMessage fields against the
-        // pinned revision (mirrors to_inbound's extraction).
+        // Plain text iMessage: NormalMessage::new wraps the text in a single
+        // MessagePart::Text; MessageType::IMessage routes it over iMessage
+        // (MessageType::SMS{..} would route over SMS instead).
         let mut inst = MessageInst::new(
             conv,
             &sender,
-            Message::Message(NormalMessage { text: Some(text.clone()), ..Default::default() }),
+            Message::Message(NormalMessage::new(text.clone(), MessageType::IMessage)),
         );
         client
             .send(&mut inst)

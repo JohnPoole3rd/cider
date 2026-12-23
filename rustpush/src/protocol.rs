@@ -169,7 +169,7 @@ impl Writer {
 /// dispatching stdin requests to `handler`. Returns when stdin closes (the bridge
 /// went away) — at which point the bridge's reconnect loop respawns us.
 pub async fn serve<H: Handler>(
-    handler: H,
+    handler: Arc<H>,
     mut messages: mpsc::Receiver<InboundMessage>,
 ) -> anyhow::Result<()> {
     let writer = Arc::new(Writer::new());
@@ -200,7 +200,7 @@ pub async fn serve<H: Handler>(
             continue;
         }
         let resp = match serde_json::from_str::<Request>(line) {
-            Ok(req) => handle_request(&handler, req).await,
+            Ok(req) => handle_request(&*handler, req).await,
             Err(e) => Response {
                 id: Value::Null,
                 result: None,

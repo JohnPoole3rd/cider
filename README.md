@@ -68,7 +68,7 @@ imessage-bridge/
 │   ├── config.example.json    ← copy to config.json and edit
 │   └── agents/                ← example webhook→agent adapters (OpenCode, Hermes)
 ├── rustpush/                  ← the sidecar: ONE Rust program wrapping rustpush
-│   ├── Cargo.toml             ← git pin on rustpush (remote-anisette-v3)
+│   ├── Cargo.toml             ← path deps on the vendored rustpush (remote-anisette-v3)
 │   ├── build.sh               ← install protoc + `cargo build --release`
 │   ├── README.md              ← sidecar guide + identity→OSConfig mapping
 │   ├── hardware-identity.example.json

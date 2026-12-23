@@ -10,3 +10,4 @@ __pycache__/
 
 # rust
 target/
+rustpush/vendor/
