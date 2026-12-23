@@ -1,0 +1,14 @@
+# local config + secrets
+bridge/config.json
+infra/.env
+*.log
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+
+# VM disk / artifacts
+infra/macos_disk/
+mac_hdd_ng*.img
+BaseSystem.*

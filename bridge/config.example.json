@@ -1,0 +1,16 @@
+{
+  "ssh_host": "localhost",
+  "ssh_port": 50922,
+  "ssh_user": "user",
+
+  "agent_webhook_url": "http://localhost:8080/imessage",
+  "agent_webhook_headers": {},
+  "agent_timeout_s": 60,
+
+  "chat_filter": [],
+  "group_only": true,
+  "skip_from_me": true,
+
+  "reconnect_delay_s": 5,
+  "log_level": "INFO"
+}

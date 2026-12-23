@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""
+Hermes Agent adapter — put this behind the bridge's webhook.
+
+The bridge POSTs each inbound iMessage here; this forwards it to Hermes Agent
+and returns the reply.
+
+Hermes Agent (NousResearch) can be driven a couple of ways depending on your
+setup:
+  1. CLI one-shot  — `hermes run "<message>"` (or however your Hermes exposes a
+     headless one-shot).   Set HERMES_MODE=cli.
+  2. HTTP API      — POST the message to Hermes's webhook/API endpoint.
+     Set HERMES_MODE=http + HERMES_URL.
+
+This file ships with the plumbing done; fill in the two `ADAPT` spots to match
+how your Hermes Agent is configured.
+
+Run:
+    PORT=8081 HERMES_MODE=cli python3 hermes_adapter.py
+Then in bridge/config.json:
+    "agent_webhook_url": "http://localhost:8081/imessage"
+"""
+import json
+import os
+import subprocess
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERMES_MODE = os.environ.get("HERMES_MODE", "cli")    # "cli" or "http"
+HERMES_CMD = os.environ.get("HERMES_CMD", "hermes")   # for cli mode
+HERMES_URL = os.environ.get("HERMES_URL", "")         # for http mode
+TIMEOUT_S = int(os.environ.get("TIMEOUT_S", "120"))
+PROMPT_TEMPLATE = os.environ.get(
+    "PROMPT_TEMPLATE",
+    "Reply to this iMessage group chat message. Be brief and natural "
+    "(1-3 sentences).\n"
+    "Chat: {chat_name}\n"
+    "From: {sender}\n"
+    "Message: {text}",
+)
+
+
+def call_hermes_cli(prompt: str) -> str:
+    # ADAPT (1/2): `hermes run "<prompt>"` — match your Hermes Agent's headless
+    # invocation (command + subcommand) if it differs.
+    proc = subprocess.run(
+        [HERMES_CMD, "run", prompt],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_S,
+    )
+    return (proc.stdout or "").strip() or (proc.stderr or "").strip()
+
+
+def call_hermes_http(prompt: str) -> str:
+    # ADAPT (2/2): POST to your Hermes Agent endpoint. Adjust the request body /
+    # headers to how your Hermes webhook/API expects input, and the reply field
+    # it returns.
+    req = urllib.request.Request(
+        HERMES_URL,
+        data=json.dumps({"message": prompt}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+        body = json.loads(resp.read().decode())
+    # ADAPT: extract the reply from whatever shape Hermes returns.
+    if isinstance(body, dict):
+        for key in ("text", "reply", "message", "response"):
+            if body.get(key):
+                return body[key]
+    return str(body)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            msg = json.loads(self.rfile.read(length) or b"{}")
+        except (json.JSONDecodeError, ValueError):
+            msg = {}
+
+        prompt = PROMPT_TEMPLATE.format(
+            chat_name=msg.get("chat_name") or "group chat",
+            sender=msg.get("from") or "someone",
+            text=(msg.get("text") or "").strip(),
+        )
+
+        try:
+            if HERMES_MODE == "http":
+                reply = call_hermes_http(prompt)
+            else:
+                reply = call_hermes_cli(prompt)
+        except FileNotFoundError:
+            reply = f"[adapter] {HERMES_CMD} not found — is Hermes Agent installed and on PATH?"
+        except Exception as e:  # noqa: BLE001
+            reply = f"[adapter] Hermes call failed: {e}"
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"text": reply}).encode())
+
+    def log_message(self, fmt, *args):  # keep it quiet
+        pass
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8081"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"Hermes adapter listening on :{port} (mode: {HERMES_MODE})")
+    server.serve_forever()
