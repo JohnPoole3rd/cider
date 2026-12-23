@@ -1,6 +1,6 @@
 # local config + secrets
 bridge/config.json
-infra/.env
+rustpush/hardware-identity.json
 *.log
 
 # python
@@ -8,7 +8,5 @@ __pycache__/
 *.pyc
 *.pyo
 
-# VM disk / artifacts
-infra/macos_disk/
-mac_hdd_ng*.img
-BaseSystem.*
+# rust
+target/

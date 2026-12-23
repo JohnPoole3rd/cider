@@ -1,0 +1,32 @@
+[package]
+name = "rustpush-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Linux-native iMessage sidecar: wraps rustpush, speaks JSON-lines over stdio for bridge.py"
+license = "MIT"
+
+# The binary name matches bridge/config.example.json -> "transport_cmd": "rustpush-bridge".
+[[bin]]
+name = "rustpush-bridge"
+path = "src/main.rs"
+
+[dependencies]
+# rustpush implements Apple's private iMessage protocols (APNs, IDS, Messages).
+# `remote-anisette-v3` points anisette at a v3 server (default SideStore's), which is
+# the Linux-friendly path — no closed-source NAC emulator / macOS validation data.
+rustpush = { git = "https://github.com/OpenBubbles/rustpush.git", default-features = false, features = ["remote-anisette-v3"] }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+plist = "1.7"
+uuid = { version = "1", features = ["v4"] }
+log = "0.4"
+env_logger = "0.10"
+anyhow = "1"
+async-trait = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

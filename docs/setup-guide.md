@@ -32,12 +32,15 @@ set stable** — reuse it across sign-ins; don't regenerate between them.
 
 ## 2. Build & run the rustpush sidecar
 
-rustpush is a Rust *library*, so you need a small program ("sidecar") that wraps it and exposes a
-simple **JSON-lines-over-stdio** contract the bridge can drive. The sidecar:
+The sidecar is a ready-made Rust program that lives in [`rustpush/`](../rustpush/) — one Cargo
+binary (`rustpush-bridge`) that wraps rustpush and exposes a simple **JSON-lines-over-stdio**
+contract the bridge can drive. It:
 
 - registers your hardware identity + an Apple ID with Apple's IDS layer,
-- streams inbound messages,
+- streams inbound messages (group chats + DMs),
 - sends replies.
+
+Build it with `./rustpush/build.sh` (installs `protoc` if needed, then `cargo build --release`).
 
 **Sidecar contract** (one JSON object per line, both directions):
 
@@ -57,10 +60,11 @@ Methods the sidecar must support:
 Optional: `status`, `chats.list` (discovery), and a `watch.overflow` notification
 (params `resume_after_rowid`) if you buffer.
 
-> You can build this yourself with rustpush, or adapt an existing rustpush-based bridge
-> (e.g. [Rustpush-Matrix](https://github.com/jasonlaguidice/imessage) or the
-> [Hermes rustpush iMessage plugin](https://github.com/boobutler/hermes-rustpush-imessage))
-> behind a thin shim that matches the contract above.
+> The contract is implemented in `rustpush/src/protocol.rs` + `transport.rs`. If you'd rather
+> adapt an existing rustpush-based bridge (e.g.
+> [Rustpush-Matrix](https://github.com/jasonlaguidice/imessage) or the
+> [Hermes rustpush iMessage plugin](https://github.com/boobutler/hermes-rustpush-imessage)),
+> put a thin shim in front of it that matches the contract above.
 
 Set the anisette endpoint via env if you don't want the default remote server:
 `IMESSAGE_ANISETTE_URL=https://your-anisette.example.com` (the bridge passes `transport_env`

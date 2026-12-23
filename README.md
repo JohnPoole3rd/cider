@@ -46,7 +46,7 @@ and your agent.
 ## Quick start (5 steps)
 
 1. **Fabricate a hardware identity** — `python3 scripts/generate_hw_ids.py --seed mybot --out rustpush/hardware-identity.json` (rustpush presents your process as an Apple device; you supply the IDs).
-2. **Build/run the rustpush sidecar** — a small program wrapping rustpush that exposes the JSON-lines stdio contract (see [`docs/setup-guide.md`](docs/setup-guide.md)). Sign it into a **dedicated Apple ID** once.
+2. **Build the rustpush sidecar** — `cd rustpush && ./build.sh` (a ready-made Rust program wrapping rustpush; see [`rustpush/README.md`](rustpush/README.md)). Sign it into a **dedicated Apple ID** once.
 3. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group.
 4. **Run the bridge** — copy `bridge/config.example.json` → `config.json`, set `transport_cmd` (your sidecar) + `agent_webhook_url`, then `python3 bridge/bridge.py`.
 5. **Wire the agent** — point the webhook at an agent adapter (OpenCode + Hermes examples in `bridge/agents/`).
@@ -67,9 +67,12 @@ imessage-bridge/
 │   ├── bridge.py              ← working daemon (stdlib only, no pip deps)
 │   ├── config.example.json    ← copy to config.json and edit
 │   └── agents/                ← example webhook→agent adapters (OpenCode, Hermes)
-├── rustpush/
-│   ├── README.md              ← rustpush path + identity→OSConfig mapping
-│   └── hardware-identity.example.json
+├── rustpush/                  ← the sidecar: ONE Rust program wrapping rustpush
+│   ├── Cargo.toml             ← git pin on rustpush (remote-anisette-v3)
+│   ├── build.sh               ← install protoc + `cargo build --release`
+│   ├── README.md              ← sidecar guide + identity→OSConfig mapping
+│   ├── hardware-identity.example.json
+│   └── src/                   ← main / config / os_config / protocol / transport
 ├── scripts/
 │   └── generate_hw_ids.py     ← fabricate an Apple hardware identity (rustpush)
 └── .gitignore
