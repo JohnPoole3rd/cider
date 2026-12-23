@@ -55,7 +55,7 @@ voice messages, typing indicators, read receipts.
   the bot's Apple ID is disposable if Apple ever changes the protocol.
 - **Cons / risks:** private protocol (Apple can change it anytime); **SSPL v1** license (fine for
   self‑hosting); young project (one‑line README, no docs/releases); **Contact Key Verification
-  must be disabled**; sign‑in exchanges anisette data with a third‑party server by default
+  should be off (opt‑in, off by default)**; sign‑in exchanges anisette data with a third‑party server by default
   (self‑hostable via `CIDER_ANISETTE_URL`).
 - **Ecosystem:** [jasonlaguidice/imessage](https://github.com/jasonlaguidice/imessage)
   (Rustpush‑Matrix, mautrix bridgev2, Linux‑ready), [boobutler/hermes-rustpush-imessage](https://github.com/boobutler/hermes-rustpush-imessage)
@@ -80,8 +80,8 @@ voice messages, typing indicators, read receipts.
    activation at `albert.apple.com` (APNs push certificate) → NAC/Absinthe validation → IDS
    registration with automatic heartbeats. **Sign in once**; the daemon persists tokens and
    re‑registers itself.
-4. **Apple ID prerequisites:** Contact Key Verification **disabled**; expect a "new device
-   signed in" notification; use the **dedicated** Apple ID, never your personal one.
+4. **Apple ID prerequisites:** Contact Key Verification **off** (opt-in, off by default — just
+   confirm); expect a "new device signed in" notification; use the **dedicated** Apple ID, never your personal one.
 
 #### Fabricating the hardware identity from public data (no Mac)
 
@@ -142,7 +142,7 @@ local. rustpush (above) is the maintained pure‑Linux alternative.
 Two viable local paths, both ending in the same webhook contract:
 
 - **Lightest:** **rustpush on Linux** (no VM) — one daemon, own Apple ID, group‑ready. Best if
-  you accept private‑protocol risk and disable Contact Key Verification on the bot's ID.
+  you accept private‑protocol risk and keep Contact Key Verification off on the bot's ID (off by default).
 - **Most proven:** **macOS VM (Docker‑OSX) + imsg + a small Linux bridge daemon** — battle‑tested
   transport, no protocol risk. BlueBubbles is the drop‑in alternative if you prefer push
   webhooks; a hosted API is the drop‑in alternative if you'd trade "local" for "zero ops."

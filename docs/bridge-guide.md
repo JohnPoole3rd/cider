@@ -111,7 +111,7 @@ identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** 
    `CIDER_ANISETTE_URL`).
 3. `cider run` signs in **once** with the dedicated Apple ID (password + 2FA at the TTY)
    → GSA login → device activation → IDS registration. It re-registers itself afterward.
-4. Prereq: **Contact Key Verification disabled** on the bot's Apple ID.
+4. Prereq: **Contact Key Verification off** on the bot's Apple ID (opt-in, off by default — usually nothing to do).
 
 Downstream crypto (FairPlay keys, NAC validation) is bundled/derived by rustpush — you only
 supply the identity. See [`docs/findings.md`](../docs/findings.md) for the full comparison and

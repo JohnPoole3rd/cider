@@ -94,7 +94,8 @@ cider/
 rustpush uses Apple's **private** protocols, so you own a few things a hosted API would hide:
 keeping the **bridge running and signed in**, and the risk that Apple could change the protocol
 (the bot's dedicated Apple ID makes this low-stakes — your personal account is never at risk).
-You'll also need **Contact Key Verification disabled** on the bot's Apple ID. Details + fixes are
+You'll also want **Contact Key Verification off** on the bot's Apple ID — it's opt-in and off by
+default, so this is really just a sanity check. Details + fixes are
 in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get **zero running
 costs**, **full control**, **no Mac/VM**, and **your own Apple ID**.
 

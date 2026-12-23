@@ -65,8 +65,8 @@ first-time Messages setup on a new Mac: Apple ID + password + 2FA (typed at the 
 env/argv) → GSA login → device activation → IDS registration. It persists tokens and re-registers
 itself on later runs, so **only the first run is interactive**.
 
-> Prereq: **Contact Key Verification disabled** on the bot's Apple ID. Expect a "new device
-> signed in" notification — normal.
+> Prereq: **Contact Key Verification off** on the bot's Apple ID — it's opt-in and off by default,
+> so usually there's nothing to do (just confirm). Expect a "new device signed in" notification — normal.
 
 Send a test message to the group from another phone — the bridge should POST it to your agent
 webhook and send the reply back.
@@ -156,7 +156,7 @@ Then set `CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage`.
 
 | Symptom | Fix |
 |---|---|
-| iMessage won't activate | Ensure an SMS-capable number is attached to the Apple ID; retry. Contact Key Verification must be off. |
+| iMessage won't activate | Ensure an SMS-capable number is attached to the Apple ID; retry. Contact Key Verification should be off (opt-in, off by default). |
 | Bridge won't sign in | Check the hardware identity is stable + anisette endpoint is reachable (`CIDER_ANISETTE_URL`). |
 | Messages received but no reply | Set `CIDER_AGENT_WEBHOOK_URL`; check the agent is up and returns `{"text": ...}`. |
 | No inbound messages | Confirm the group includes the bot's Apple ID; check `CIDER_GROUP_ONLY` / `CIDER_CHAT_FILTER`. |
