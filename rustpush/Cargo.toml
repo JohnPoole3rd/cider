@@ -3,7 +3,7 @@ name = "cider"
 version = "0.1.0"
 edition = "2021"
 description = "Linux-native iMessage bridge: wraps rustpush, forwards group chats to an AI agent webhook"
-license = "MIT"
+license = "GPL-3.0"
 
 # One self-contained binary: `cider init` fabricates a hardware
 # identity; `cider run` (the default) signs in and forwards messages.

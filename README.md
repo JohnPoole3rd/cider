@@ -1,63 +1,75 @@
-# cider — the Linux-native iMessage bridge, no Mac/VM, group-chat ready
+<div align="center">
 
-A **simple, local** way to run an AI agent (like Claude) over **iMessage group chats** for
-~20 people, with the agent having **its own Apple ID** — **no Mac, no VM, no macOS**.
+# 🍎 cider
 
-It's **one Rust binary**. `cider init` fabricates a device identity; `cider
-run` signs into Apple, forwards every inbound group message to your agent's webhook, and sends
-the agent's reply back over iMessage.
+**The Linux-native iMessage bridge — no Mac, no VM, group-chat ready.**
 
-## The idea in one picture
+Run an AI agent over iMessage group chats for ~20 people, with the agent on its **own Apple ID**.
+One Rust binary: `cider init` fabricates a device identity, `cider run` signs in and bridges every
+message to your agent's webhook.
+
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)
+![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
+![Dependencies](https://img.shields.io/badge/deps-1%20binary-success.svg)
+
+</div>
+
+---
+
+## How it works
 
 ```
-        ┌──────────────────────────── Linux host (your machine) ────────────────────────────┐
-        │                                                                                     │
-        │   iMessage group  ◄──────────►  cider  ◄──────────►  your AI agent        │
-        │   (≈20 people)                  (one Rust binary)                (webhook)          │
-        │                            init: fabricate a device                   │             │
-        │                            run:  sign in, receive, filter,            │             │
-        │                                  POST to webhook, send reply           │             │
-        │                                          ▲                              │             │
-        │              (Apple APNs + IDS protocols) └──────── {"text": "..."} ────┘             │
-        │                                          no Mac, no VM                               │
-        └─────────────────────────────────────────────────────────────────────────────────────┘
+    iMessage group             cider                your AI agent
+    (≈20 people)    ◄───────────────►  ◄───────────────►   (webhook)
+                    one Rust binary
 
-  20 people in one iMessage group → cider receives it → POSTs to your agent webhook
-  → agent replies {"text": "..."} → cider sends it back over iMessage
+    cider init   →  fabricate a device identity
+    cider run    →  sign in → receive → filter → POST to webhook → send reply
+
+    speaks Apple's APNs + IDS protocols   ·   no Mac, no VM
 ```
 
-**Why rustpush?** Linux can't talk iMessage natively (Apple has no public server API).
-[rustpush](https://github.com/OpenBubbles/rustpush) implements Apple's private protocols
-(APNs, IDS, iMessage), so a plain Linux process can register as an Apple device and send/
-receive — **no macOS, no VM**. `cider` wraps it and adds the agent webhook.
+Linux can't talk iMessage natively (Apple has no public server API), so **cider** wraps
+[rustpush](https://github.com/OpenBubbles/rustpush), which implements Apple's private protocols
+(APNs, IDS, iMessage). A plain Linux process registers as an Apple device and sends/receives —
+**no macOS, no VM**.
 
-## Why this is the "good, simple" choice
+## Why cider
 
-| Requirement | How this meets it |
+| Requirement | How cider meets it |
 |---|---|
-| **No Mac at all** | rustpush speaks Apple's protocols directly from Linux. No Apple hardware, no VM. |
-| **Linux only** | One Rust binary lives on Linux; the agent can be anywhere. |
-| **Runs locally** | Everything is self-hosted on your machine. No SaaS, no per-message fees. |
-| **20-person group chat** | iMessage groups hold **32** (all-Apple) / **20** (mixed). rustpush is group-aware. |
-| **Its own Apple ID** | Sign into a **dedicated Apple ID** so the agent is its own identity. |
-| **Connect an AI agent** | The bridge POSTs every inbound message to an **agent webhook**. Works with Claude, OpenCode, Hermes, or any model. |
-| **Fully Rust** | The bridge is a single binary — `init` + `run`. No Python, no subprocesses to manage. |
+| **No Mac at all** | rustpush speaks Apple's protocols straight from Linux — no hardware, no VM. |
+| **Linux only** | one Rust binary lives on Linux; the agent can be anywhere. |
+| **Runs locally** | self-hosted on your machine — no SaaS, no per-message fees. |
+| **20-person groups** | iMessage holds **32** (all-Apple) / **20** (mixed); cider is group-aware. |
+| **Its own Apple ID** | the agent is a dedicated identity, never your personal account. |
+| **Connect any agent** | POSTs each message to a webhook — Claude, OpenCode, Hermes, anything. |
+| **Fully Rust** | a single binary (`init` + `run`); no Python, no subprocesses to manage. |
 
-## Quick start (5 steps)
+## Quick start
 
-1. **Build** — `cd rustpush && ./build.sh` (vendors rustpush, generates FairPlay certs, compiles `cider`).
-2. **Fabricate a device identity** — `./target/release/cider init --seed mybot` (writes `hardware-identity.json`; **keep it stable**, don't regenerate between sign-ins).
-3. **Sign in + run** — `CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage ./target/release/cider run`. First run prompts at the TTY for a **dedicated Apple ID** + password (+ 2FA); later runs reload persisted state.
-4. **Create the group** — add the bot's Apple ID + your ~19 people to an iMessage group.
-5. **Wire the agent** — point `CIDER_AGENT_WEBHOOK_URL` at your agent (OpenCode + Hermes examples in `examples/`).
+```bash
+# 1. build — vendors rustpush, generates FairPlay certs, compiles the binary
+cd rustpush && ./build.sh
 
-Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md)
+# 2. fabricate a stable device identity (keep it; don't regenerate between sign-ins)
+./target/release/cider init --seed mybot
 
-## What's in this folder
+# 3. sign in + bridge (first run prompts at the TTY for Apple ID + password + 2FA)
+CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
+  ./target/release/cider run
+```
+
+Then add the bot's Apple ID to an iMessage group and point the webhook at your agent.
+Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md).
+
+## What's in the box
 
 ```
-imessage-bridge/
+cider/
 ├── README.md                  ← you are here
+├── LICENSE                    ← GPL-3.0
 ├── docs/
 │   ├── findings.md            ← research: every option considered (incl. the VM route)
 │   ├── architecture.md        ← the design, data flow, scaling to 20, failure modes
@@ -81,12 +93,16 @@ imessage-bridge/
 ## The one trade-off to know
 
 rustpush uses Apple's **private** protocols, so you own a few things a hosted API would hide:
-keeping the **bridge running and signed in**, and the risk that Apple could change the
-protocol (the bot's dedicated Apple ID makes this low-stakes — your personal account is never
-at risk). You'll also need **Contact Key Verification disabled** on the bot's Apple ID. Details
-+ fixes are in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get
-**zero running costs**, **full control**, **no Mac/VM**, and **your own Apple ID**.
+keeping the **bridge running and signed in**, and the risk that Apple could change the protocol
+(the bot's dedicated Apple ID makes this low-stakes — your personal account is never at risk).
+You'll also need **Contact Key Verification disabled** on the bot's Apple ID. Details + fixes are
+in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get **zero running
+costs**, **full control**, **no Mac/VM**, and **your own Apple ID**.
 
-> Prefer a battle-tested transport and don't mind running a VM? A **macOS VM + imsg** route is
-> also documented in [`docs/findings.md`](docs/findings.md) — same webhook contract, heavier
-> footprint. Hosted APIs (Sendblue, Blooio, Claw) are the zero-ops alternative.
+> Prefer a battle-tested transport and don't mind running a VM? A **macOS VM + imsg** route is also
+> documented in [`docs/findings.md`](docs/findings.md) — same webhook contract, heavier footprint.
+> Hosted APIs (Sendblue, Blooio, Claw) are the zero-ops alternative.
+
+## License
+
+GPL-3.0 — see [LICENSE](LICENSE).
