@@ -18,7 +18,7 @@ use crate::identity::HardwareIdentity;
 /// bump these if you impersonate a newer model. They flow into the activation
 /// record, the MME client-info blob, and the GSA hardware headers.
 const OS_VERSION: &str = "14.0";
-const BUILD_VERSION: &str = "23.0.0";
+const BUILD_VERSION: &str = "23A344";
 const SOFTWARE_VERSION: &str = "14.0";
 /// IDS protocol version (4 is what current Messages clients negotiate).
 const PROTOCOL_VERSION: u32 = 4;
@@ -48,10 +48,10 @@ impl MacBotConfig {
             client_app_name: "Messages".to_string(),
             client_bundle_id: "com.apple.MobileSMS".to_string(),
             mme_client_info: format!(
-                "<{model}> <macOS;{OS_VERSION};{BUILD_VERSION}> <com.apple.madrid/2.0 (com.apple.madrid/2.0)>"
+                "<{model}> <Mac OS X;{OS_VERSION};{BUILD_VERSION}> <com.apple.madrid/2.0 (com.apple.madrid/2.0)>"
             ),
             mme_client_info_akd: format!(
-                "<{model}> <macOS;{OS_VERSION};{BUILD_VERSION}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                "<{model}> <Mac OS X;{OS_VERSION};{BUILD_VERSION}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
             ),
             akd_user_agent: "akd/1.0 CFNetwork/1494.0.7 Darwin/23.4.0".to_string(),
             browser_user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)".to_string(),
@@ -62,7 +62,7 @@ impl MacBotConfig {
             },
             push_token: None,
             update_account_bundle_id: format!(
-                "<{model}> <macOS;{OS_VERSION};{BUILD_VERSION}> <com.apple.AppleAccount/1.0 (com.apple.systempreferences.AppleIDSettings/1)>"
+                "<{model}> <Mac OS X;{OS_VERSION};{BUILD_VERSION}> <com.apple.AppleAccount/1.0 (com.apple.systempreferences.AppleIDSettings/1)>"
             ),
         }
     }
@@ -126,11 +126,8 @@ impl OSConfig for MacBotConfig {
     /// in observed traffic if Apple becomes strict.
     fn get_mme_clientinfo(&self, for_item: &str) -> String {
         format!(
-            "<{}> <client.buildversion>{}</client.buildversion> \
-             <client.softwareversion>{}</client.softwareversion> \
-             <client.devicefamily>Mac</client.devicefamily> \
-             <client.product>{}</client.product>",
-            for_item, BUILD_VERSION, SOFTWARE_VERSION, self.model()
+            "<{}> <Mac OS X;{};{}> <{}>",
+            self.model(), OS_VERSION, BUILD_VERSION, for_item
         )
     }
 
