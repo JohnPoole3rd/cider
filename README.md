@@ -33,7 +33,9 @@ message to your agent's webhook.
 Linux can't talk iMessage natively (Apple has no public server API), so **cider** wraps
 [rustpush](https://github.com/OpenBubbles/rustpush), which implements Apple's private protocols
 (APNs, IDS, iMessage). A plain Linux process registers as an Apple device and sends/receives —
-**no macOS, no VM**.
+**no macOS, no VM**. Sign-in is built to be resilient: transient Apple refusals (rate limits,
+5xx errors, device-identity mismatches) are retried automatically with a freshly provisioned
+identity, so one `cider run` doesn't need babysitting.
 
 ## Why cider
 

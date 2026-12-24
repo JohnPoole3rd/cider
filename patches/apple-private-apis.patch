@@ -1,0 +1,359 @@
+diff --git a/icloud-auth/src/apple_root_g3.der b/icloud-auth/src/apple_root_g3.der
+new file mode 100644
+index 0000000000000000000000000000000000000000..228bfa39cbd5acfe53fb9d196e3c1bbbd28649f8
+GIT binary patch
+literal 583
+zcmXqLVsbWUVm!HknTe5!i9`43pN>mMy{8&*v2kd%d7QIlVP-Z+H<UJzWMd9xVdfEX
+zEGWoHRS3$@FHvxIRM1s$H#Sr=PytDD^T<LZol}cSGSf1X6H7Al^AsFQOEU6{GD|8A
+zg$)Ej>bQ8gAnH8xlJyL^4LCu9Y{E>T!3J{TyoM$QCdLMa7KWAvW>Mn2#+FE2`Z=V`
+zK!A-M?0+UkHdgIM76v8eBnFllFZFF5ik7^ctW?w}EOS?2>c^vt{R;1hh~4CSx{Ot;
+zJf%9`&*JiK8JDf~U*)$MCB>e6*%Iw<;4c`(@HZlYXX#gd9ba~L;nG{vr%%r}jCrd)
+zw_3sa#?FwNaWj`#1#%fKb~11<kY!^ImE~g*V-eZC;oias<BnNNx@O+nxA*n>Tc=f4
+z8}Ngqg&7(Dv#=U4Gcx`+-~$Qpg9KQZnHbrSV~#n4!622%kfHhI!6RaEQn4lyH{ZVh
+zlEcT~=Dp+oCO5&O{C}TS^(<VLeeMwRl{sH0A1m3Bb$^wzD3d{MT9?47E4)|y&-Oao
+pZRtv0YMl2t_m=qf6!{auYCk)YN-Vj>qfZB};CUgz{Cv?S4FF2)xeEXQ
+
+literal 0
+HcmV?d00001
+
+diff --git a/icloud-auth/src/client.rs b/icloud-auth/src/client.rs
+index 34591f0..6ea38f8 100644
+--- a/icloud-auth/src/client.rs
++++ b/icloud-auth/src/client.rs
+@@ -264,14 +264,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
+ impl<T: AnisetteProvider> AppleAccount<T> {
+ 
+     pub fn new_with_anisette(client_info: LoginClientInfo, anisette:  ArcAnisetteClient<T>, persisted: Option<PersistAccountData>, update_persist: Box<dyn FnMut(&PersistAccountData) + Send + Sync>) -> Result<Self, crate::Error> {
+-        let client = ClientBuilder::new()
++        let mut client_builder = ClientBuilder::new()
+             .cookie_store(true)
+             .add_root_certificate(Certificate::from_der(APPLE_ROOT)?)
+             // .proxy(Proxy::https("https://192.168.99.29:8080").unwrap())
+             // .danger_accept_invalid_certs(true)
+             .http1_title_case_headers()
+             .connection_verbose(true)
+-            .build()?;
++            // Bound each GSA request so a stalled response can't hang the
++            // daemon forever; a timeout surfaces as an error the sign-in
++            // retry loop can act on. 60s leaves generous headroom for the
++            // SRP proof exchange, which GSA can answer slowly under load.
++            .timeout(Duration::from_secs(60));
++        // Test-only knob: bind sockets to a chosen source IP (e.g. a VPN
++        // tunnel address) so source-based policy routing steers the traffic
++        // through it. Set CIDER_LOCAL_IP to the interface's local IP.
++        if let Ok(ip) = std::env::var("CIDER_LOCAL_IP") {
++            if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
++                client_builder = client_builder.local_address(addr);
++            }
++        }
++        let client = client_builder.build()?;
+ 
+         Ok(AppleAccount {
+             client,
+@@ -784,14 +797,33 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         plist::to_writer_xml(&mut buffer, &packet)?;
+         let buffer = String::from_utf8(buffer).unwrap();
+ 
+-        let res = self
+-            .client
+-            .post(GSA_ENDPOINT)
+-            .headers(gsa_headers.clone())
+-            .body(buffer)
+-            .send().await;
++        // The proof (m1) request can land on the keep-alive connection that
++        // GSA already closed after the init exchange. Because the socket is
++        // half-open, the write succeeds but no response ever comes back and
++        // the request hangs until the client timeout. Retry on transient
++        // network errors; each retry is served on a fresh connection because
++        // the dead one is discarded once the request times out.
++        let mut send_res = None;
++        for send_attempt in 1..=3 {
++            match self
++                .client
++                .post(GSA_ENDPOINT)
++                .headers(gsa_headers.clone())
++                .body(buffer.clone())
++                .send()
++                .await
++            {
++                Ok(r) => { send_res = Some(r); break; }
++                Err(e) => {
++                    if send_attempt == 3 {
++                        return Err(Error::ReqwestError(e));
++                    }
++                    warn!("proof request attempt {send_attempt} hit a transient network error ({e}); retrying on a fresh connection");
++                }
++            }
++        }
+ 
+-        let res = parse_response(res).await?;
++        let res = parse_response(Ok(send_res.unwrap())).await?;
+         let err_check = Self::check_error(&res);
+         if err_check.is_err() {
+             return Err(err_check.err().unwrap());
+@@ -846,6 +878,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+             }
+         }
+ 
++        // Apple no longer sets `au` for the 2FA step; it now signals "two-factor
++        // required" with `hsc: 409` in the sign-in Status instead (the GSA status
++        // field: 200 = OK, 433 = environment mismatch, 409 = additional
++        // verification required). Without this the `au` check above would fall
++        // through to `LoggedIn` and cider would silently skip 2FA, then fail at
++        // mobileme for lack of an mmeAuthToken. 409 is the generic "prompt for a
++        // code" signal, so route it into the same 2FA flow `secondaryAuth` used.
++        if status.get("hsc").map_or(false, |v| {
++            v.as_signed_integer() == Some(409)
++                || v.as_unsigned_integer() == Some(409)
++                || v.as_string() == Some("409")
++        }) {
++            return Ok(LoginState::NeedsSMS2FA);
++        }
++
+         Ok(LoginState::LoggedIn)
+     }
+ 
+@@ -870,22 +917,49 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+     }
+ 
+     pub async fn send_2fa_to_devices(&self) -> Result<LoginState, crate::Error> {
+-        let headers = self.build_2fa_headers(false);
+-
+-        let res = self
+-            .client
+-            .get("https://gsa.apple.com/auth/verify/trusteddevice")
+-            .headers(headers.await?)
+-            .send().await?;
+-
+-        if !res.status().is_success() {
+-            let status = res.status();
+-            let body = res.text().await.unwrap_or_default();
+-            error!("send_2fa_to_devices failed: HTTP {} — body: {}", status, body);
+-            return Err(Error::AuthSrp);
++        // Triggering 2FA delivery can fail with 403/5xx — flaky backend, or
++        // (more often after repeated sign-ins) account-level rate limiting on
++        // the trusteddevice endpoint. Retry with a *generous* backoff so a short
++        // throttle has ~a minute to lift inside this one attempt, rather than
++        // exhausting fast and re-triggering delivery. This runs before the user
++        // is prompted for a code, so retrying is free — no 2FA code is consumed.
++        let headers = self.build_2fa_headers(false).await?;
++        const MAX_2FA_SEND_ATTEMPTS: u32 = 5;
++        for attempt in 0..MAX_2FA_SEND_ATTEMPTS {
++            if attempt > 0 {
++                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt).min(30))).await;
++            }
++            match self
++                .client
++                .get("https://gsa.apple.com/auth/verify/trusteddevice")
++                .headers(headers.clone())
++                .send()
++                .await
++            {
++                Ok(res) => {
++                    if res.status().is_success() {
++                        return Ok(LoginState::Needs2FAVerification);
++                    }
++                    let status = res.status();
++                    let body = res.text().await.unwrap_or_default();
++                    warn!("send_2fa_to_devices transient failure: HTTP {status} — body: {body}; retrying");
++                }
++                Err(e) => {
++                    warn!("send_2fa_to_devices network error ({e}); retrying");
++                }
++            }
+         }
+-
+-        return Ok(LoginState::Needs2FAVerification);
++        error!("send_2fa_to_devices exhausted {MAX_2FA_SEND_ATTEMPTS} attempts; giving up");
++        // Surface a *distinctive* error so the caller's re-provisioning retry
++        // handles it. A 401/403 here is usually account-level rate limiting
++        // (from repeated sign-ins) rather than a bad identity — so the caller
++        // should re-provision *and* back off harder before re-triggering
++        // delivery, instead of hammering the same throttled endpoint. (The
++        // per-attempt detail is already logged above; the code here is arbitrary.)
++        Err(Error::AuthSrpWithMessage(
++            0,
++            "2fa delivery failed after retries".to_string(),
++        ))
+     }
+ 
+     pub async fn send_sms_2fa_to_devices(&self, phone_id: u32) -> Result<LoginState, crate::Error> {
+@@ -1110,6 +1184,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+     }
+ 
+     fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
++        debug!("GSA check_error response: {res:?}");
+         let res = match res.get("Status") {
+             Some(plist::Value::Dictionary(d)) => d,
+             _ => &res,
+diff --git a/omnisette/src/anisette_clearadi.rs b/omnisette/src/anisette_clearadi.rs
+index 4612aae..b404596 100644
+--- a/omnisette/src/anisette_clearadi.rs
++++ b/omnisette/src/anisette_clearadi.rs
+@@ -202,12 +202,20 @@ impl AnisetteData {
+ }
+ 
+ fn make_reqwest() -> Result<Client, AnisetteError> {
+-    Ok(ClientBuilder::new()
++    let mut builder = ClientBuilder::new()
+         .http1_title_case_headers()
+         .add_root_certificate(Certificate::from_der(APPLE_ROOT)?)
+         // .proxy(Proxy::https("https://192.168.99.87:8080").unwrap())
+         // .danger_accept_invalid_certs(true)
+-        .build()?)
++        ;
++    // Test-only knob: bind sockets to a chosen source IP (e.g. a VPN tunnel
++    // address) so source-based policy routing steers the traffic through it.
++    if let Ok(ip) = std::env::var("CIDER_LOCAL_IP") {
++        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
++            builder = builder.local_address(addr);
++        }
++    }
++    Ok(builder.build()?)
+ }
+ 
+ impl ClearADIClient {
+@@ -351,7 +359,9 @@ impl AnisetteProvider for ClearADIClient {
+                     self.provision(&mut state).await?;
+                     plist::to_file_xml(config_path, &mut state)?;
+                     self.get_headers(&state).await?
+-                } else { panic!() }
++                } else {
++                    return Err(err);
++                }
+             },
+         };
+         Ok(data.get_headers())
+diff --git a/omnisette/src/remote_anisette_v3.rs b/omnisette/src/remote_anisette_v3.rs
+index 58cb1fb..ef2325f 100644
+--- a/omnisette/src/remote_anisette_v3.rs
++++ b/omnisette/src/remote_anisette_v3.rs
+@@ -21,6 +21,12 @@ use async_trait::async_trait;
+ use crate::{AnisetteError, AnisetteProvider, LoginClientInfo};
+ 
+ const APPLE_ROOT: &[u8] = include_bytes!("../../icloud-auth/src/apple_root.der");
++// Apple Root CA - G3. The anisette machine-provisioning lookup can return
++// grandslam hosts on either root: gsa.apple.com chains to the G1 root above,
++// while gsd.apple.com chains to G3. Trust both so provisioning succeeds no
++// matter which grandslam host Apple's (load-balanced) lookup routes to —
++// otherwise a G3-routed startMachineProvisioning fails TLS verification.
++const APPLE_ROOT_G3: &[u8] = include_bytes!("../../icloud-auth/src/apple_root_g3.der");
+ 
+ fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
+     plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
+@@ -157,12 +163,26 @@ impl AnisetteData {
+ }
+ 
+ fn make_reqwest() -> Result<Client, AnisetteError> {
+-    Ok(ClientBuilder::new()
++    let mut builder = ClientBuilder::new()
+         .http1_title_case_headers()
++        // Bound each anisette request: a stalled server (sidestore.io has been
++        // flaky) would otherwise hang until the OS-level TCP timeout (~2 min).
++        // 30s is generous for provisioning round-trips but fails fast enough
++        // that the caller's re-provisioning retry kicks in promptly.
++        .timeout(std::time::Duration::from_secs(30))
+         .add_root_certificate(Certificate::from_der(APPLE_ROOT)?)
++        .add_root_certificate(Certificate::from_der(APPLE_ROOT_G3)?)
+         // .proxy(Proxy::https("https://localhost:8080").unwrap())
+         // .danger_accept_invalid_certs(true)
+-        .build()?)
++        ;
++    // Test-only knob: bind sockets to a chosen source IP (e.g. a VPN tunnel
++    // address) so source-based policy routing steers the traffic through it.
++    if let Ok(ip) = std::env::var("CIDER_LOCAL_IP") {
++        if let Ok(addr) = ip.parse::<std::net::IpAddr>() {
++            builder = builder.local_address(addr);
++        }
++    }
++    Ok(builder.build()?)
+ }
+ 
+ impl AnisetteClient {
+@@ -328,10 +348,39 @@ impl AnisetteClient {
+                         let resp = self.build_apple_request(state, http_client.post(end_provisioning_url))
+                             .body(plist_to_string(&body_data)?)
+                             .send().await?;
++                        let status = resp.status();
+                         let text = resp.text().await?;
++                        debug!("end-provisioning HTTP {status}");
+ 
+                         let protocol_val = plist::Value::from_reader(Cursor::new(text.as_str()))?;
+-                        let response = protocol_val.as_dictionary().unwrap().get("Response").unwrap().as_dictionary().unwrap();
++                        let response = protocol_val
++                            .as_dictionary()
++                            .and_then(|d| d.get("Response"))
++                            .and_then(|r| r.as_dictionary())
++                            .ok_or_else(|| {
++                                AnisetteError::InvalidArgument(
++                                    "end-provisioning response missing 'Response' dictionary".to_string(),
++                                )
++                            })?;
++
++                        // Apple may reject the machine with a non-zero error
++                        // status (e.g. -29003 "environment mismatch") instead of
++                        // the success shape carrying ptm/tk/routing-info. A
++                        // zero `ec` is success (the Status key is still present),
++                        // so only a non-zero code is an error — surface it rather
++                        // than panicking on missing keys.
++                        if let Some(status) = response.get("Status").and_then(|s| s.as_dictionary()) {
++                            let ec = status.get("ec").and_then(|v| v.as_signed_integer()).unwrap_or_default();
++                            if ec != 0 {
++                                let em = status
++                                    .get("em")
++                                    .and_then(|v| v.as_string())
++                                    .unwrap_or("unknown error");
++                                return Err(AnisetteError::InvalidArgument(format!(
++                                    "Apple rejected machine provisioning ({ec}): {em}"
++                                )));
++                            }
++                        }
+ 
+                         debug!("GiveEndProvisioningData");
+ 
+@@ -342,9 +391,31 @@ impl AnisetteClient {
+                             rinfo: &'t str,
+                         }
+                         let end_provisioning = EndProvisioning {
+-                            ptm: response.get("ptm").unwrap().as_string().unwrap(),
+-                            tk: response.get("tk").unwrap().as_string().unwrap(),
+-                            rinfo: response.get("X-Apple-I-MD-RINFO").unwrap().as_string().unwrap(),
++                            ptm: response
++                                .get("ptm")
++                                .and_then(|v| v.as_string())
++                                .ok_or_else(|| {
++                                    AnisetteError::InvalidArgument(
++                                        "end-provisioning response missing 'ptm'".to_string(),
++                                    )
++                                })?,
++                            tk: response
++                                .get("tk")
++                                .and_then(|v| v.as_string())
++                                .ok_or_else(|| {
++                                    AnisetteError::InvalidArgument(
++                                        "end-provisioning response missing 'tk'".to_string(),
++                                    )
++                                })?,
++                            rinfo: response
++                                .get("X-Apple-I-MD-RINFO")
++                                .and_then(|v| v.as_string())
++                                .ok_or_else(|| {
++                                    AnisetteError::InvalidArgument(
++                                        "end-provisioning response missing 'X-Apple-I-MD-RINFO'"
++                                            .to_string(),
++                                    )
++                                })?,
+                         };
+                         connection.send(Message::Text(serde_json::to_string(&end_provisioning)?)).await?;
+                     },
+@@ -416,7 +487,9 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
+                     client.provision(state).await?;
+                     plist::to_file_xml(config_path, state)?;
+                     client.get_headers(&state).await?
+-                } else { panic!() }
++                } else {
++                    return Err(err);
++                }
+             },
+         };
+         Ok(data.get_headers())

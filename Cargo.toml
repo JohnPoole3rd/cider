@@ -39,6 +39,9 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.11", features = ["json", "rustls-tls"] }
 # Seeded hardware-identity generation (already in the graph via rustpush).
 rand = "0.8"
+# SHA256 for the GSA SRP password digest (P0 = SHA256(password)); same major
+# version as the vendored icloud-auth so the graph unifies.
+sha2 = "0.10"
 
 [patch.crates-io]
 # rustpush's own [patch.crates-io] is ignored when it is used as a dependency

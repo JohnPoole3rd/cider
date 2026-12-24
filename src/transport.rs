@@ -153,6 +153,73 @@ fn read_tty_secret(prompt: &str) -> Result<String> {
     result
 }
 
+// ------------------------------------------------------------------ anisette identity
+
+/// The client identity an anisette-v3 server declares at `/v3/client_info`.
+/// Apple's GSA provenance check requires the sign-in's `X-MMe-Client-Info` +
+/// `User-Agent` to match this — the client that minted the anisette machine-id.
+#[derive(Debug, serde::Deserialize)]
+struct AnisetteClientInfo {
+    client_info: String,
+    user_agent: String,
+}
+
+/// Fetch an anisette server's declared client identity (10s timeout). On error the
+/// caller falls back to the fabricated hardware identity.
+async fn fetch_anisette_client_info(url: &str) -> Result<AnisetteClientInfo, reqwest::Error> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let url = format!("{}/v3/client_info", url.trim_end_matches('/'));
+    let info = client.get(url).send().await?.json::<AnisetteClientInfo>().await?;
+    log::debug!("anisette client_info: {info:?}");
+    Ok(info)
+}
+
+/// Whether a sign-in failure is worth retrying with a fresh anisette provider.
+/// Three kinds of failure qualify — all recoverable by wiping the cached ADI
+/// and re-provisioning (which also means a fresh connection):
+///   * machine-identity refusals — Apple's transient refusal of freshly
+///     provisioned machines (since late Dec 2026) surfaces as `-29004`
+///     "environment mismatch" plus the sibling provenance codes `-80044` /
+///     `-80045` — which a fresh ADI fixes;
+///   * transient network errors (timeouts, resets) — a fresh connection can
+///     recover a stalled request;
+///   * transient anisette/provisioning errors (e.g. a `502` from the anisette
+///     server) — re-provisioning from scratch recovers these.
+/// Credentials / 2FA errors are *not* retryable this way and fall through, so
+/// the caller gives up (or surfaces them) instead of burning attempts. The GSA
+/// error's Display is `"{message} ({ec})"`, so a substring match on the
+/// formatted error is enough.
+fn is_retryable_signin(msg: &str) -> bool {
+    // Machine-identity refusals: a fresh anisette provisioning fixes these.
+    let identity_refusal = msg.contains("-29004")
+        || msg.contains("-80044")
+        || msg.contains("-80045")
+        || msg.contains("environment mismatch");
+    // Transient network errors: a fresh provider = a fresh connection, which
+    // can recover a stalled request.
+    let transient_network = msg.contains("timed out")
+        || msg.contains("timeout")
+        || msg.contains("Connection reset")
+        || msg.contains("connection closed");
+    // Transient anisette/provisioning errors (e.g. 502 from the server): the
+    // retry re-provisions from scratch, which recovers these.
+    let transient_anisette =
+        msg.contains("Failed getting anisette data") || msg.contains("Provisioning socket error");
+    // 2FA-delivery (send_2fa) rejections after its own retries: a 401/403 here
+    // is a session-level rejection, so the retry mints a fresh anisette + GSA
+    // session rather than re-hammering the same refused one.
+    let transient_2fa = msg.contains("2fa delivery failed");
+    // Transient server error pages: an Apple endpoint answered with HTML (or
+    // other non-plist) where a plist was expected — typically a 5xx/throttle
+    // error page rather than a malformed-request problem. Re-provisioning and
+    // re-issuing the request recovers these, and this happens before the 2FA
+    // prompt, so retrying consumes no code.
+    let transient_parse = msg.contains("Failed to parse a plist");
+    identity_refusal || transient_network || transient_anisette || transient_2fa || transient_parse
+}
+
 // ------------------------------------------------------------------ transport
 
 pub struct ImessageTransport {
@@ -192,72 +259,219 @@ impl ImessageTransport {
         let password = read_tty_secret("Password: ")?;
 
         // --- 2. GSA sign-in -> IDS/MME delegate tokens --------------------------
-        // Remote anisette-v3 provider (derives anisette data from our identity via
-        // cfg.anisette_url), persisting its cache under state_dir. The login
-        // closures feed credentials to the sign-in flow — 2FA, if Apple asks, is
-        // read from /dev/tty here (never env/argv).
+        // Remote anisette-v3 provider (derives anisette data from our identity
+        // via the server pool in cfg.anisette_servers), persisting its cache
+        // under state_dir. The login closures feed credentials to the sign-in
+        // flow — 2FA, if Apple asks, is read from /dev/tty here (never env/argv).
+        //
+        // Apple's GSA runs a provenance check at sign-in: the platform we claim
+        // in X-MMe-Client-Info must match the platform that minted the anisette
+        // machine-id (ADI). The anisette-v3 servers in the pool all declare a
+        // *Mac* environment, so we claim a modern Mac platform (`macOS;14.x`) —
+        // which also dodges the legacy `Mac OS X;10.x` form that makes Apple's
+        // edge answer the password/2FA steps with an HTML error page instead of
+        // a plist. `login_client_info()` carries the full identity; the
+        // per-server fetch below is only a reachability/declaration probe.
         let login_info = self.os_config.login_client_info();
-        let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(
-            DefaultAnisetteProvider::new(
-                self.cfg.anisette_url.clone(),
+        let primary = self
+            .cfg
+            .anisette_servers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "https://ani.sidestore.io".to_string());
+        if let Ok(id) = fetch_anisette_client_info(&primary).await {
+            log::info!(
+                "anisette server {primary} declares client_info '{}' / UA '{}' — \
+                 claiming a modern Mac to match its Mac environment",
+                id.client_info,
+                id.user_agent
+            );
+        }
+        // Apple has been known to randomly refuse freshly-provisioned machine
+        // identities at GSA sign-in (since late Dec 2026 roughly half of new
+        // ones come back with `-29004` "environment mismatch", or the sibling
+        // provenance refusals `-80044`/`-80045`). That is a *machine-identity*
+        // problem, not an account problem, so the remedy is to mint a fresh
+        // anisette identity and retry rather than hammer the same refused one.
+        // On each rejected attempt we wipe the cached ADI and rebuild the
+        // provider; the credentials + identity above are reused (no re-prompt).
+        // This mirrors what Sidelight/AltServer do to ride out transient
+        // refusals. The window is deliberately generous (~30+ minutes with the
+        // progressive backoff below) because transient failures cluster in
+        // correlated degradation windows — a fixed short delay just re-provisions
+        // into the same throttled window and never gets ahead of it.
+        const MAX_SIGNIN_ATTEMPTS: u32 = 40;
+        let anisette_dir = self.cfg.state_dir.join("anisette");
+        let servers = &self.cfg.anisette_servers;
+        let mut account = None;
+        for attempt in 1..=MAX_SIGNIN_ATTEMPTS {
+            // Rotate across the anisette server pool: a machine-level refusal
+            // is per-machine, so the remedy is a fresh machine minted by the
+            // *next* server, not re-provisioning the same refused one on the
+            // same server. Build a fresh provider each attempt so it mints a
+            // new machine-id; on retries the cached ADI is wiped first so the
+            // provider can't reload the refused one (credentials + identity are
+            // reused — no re-prompt).
+            let server = &servers[(attempt - 1) as usize % servers.len()];
+            if attempt > 1 {
+                let _ = std::fs::remove_file(anisette_dir.join("state.plist"));
+            }
+            let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(
+                DefaultAnisetteProvider::new(
+                    server.clone(),
+                    login_info.clone(),
+                    anisette_dir.clone(),
+                ),
+            )));
+            let (id, pw) = (apple_id.clone(), password.clone());
+            match rustpush::AppleAccount::login(
+                // GSA SRP stretches P₀ = SHA256(password) with PBKDF2-HMAC-SHA256;
+                // the vendored icloud-auth client expects the *pre-hashed* P₀ as
+                // the password and formats it per the selected protocol (raw
+                // digest bytes for s2k, lowercase hex for s2k_fo). SHA256 is
+                // cheap, so recompute on each call (the closure is Fn).
+                move || {
+                    use sha2::{Digest, Sha256};
+                    let hashed = Sha256::digest(pw.as_bytes());
+                    (id.clone(), hashed.to_vec())
+                },
+                move || read_tty_line("2FA code: ").unwrap_or_default(),
                 login_info.clone(),
-                self.cfg.state_dir.join("anisette"),
-            ),
-        )));
-        let account = rustpush::AppleAccount::login(
-            move || (apple_id.clone(), password.clone().into_bytes()),
-            move || read_tty_line("2FA code: ").unwrap_or_default(),
-            login_info,
-            anisette,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("apple account: {e}"))?;
-
-        // --- 3. IDS/MME delegate tokens + authenticate the IDS user -------------
-        let (_, finish) = request_update_account(&account, &*self.os_config)
-            .await
-            .map_err(|e| anyhow::anyhow!("update account: {e}"))?;
-        let delegates = finish
-            .accept_terms(
-                &[LoginDelegate::IDS, LoginDelegate::MobileMe],
-                &account,
-                &*self.os_config,
+                anisette,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("accept terms: {e}"))?;
+            {
+                Ok(ok_account) => {
+                    account = Some(ok_account);
+                    break;
+                }
+                Err(e) => {
+                    let msg = format!("{e}");
+                    if attempt < MAX_SIGNIN_ATTEMPTS && is_retryable_signin(&msg) {
+                        // Two backoff classes:
+                        //  - A 2FA-delivery rejection is usually account-level
+                        //    rate limiting (from repeated sign-ins), not a bad
+                        //    identity, so back off harder and progressively before
+                        //    re-triggering delivery instead of hammering the
+                        //    throttled endpoint and keeping the throttle alive.
+                        //  - Other transient failures (identity refusals, HTML
+                        //    error pages, anisette 5xx) cluster in correlated
+                        //    degradation windows rather than being independent
+                        //    coin flips, so use a progressive backoff that rides
+                        //    the window out instead of re-provisioning every few
+                        //    seconds and never getting ahead of it.
+                        let delay = if msg.contains("2fa delivery failed") {
+                            (30 * attempt).min(180) as u64
+                        } else {
+                            (5 * attempt).min(60) as u64
+                        };
+                        log::warn!(
+                            "sign-in attempt {attempt} failed ({msg}); re-provisioning a \
+                             fresh anisette identity and retrying in {delay}s"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!("apple account: {e}"));
+                }
+            }
+        }
+        let account = account.expect("sign-in loop yields an account or returns early");
 
-        let ids_delegate = delegates
-            .ids
-            .ok_or_else(|| anyhow::anyhow!("no IDS delegate in sign-in response"))?;
-        let ids_user = authenticate_apple(ids_delegate, &*self.os_config)
-            .await
-            .map_err(|e| anyhow::anyhow!("authenticate_apple: {e}"))?;
+        // --- 3-4. Post-login: delegate tokens, IDS auth, APNs + registration ----
+        // These steps are network-heavy and can transiently fail (Apple 5xx,
+        // APNs/IDS connection resets). Retry the whole sequence as a unit — with
+        // the *same* logged-in account, so there's no re-prompt and no re-consumed
+        // 2FA code — before surfacing the error. The window is deliberately
+        // generous (~20+ minutes) because Apple's idmsa delegate endpoint has
+        // been observed holding sustained 503s for many minutes at a time
+        // (rate-limiting from repeated sign-ins, or genuine degradation); a
+        // patient retry with a long backoff cap rides that out instead of
+        // hammering the throttled endpoint or forcing a fresh sign-in + code.
+        const MAX_POST_LOGIN_ATTEMPTS: u32 = 15;
+        let mut im_client: Option<IMClient> = None;
+        let mut my_handle: Option<String> = None;
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..MAX_POST_LOGIN_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt).min(90))).await;
+            }
+            let outcome = async {
+                // --- 3. IDS/MME delegate tokens + authenticate the IDS user -----
+                let (_, finish) = request_update_account(&account, &*self.os_config)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("update account: {e}"))?;
+                let delegates = finish
+                    .accept_terms(
+                        &[LoginDelegate::IDS, LoginDelegate::MobileMe],
+                        &account,
+                        &*self.os_config,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("accept terms: {e}"))?;
+
+                let ids_delegate = delegates
+                    .ids
+                    .ok_or_else(|| anyhow::anyhow!("no IDS delegate in sign-in response"))?;
+                let ids_user = authenticate_apple(ids_delegate, &*self.os_config)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("authenticate_apple: {e}"))?;
+
+                // --- 4. Device identity + push connection + IMClient ------------
+                // Activation (APNs cert via FairPlay) and IDS registration happen
+                // inside APSConnectionResource / IMClient — we supply the identity
+                // + OS config.
+                let handle = ids_user.user_id.clone();
+                let identity = IDSNGMIdentity::new()
+                    .map_err(|e| anyhow::anyhow!("ids identity: {e}"))?;
+                let (conn, conn_err) =
+                    rustpush::APSConnectionResource::new(self.os_config.clone(), None).await;
+                if let Some(e) = conn_err {
+                    return Err(anyhow::anyhow!("aps connection: {e}"));
+                }
+                let im_client = IMClient::new(
+                    conn,
+                    vec![ids_user],
+                    identity,
+                    &[&rustpush::MADRID_SERVICE],
+                    self.cfg.state_dir.join("ids-cache"),
+                    self.os_config.clone(),
+                    Box::new(|users: Vec<rustpush::IDSUser>| {
+                        info!("ids keys updated for {} user(s)", users.len());
+                    }),
+                )
+                .await;
+                Ok::<_, anyhow::Error>((im_client, handle))
+            }
+            .await;
+
+            match outcome {
+                Ok((client, handle)) => {
+                    im_client = Some(client);
+                    my_handle = Some(handle);
+                    break;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "post-login attempt {} failed ({e:#}); retrying the sequence",
+                        attempt + 1
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+        let im_client = im_client.ok_or_else(|| {
+            last_err.unwrap_or_else(|| anyhow::anyhow!("post-login: all attempts failed"))
+        })?;
+        let my_handle = my_handle.unwrap_or_default();
 
         // Remember the bot's own handle so outbound messages have a `sender`.
-        self.my_handles.lock().unwrap().push(ids_user.user_id.clone());
-
-        // --- 4. Device identity + push connection + IMClient ---------------------
-        // Activation (APNs cert via FairPlay) and IDS registration happen inside
-        // APSConnectionResource / IMClient — we supply the identity + OS config.
-        let identity = IDSNGMIdentity::new()
-            .map_err(|e| anyhow::anyhow!("ids identity: {e}"))?;
-        let (conn, conn_err) =
-            rustpush::APSConnectionResource::new(self.os_config.clone(), None).await;
-        if let Some(e) = conn_err {
-            return Err(anyhow::anyhow!("aps connection: {e}"));
+        {
+            let mut handles = self.my_handles.lock().unwrap();
+            if !handles.contains(&my_handle) {
+                handles.push(my_handle);
+            }
         }
-        let im_client = IMClient::new(
-            conn,
-            vec![ids_user],
-            identity,
-            &[&rustpush::MADRID_SERVICE],
-            self.cfg.state_dir.join("ids-cache"),
-            self.os_config.clone(),
-            Box::new(|users: Vec<rustpush::IDSUser>| {
-                info!("ids keys updated for {} user(s)", users.len());
-            }),
-        )
-        .await;
 
         // --- 5. Store the client + start the inbound pump ------------------------
         *self.client.lock().unwrap() = Some(Arc::new(im_client));

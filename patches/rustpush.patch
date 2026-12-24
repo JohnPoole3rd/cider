@@ -1,0 +1,197 @@
+diff --git a/src/auth.rs b/src/auth.rs
+index 3d5e7d9..f0f11df 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -408,20 +408,60 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+         anisette_headers.insert("Cookie", HeaderValue::from_str(cookie).unwrap());
+     }
+ 
+-    let resp = REQWEST.post(os_config.get_login_url())
++    // Accepting terms can transiently fail with Apple 5xx responses or non-plist
++    // HTML error pages. Retry a few times with exponential backoff before giving
++    // up, so a momentary server hiccup doesn't force a full re-sign-in (which
++    // would re-consume a single-use 2FA code).
++    let body = plist_to_string(&request)?;
++    let user_agent = os_config.get_normal_ua("com.apple.iCloudHelper/282");
++    let client_info = os_config.get_mme_clientinfo(&os_config.get_aoskit_version());
++    let nas_qualify = base64_encode(&validation_data);
++
++    const MAX_TERMS_ATTEMPTS: u32 = 5;
++    let mut parsed: Option<plist::Value> = None;
++    let mut last_err: Option<PushError> = None;
++    for attempt in 0..MAX_TERMS_ATTEMPTS {
++        if attempt > 0 {
++            tokio::time::sleep(Duration::from_secs(2u64.pow(attempt).min(15))).await;
++        }
++        let resp = REQWEST.post(os_config.get_login_url())
+             .header("Accept-Encoding", "gzip")
+-            .header("User-Agent", os_config.get_normal_ua("com.apple.iCloudHelper/282"))
+-            .header("X-Mme-Client-Info", os_config.get_mme_clientinfo(&os_config.get_aoskit_version()))
+-            .header("X-Mme-Nas-Qualify", base64_encode(&validation_data))
+-            .header("X-Apple-ADSID", adsid)
++            .header("Content-Type", "text/x-xml-plist")
++            .header("User-Agent", user_agent.clone())
++            .header("X-Mme-Client-Info", client_info.clone())
++            .header("X-Mme-Nas-Qualify", nas_qualify.clone())
++            .header("X-Apple-ADSID", adsid.clone())
+             .headers(anisette_headers.clone())
+-            .basic_auth(username, Some(pet))
+-            .body(plist_to_string(&request)?)
++            .basic_auth(username.clone(), Some(pet.clone()))
++            .body(body.clone())
+             .send()
+             .await?;
+-    let text = resp.text().await?;
+-
+-    let parsed = plist::Value::from_reader(Cursor::new(text.as_str()))?;
++        let status = resp.status();
++        let content_type = resp
++            .headers()
++            .get("content-type")
++            .and_then(|v| v.to_str().ok())
++            .map(|s| s.to_string());
++        let text = resp.text().await?;
++        debug!("login_apple_delegates response: status={status} content_type={content_type:?}");
++
++        // 5xx and non-plist bodies (e.g. HTML error pages) are transient; retry.
++        if status.is_server_error() {
++            last_err = Some(PushError::StatusError(status));
++            continue;
++        }
++        match plist::Value::from_reader(Cursor::new(text.as_str())) {
++            Ok(value) => { parsed = Some(value); break; }
++            Err(err) => {
++                last_err = Some(PushError::PlistError(err));
++                continue;
++            }
++        }
++    }
++    let parsed = match parsed {
++        Some(value) => value,
++        None => return Err(last_err.unwrap_or_else(|| PushError::FailedToAcceptTOS("accept terms: no parsable response".to_string()))),
++    };
+     let parsed_dict = parsed.as_dictionary().unwrap();
+ 
+     if let Some(error) = parsed_dict.get("localizedError") {
+diff --git a/src/lib.rs b/src/lib.rs
+index 0b64545..3d01d32 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -39,7 +39,7 @@ use std::fmt::Debug;
+ pub use icloud_auth::{DefaultAnisetteProvider, FetchedToken, PersistAccountData, GenerateVerificationTokenRequest, default_provider, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber};
+ 
+ pub use util::{DebugRwLock, DebugMutex};
+-use activation::ActivationInfo;
++pub use activation::ActivationInfo;
+ pub use aps::{APSConnectionResource, APSConnection, APSMessage, APSState};
+ use async_trait::async_trait;
+ pub use auth::{request_update_account, TokenProviderState, UpdateAccountFinish, MobileMeDelegateResponse};
+diff --git a/src/util.rs b/src/util.rs
+index 49cf985..c575f64 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -206,6 +206,23 @@ impl<T> DebugRwLock<T> {
+ }
+ 
+ 
++// Test-only knob: if CIDER_LOCAL_IP is set, bind request sockets to that
++// source address. Useful for steering traffic through a VPN interface via
++// source-based policy routing (e.g. Windscribe: `from <tunnel-ip> lookup
++// <table>` -> `default dev windscribe`), no root needed.
++fn apply_local_ip(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
++    match std::env::var("CIDER_LOCAL_IP") {
++        Ok(ip) => match ip.parse::<std::net::IpAddr>() {
++            Ok(addr) => builder.local_address(addr),
++            Err(e) => {
++                warn!("CIDER_LOCAL_IP={ip:?} is not a valid IP ({e}); ignoring");
++                builder
++            }
++        },
++        Err(_) => builder,
++    }
++}
++
+ fn build_proxy() -> Client {
+     let mut headers = HeaderMap::new();
+     headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
+@@ -225,16 +242,18 @@ pub static REQWEST_NO_TIMEOUT: LazyLock<Client> = LazyLock::new(|| {
+     headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
+ 
+ 
+-    reqwest::Client::builder()
+-        .use_rustls_tls()
+-        .default_headers(headers.clone())
+-        .http1_title_case_headers()
+-        .connect_timeout(Duration::from_secs(60))
+-        .tcp_keepalive(Duration::from_secs(30))
+-        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleIncRootCertificate.cer")).unwrap())
+-        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G2.cer")).unwrap())
+-        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G3.cer")).unwrap())
+-        .build().unwrap()
++    apply_local_ip(
++        reqwest::Client::builder()
++            .use_rustls_tls()
++            .default_headers(headers.clone())
++            .http1_title_case_headers()
++            .connect_timeout(Duration::from_secs(60))
++            .tcp_keepalive(Duration::from_secs(30))
++            .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleIncRootCertificate.cer")).unwrap())
++            .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G2.cer")).unwrap())
++            .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G3.cer")).unwrap())
++    )
++    .build().unwrap()
+ });
+ 
+ 
+@@ -244,17 +263,19 @@ pub static REQWEST: LazyLock<Client> = LazyLock::new(|| {
+     headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
+ 
+ 
+-    reqwest::Client::builder()
+-        .use_rustls_tls()
+-        .default_headers(headers.clone())
+-        .http1_title_case_headers()
+-        .connect_timeout(Duration::from_secs(60))
+-        .tcp_keepalive(Duration::from_secs(30))
+-        .timeout(Duration::from_secs(180))
+-        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleIncRootCertificate.cer")).unwrap())
+-        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G2.cer")).unwrap())
+-        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G3.cer")).unwrap())
+-        .build().unwrap()
++    apply_local_ip(
++        reqwest::Client::builder()
++            .use_rustls_tls()
++            .default_headers(headers.clone())
++            .http1_title_case_headers()
++            .connect_timeout(Duration::from_secs(60))
++            .tcp_keepalive(Duration::from_secs(30))
++            .timeout(Duration::from_secs(180))
++            .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleIncRootCertificate.cer")).unwrap())
++            .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G2.cer")).unwrap())
++            .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G3.cer")).unwrap())
++    )
++    .build().unwrap()
+ });
+ 
+ pub static CARRIER_REQWEST: LazyLock<Client> = LazyLock::new(|| {
+@@ -262,12 +283,14 @@ pub static CARRIER_REQWEST: LazyLock<Client> = LazyLock::new(|| {
+     let mut headers = HeaderMap::new();
+     headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
+ 
+-    reqwest::Client::builder()
+-        // we need native TLS because carriers suck at providing modern TLS ciphers (with PFS)
+-        .use_native_tls()
+-        .default_headers(headers.clone())
+-        .http1_title_case_headers()
+-        .build().unwrap()
++    apply_local_ip(
++        reqwest::Client::builder()
++            // we need native TLS because carriers suck at providing modern TLS ciphers (with PFS)
++            .use_native_tls()
++            .default_headers(headers.clone())
++            .http1_title_case_headers()
++    )
++    .build().unwrap()
+ });
+ 
+ pub fn get_nested_value<'s>(val: &'s Value, path: &[&str]) -> Option<&'s Value> {

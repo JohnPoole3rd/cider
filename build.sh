@@ -40,6 +40,27 @@ if ! grep -q "^pub use activation::ActivationInfo;" "$VENDOR/src/lib.rs"; then
   echo "==> patched vendor/rustpush: re-export ActivationInfo"
 fi
 
+# --- 2b. apply resilience patches ----------------------------------------------
+# cider's fixes on top of the pinned upstream revs — retry loops around
+# flaky Apple endpoints (idmsa delegate tokens, GSA 2FA delivery, IDS/APNs
+# registration) and graceful anisette error handling — are encoded as patch
+# files so a fresh clone reproduces them. Idempotent: skips patches already
+# applied; fails loudly if the vendored rev has drifted.
+apply_vendor_patch() {
+  local dir="$1" patch="$2"
+  if git -C "$dir" apply --check "$(pwd)/$patch" 2>/dev/null; then
+    git -C "$dir" apply "$(pwd)/$patch"
+    echo "==> applied $patch to $dir"
+  elif git -C "$dir" apply --reverse --check "$(pwd)/$patch" 2>/dev/null; then
+    echo "==> $patch already applied to $dir"
+  else
+    echo "error: $patch does not apply to $dir (vendored rev drifted? regenerate with git diff)" >&2
+    return 1
+  fi
+}
+apply_vendor_patch "$VENDOR" "patches/rustpush.patch"
+apply_vendor_patch "$VENDOR/third_party/apple-private-apis" "patches/apple-private-apis.patch"
+
 # --- 3. FairPlay certificates --------------------------------------------------
 # activation.rs signs activation requests with 10 numbered FairPlay key pairs:
 #   certs/fairplay/<id>.crt = DER certificate
