@@ -739,7 +739,7 @@ impl ImessageTransport {
                 let ids_delegate = delegates
                     .ids
                     .ok_or_else(|| anyhow::anyhow!("no IDS delegate in sign-in response"))?;
-                let ids_user = authenticate_apple(ids_delegate, &*self.os_config)
+                let mut ids_user = authenticate_apple(ids_delegate, &*self.os_config)
                     .await
                     .map_err(|e| anyhow::anyhow!("authenticate_apple: {e}"))?;
 
@@ -747,7 +747,12 @@ impl ImessageTransport {
                 // Activation (APNs cert via FairPlay) and IDS registration happen
                 // inside APSConnectionResource / IMClient — we supply the identity
                 // + OS config.
-                let handle = ids_user.user_id.clone();
+                // The bot's identity is the address it was set up with:
+                // registration claims only that handle (preferred_handle) and
+                // outbound replies send from it — not the internal realm id
+                // (D:<dsid>) that authenticate_apple assigns as user_id.
+                ids_user.preferred_handle = Some(apple_id.clone());
+                let handle = apple_id.clone();
                 // Reuse the device's IDS identity across restarts: Apple limits
                 // IDS registrations per serial, so minting a fresh identity
                 // every run burns that budget and orphans NGM key state.
@@ -1056,7 +1061,7 @@ fn to_inbound(
     let is_from_me = inst
         .sender
         .as_deref()
-        .map_or(false, |s| my_handles.iter().any(|h| h == s));
+        .map_or(false, |s| my_handles.iter().any(|h| h.eq_ignore_ascii_case(s)));
 
     Some(InboundMessage {
         chat_id,

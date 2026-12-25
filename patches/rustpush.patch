@@ -50,7 +50,7 @@ index d9b2d36..1b5b9c1 100644
      
      let parsed: Value = plist::from_bytes(captures[1].as_bytes())?;
 diff --git a/src/auth.rs b/src/auth.rs
-index 3d5e7d9..47aaccd 100644
+index 3d5e7d9..dfab4b6 100644
 --- a/src/auth.rs
 +++ b/src/auth.rs
 @@ -217,6 +217,13 @@ impl<T: AnisetteProvider> TokenProvider<T> {
@@ -241,7 +241,7 @@ index 3d5e7d9..47aaccd 100644
  }
  
  fn generate_auth_csr(user_id: &str) -> Result<(RsaKey, Vec<u8>), PushError> {
-@@ -547,7 +659,13 @@ async fn authenticate(os_config: &dyn OSConfig, user_id: &str, request: Value, u
+@@ -547,11 +659,18 @@ async fn authenticate(os_config: &dyn OSConfig, user_id: &str, request: Value, u
          return Err(PushError::CertError(plist::from_bytes(&resp)?))
      }
  
@@ -256,7 +256,12 @@ index 3d5e7d9..47aaccd 100644
      
      Ok(IDSUser {
          auth_keypair: keypair,
-@@ -572,7 +690,18 @@ pub struct AuthPhone {
+         user_id: user_id.to_string(),
++        preferred_handle: None,
+         registration: HashMap::new(),
+         user_type,
+         protocol_version: os_config.get_protocol_version(),
+@@ -572,7 +691,18 @@ pub struct AuthPhone {
  }
  
  pub async fn authenticate_apple(ids_delegate: IDSDelegateResponse, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
@@ -276,6 +281,14 @@ index 3d5e7d9..47aaccd 100644
  }
  
  pub async fn authenticate_phone(number: &str, phone: AuthPhone, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
+@@ -671,6 +801,7 @@ pub async fn authenticate_smsless(auth: &PhoneNumberResponse, host: &str, os_con
+     Ok(IDSUser {
+         auth_keypair: keypair,
+         user_id: user_id.to_string(),
++        preferred_handle: None,
+         registration: HashMap::new(),
+         user_type: IDSUserType::Phone,
+         protocol_version: os_config.get_protocol_version(),
 diff --git a/src/ids/identity_manager.rs b/src/ids/identity_manager.rs
 index 02392e1..6d52704 100644
 --- a/src/ids/identity_manager.rs
@@ -314,6 +327,58 @@ index 02392e1..6d52704 100644
              } else {
                  err
              })
+diff --git a/src/ids/user.rs b/src/ids/user.rs
+index 817a504..0e479f2 100644
+--- a/src/ids/user.rs
++++ b/src/ids/user.rs
+@@ -622,6 +622,10 @@ struct HandleResult {
+ pub struct IDSUser {
+     pub auth_keypair: KeyPairNew<RsaKey>,
+     pub user_id: String,
++    /// When set, registration claims only this handle (the address the bridge
++    /// was set up with) instead of every address reachable on the account.
++    #[serde(default)]
++    pub preferred_handle: Option<String>,
+     #[serde(default)]
+     pub registration: HashMap<String, IDSRegistration>,
+     pub user_type: IDSUserType,
+@@ -1033,12 +1037,35 @@ impl IDSService {
+     }
+ }
+ 
++/// Normalize a handle for comparison: lowercase alphanumerics only, so email
++/// casing and phone-formatting variants of the same address match.
++fn normalize_handle(handle: &str) -> String {
++    handle
++        .chars()
++        .filter(|c| c.is_ascii_alphanumeric())
++        .flat_map(|c| c.to_lowercase())
++        .collect()
++}
++
+ pub async fn register(config: &dyn OSConfig, aps: &APSState, id_services: &[&'static IDSService], users: &mut [IDSUser], identity: &IDSNGMIdentity) -> Result<(), PushError> {
+     info!("registering!");
+ 
+     let mut possible_handles: HashMap<String, Vec<String>> = HashMap::new();
+     for user in users.iter() {
+-        possible_handles.insert(user.user_id.clone(), user.get_possible_handles(aps).await?);
++        let mut handles = user.get_possible_handles(aps).await?;
++        // With a preferred handle set, register only that address (the one the
++        // bridge was set up with) rather than every address on the account.
++        if let Some(preferred) = user.preferred_handle.as_deref() {
++            let kept: Vec<String> = handles
++                .iter()
++                .filter(|h| normalize_handle(h) == normalize_handle(preferred))
++                .cloned()
++                .collect();
++            if !kept.is_empty() {
++                handles = kept;
++            }
++        }
++        possible_handles.insert(user.user_id.clone(), handles);
+     }
+ 
+     let identity_key = identity.legacy.encode()?;
 diff --git a/src/lib.rs b/src/lib.rs
 index 0b64545..0f216da 100644
 --- a/src/lib.rs
