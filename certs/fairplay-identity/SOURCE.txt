@@ -1,0 +1,25 @@
+Canonical FairPlay identity used for Apple device activation (albert.apple.com).
+
+Format (what activation.rs include_bytes!()s into the 10 numbered slots):
+  fairplay.crt = concatenated DER certificate chain (3 certs):
+     leaf  CN=APN.3333AF100723AF0002AF000001, OU=Apple FairPlay, O=Apple Inc., C=US
+     inter CN=Apple FairPlay Certification Authority
+     root  CN=Apple Root CA (self-signed)
+  fairplay.pem = matching RSA-1024 DER private key (PKCS#8), verified to match the
+     leaf public key (identical modulus).
+
+Why a real chain: Apple verifies the FairPlay signature (RSA-SHA1 PKCS#1 over the
+serialized ActivationInfoXML) against FairPlayCertChain and requires the chain to
+anchor to an Apple-trusted CA. Self-signed placeholders fail with
+SIGNATURE_VERIFICATION_FAILED; leaf-only or leaf+CA (no root) are also refused.
+
+Provenance: community-extracted Apple FairPlay identity (the same class of key that
+pypush / OpenBubbles / BlueBubbles reuse). Fetched from
+  https://github.com/jasonlaguidice/imessage  (commit 68fe7f5)
+  path rustpush/certs/legacy-fairplay/{fairplay.crt,fairplay.pem}
+(originally the Offline-DC/rustpush 130fce3f community identity).
+
+Note: the leaf's printed validity window is stale (2010-2015) — typical for
+community-extracted FairPlay identities; activation validates the chain + signature,
+not the leaf's wall-clock dates. If Apple tightens expiry enforcement, swap in a
+freshly extracted identity here (same file names) and re-run build.sh.

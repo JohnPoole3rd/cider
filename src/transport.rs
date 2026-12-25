@@ -14,25 +14,34 @@
 //!   5. pump inbound push -> `IMClient::handle` -> `InboundMessage` -> channel;
 //!   6. `send_reply` builds a `MessageInst` and hands it to `IMClient::send`.
 //!
-//! State (tokens, IDS identity, activation) is persisted under `state_dir` so
-//! only the *first* run is interactive; later runs reload and re-register.
+//! State is persisted under `state_dir` so restarts reuse it instead of
+//! starting fresh: the keystore (device keys, `keystore.plist` — installed by
+//! `crate::keystore` before this runs), the GSA account session (tokens, dsid,
+//! adsid — `account.plist`), the IDS device identity (`ids-identity.bin`), the
+//! activated APS state (`aps-state.plist`), and the chat-id registry
+//! (`chats.json`). A restart that finds a matching session with a still-fresh
+//! PET *skips* the credential prompts and the GSA SRP + 2FA flow entirely (see
+//! `signin_attempt`'s resume fast-path); only a first run — or a session whose
+//! PET has aged past the grace window — prompts.
 //!
 //! Signatures verified against the vendored rustpush revision (see
 //! `vendor/RUSTPUSH_REV`); rustpush has no stable API, so re-check them when you
 //! bump the vendor pin.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use log::info;
-use omnisette::{AnisetteClient, DefaultAnisetteProvider};
+use omnisette::{AnisetteClient, AnisetteProvider, AnisetteState, DefaultAnisetteProvider};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use rustpush::{
-    authenticate_apple, request_update_account, ConversationData, IDSNGMIdentity, IMClient,
-    LoginDelegate, Message, MessageInst, MessagePart, MessageType, NormalMessage,
+    authenticate_apple, request_update_account, APSState, ArcAnisetteClient, ConversationData,
+    IDSNGMIdentity, IMClient, LoginClientInfo, LoginDelegate, LoginState, Message, MessageInst,
+    MessagePart, MessageType, NormalMessage, OSConfig, PersistAccountData, VerifyBody,
 };
 
 use crate::config::SidecarConfig;
@@ -70,12 +79,19 @@ pub struct InboundMessage {
 /// rustpush identifies conversations by participant handles, but the bridge uses
 /// integer `chat_id`s (for `chat_filter` + routing a reply). This registry maps a
 /// stable conversation key <-> an integer id, assigning ids on first sight.
+///
+/// When built via [`ChatRegistry::persistent`], the registry is reloaded from
+/// (and saved back to) a JSON file on every change, so a chat's id — part of the
+/// webhook contract agents key per-chat state on — stays stable across restarts.
+#[derive(Serialize, Deserialize)]
 pub struct ChatRegistry {
     entries: HashMap<String, ChatEntry>,
     next_id: i64,
+    #[serde(skip)]
+    path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatEntry {
     pub chat_id: i64,
     pub participants: Vec<String>,
@@ -83,35 +99,85 @@ pub struct ChatEntry {
 }
 
 impl ChatRegistry {
+    /// In-memory-only registry (ids start at 1 and are not persisted).
     pub fn new() -> Self {
-        Self { entries: HashMap::new(), next_id: 1 }
+        Self { entries: HashMap::new(), next_id: 1, path: None }
+    }
+
+    /// Persistent registry: loads `path` if it exists (a missing or corrupt
+    /// file falls back to a fresh registry), and saves on every change.
+    pub fn persistent(path: PathBuf) -> Self {
+        let mut reg = Self::new();
+        reg.path = Some(path.clone());
+        if let Ok(bytes) = std::fs::read(&path) {
+            match serde_json::from_slice::<ChatRegistry>(&bytes) {
+                Ok(loaded) => {
+                    log::info!(
+                        "loaded {} persisted chat id(s) from {}",
+                        loaded.entries.len(),
+                        path.display()
+                    );
+                    reg.entries = loaded.entries;
+                    reg.next_id = loaded.next_id;
+                }
+                Err(e) => log::warn!("chat registry unreadable ({e}); starting fresh"),
+            }
+        }
+        reg
     }
 
     /// Assign (or reuse) an integer chat id for a conversation. `key` is a stable
-    /// identifier: the group name (or sorted participant list), or the peer for DMs.
+    /// identifier (see [`chat_key`]). Existing entries have their display
+    /// metadata refreshed (renames, participant changes) without the id moving.
     pub fn identify(&mut self, key: String, participants: Vec<String>, chat_name: Option<String>) -> i64 {
-        if let Some(e) = self.entries.get(&key) {
-            return e.chat_id;
+        if let Some(e) = self.entries.get_mut(&key) {
+            let mut changed = false;
+            if chat_name.is_some() && chat_name.as_ref() != e.chat_name.as_ref() {
+                e.chat_name = chat_name;
+                changed = true;
+            }
+            if participants != e.participants {
+                e.participants = participants;
+                changed = true;
+            }
+            // Copy the id out before saving, so the `entries` borrow ends and
+            // `save` can take `&self`.
+            let chat_id = e.chat_id;
+            if changed {
+                self.save();
+            }
+            return chat_id;
         }
         let chat_id = self.next_id;
         self.next_id += 1;
         self.entries.insert(key, ChatEntry { chat_id, participants, chat_name });
+        self.save();
         chat_id
     }
 
     pub fn lookup(&self, chat_id: i64) -> Option<&ChatEntry> {
         self.entries.values().find(|e| e.chat_id == chat_id)
     }
-}
 
-/// A stable key for a conversation: groups are keyed by their name (or sorted
-/// participant set, so the same group always maps to the same id), DMs by the peer.
-fn chat_key(participants: &[String], cv_name: &Option<String>) -> String {
-    if let Some(name) = cv_name {
-        if !name.is_empty() {
-            return format!("group:{name}");
+    /// Persist the registry (no-op for in-memory registries). Best-effort: a
+    /// failed write only costs id stability on the next restart.
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        match serde_json::to_vec_pretty(self) {
+            Ok(bytes) => {
+                if let Err(e) = std::fs::write(path, bytes) {
+                    log::warn!("could not persist chat registry: {e}");
+                }
+            }
+            Err(e) => log::warn!("could not serialize chat registry: {e}"),
         }
     }
+}
+
+/// A stable key for a conversation: groups are keyed by their sorted
+/// participant set — immutable, so the same group keeps the same id across
+/// renames and membership is display metadata only — and DMs by the peer.
+fn chat_key(participants: &[String]) -> String {
     if participants.len() > 2 {
         let mut p = participants.to_vec();
         p.sort();
@@ -220,6 +286,224 @@ fn is_retryable_signin(msg: &str) -> bool {
     identity_refusal || transient_network || transient_anisette || transient_2fa || transient_parse
 }
 
+/// Whether a sign-in / post-login error means Apple rejected the *session* (the
+/// PET authenticating the delegate step), as opposed to a transient
+/// network/identity problem. These are the `PushError` shapes the delegate
+/// endpoint returns when the PET is stale or refused:
+///   * `UnauthorizedAccountError` — "You need to add a trusted phone number…"
+///     (Apple's generic catch-all for "can't authenticate this session");
+///   * `MobileMeError` — "Failed to authenticate. Try logging in to
+///     account.apple.com…";
+///   * `AuthError` — "Authentication error error: …" (non-zero status, no
+///     localizedError).
+/// Retrying the same session fails identically, so the remedy is a full
+/// re-authentication (fresh PET), not another retry of the same sequence.
+fn is_auth_failure(msg: &str) -> bool {
+    msg.contains("You need to add a trusted phone number")
+        || msg.contains("Failed to authenticate")
+        || msg.contains("Authentication error")
+}
+
+/// How stale the persisted PET may be and still let a restart resume without
+/// 2FA. Its nominal TTL is ~5 min, and Apple's idmsa edge accepts
+/// recently-issued PETs somewhat past that — but not indefinitely: a PET that
+/// has aged well beyond its usable life 401s at the delegate step, which
+/// forces a full re-sign-in anyway (plus a possible 2FA re-prompt). A ~30-min
+/// window keeps the common restart-and-reuse case on the resume fast path
+/// while steering clearly-stale PETs to the full flow, which mints a fresh
+/// PET the delegate actually accepts.
+const RESUME_PET_GRACE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The resume gate: a persisted session is reusable *without* 2FA when it
+/// belongs to the account being signed in (matching username, non-empty ADSID,
+/// non-zero DSID) **and** still holds a valid (unexpired) PET. The PET-validity
+/// check itself lives on the account ([`rustpush::AppleAccount::has_valid_pet`]);
+/// this pure predicate is the rest of the decision, factored out so it is
+/// trivially unit-testable. When it returns false the caller falls back to a
+/// full GSA SRP + 2FA sign-in.
+fn persisted_session_resumable(
+    persisted_username: &str,
+    apple_id: &str,
+    adsid: &str,
+    dsid: u64,
+    pet_valid: bool,
+) -> bool {
+    persisted_username == apple_id && !adsid.is_empty() && dsid != 0 && pet_valid
+}
+
+// ------------------------------------------------------------------ sign-in
+
+/// One sign-in attempt: construct an `AppleAccount` with session persistence
+/// wired in, then drive the GSA login + 2FA state machine (the same states
+/// `AppleAccount::login_with_anisette` handles, with cider's best-effort
+/// delivery-trigger semantics).
+///
+/// Persistence: `persisted` (reloaded from `account.plist` by the caller, if
+/// any) seeds the account, and the `update_persist` callback writes the
+/// session material (tokens, dsid, adsid, hashed password) back to
+/// `account_path` as the login flow produces it — so a restart reuses the
+/// session instead of discarding it. 2FA codes are read from /dev/tty only.
+///
+/// `force_full` skips the resume fast-path and always runs the full GSA SRP +
+/// 2FA flow — used when the persisted session's PET has been rejected (e.g. the
+/// delegate step 401s on a stale PET), so a fresh PET is minted rather than
+/// reusing one the edge won't accept.
+async fn signin_attempt<T: AnisetteProvider>(
+    apple_id: &str,
+    password_hash: Vec<u8>,
+    login_info: LoginClientInfo,
+    anisette: ArcAnisetteClient<T>,
+    persisted: Option<PersistAccountData>,
+    account_path: PathBuf,
+    force_full: bool,
+) -> Result<rustpush::AppleAccount<T>> {
+    let mut account = rustpush::AppleAccount::new_with_anisette(
+        login_info,
+        anisette,
+        persisted,
+        Box::new(move |data: &PersistAccountData| {
+            // Best-effort: a failed write only costs session reuse on the next
+            // restart, it must not kill an otherwise-good sign-in.
+            if let Err(e) = save_persisted_account(&account_path, data) {
+                log::warn!("failed to persist account state: {e:#}");
+            }
+        }),
+    )?;
+
+    // Resume fast-path: reuse a persisted session (matching username, ADSID and
+    // DSID) whose PET is still usable. Apple's idmsa edge accepts the stored
+    // PET without a new 2FA challenge — the PET proves 2FA was already
+    // completed and the anisette machine identity is consistent — so skip the
+    // GSA SRP + 2FA flow entirely and hand the account straight to post-login
+    // (delegates, IDS, APNs). The post-login steps only need the PET +
+    // persisted context + anisette (provisioned lazily), none of which
+    // `login_email_pass` uniquely provides, so this is safe. The PET window is
+    // generous (`RESUME_PET_GRACE`) because Apple accepts recently-issued PETs
+    // well past their nominal ~5-min TTL; once it ages past the grace window we
+    // fall through to the full flow below — which reuses the stored username +
+    // hashed password, so only a 2FA code is re-entered, not the full
+    // credentials. This is what keeps a restart from re-prompting for 2FA on
+    // every test.
+    let pet_resumable = account.has_resumable_pet(RESUME_PET_GRACE);
+    let resumable = !force_full
+        && account.persisted.as_ref().map_or(false, |p| {
+            persisted_session_resumable(&p.username, apple_id, &p.adsid, p.dsid, pet_resumable)
+        });
+    if resumable {
+        log::info!(
+            "resuming persisted session for {apple_id} (fresh PET) — skipping GSA + 2FA"
+        );
+        return Ok(account);
+    }
+
+    let mut response = account.login_email_pass(apple_id, &password_hash).await?;
+    loop {
+        match response {
+            LoginState::Needs2FAVerification => {
+                response =
+                    account.verify_2fa(read_tty_line("2FA code: ").unwrap_or_default()).await?;
+            }
+            LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
+                // The delivery triggers are best-effort. Apple typically pushes
+                // the 2FA code on the 409 itself, so a rejected trigger (e.g.
+                // 401/403 from account-level rate limiting after repeated
+                // sign-ins) shouldn't fail the whole sign-in — fall through to
+                // the verification step either way.
+                let _ = account.send_2fa_to_devices().await;
+
+                // Target the account's *real* trusted phone for the SMS trigger
+                // rather than hardcoding id 1. get_auth_extras can itself be
+                // rate-limited, so this is best-effort with a sensible fallback;
+                // either way the prompt still appears.
+                let phone_id = match account.get_auth_extras().await {
+                    Ok(extras) if extras.sms_target().is_some() => {
+                        let phone = extras.sms_target().unwrap();
+                        info!(
+                            "2FA SMS target: {} (id {})",
+                            phone.number_with_dial_code, phone.id
+                        );
+                        phone.id
+                    }
+                    _ => 1,
+                };
+
+                response = account
+                    .send_sms_2fa_to_devices(phone_id)
+                    .await
+                    .unwrap_or_else(|_| LoginState::NeedsSMS2FAVerification(VerifyBody::sms(phone_id)));
+            }
+            LoginState::NeedsSMS2FAVerification(body) => {
+                // The 6-digit code is validated against the account's pending
+                // challenge, not the client that triggered the send. So if the
+                // SMS never arrives (Apple's per-number throttle), the user can
+                // force a fresh send from iCloud.com and type that code here.
+                info!("SMS 2FA triggered. No text within a minute? Sign in at appleid.apple.com and force a code send — that code verifies here too, then enter it below.");
+                response = account
+                    .verify_sms_2fa(
+                        read_tty_line("2FA code (no SMS? force one at iCloud.com): ").unwrap_or_default(),
+                        body,
+                    )
+                    .await?;
+            }
+            LoginState::NeedsLogin => {
+                response = account.login_email_pass(apple_id, &password_hash).await?;
+            }
+            LoginState::LoggedIn => break,
+            LoginState::NeedsExtraStep(step) => {
+                // An unrecognized extra step is only fatal if there's no usable
+                // session; with a PET token the account is still usable.
+                if account.get_pet().is_some() {
+                    break;
+                }
+                return Err(anyhow::anyhow!("unsupported extra step: {step}"));
+            }
+        }
+    }
+    Ok(account)
+}
+
+/// Load persisted GSA session material (written by [`save_persisted_account`]).
+/// `None` when absent or unreadable — the login flow then starts a fresh
+/// session (it resets its own persisted data on a username change anyway).
+fn load_persisted_account(path: &Path) -> Option<PersistAccountData> {
+    match std::fs::read(path) {
+        Ok(bytes) => match plist::from_bytes::<PersistAccountData>(&bytes) {
+            Ok(p) => {
+                log::info!("loaded persisted account session from {}", path.display());
+                Some(p)
+            }
+            Err(e) => {
+                log::warn!("persisted account session unreadable ({e}); starting fresh");
+                None
+            }
+        },
+        Err(_) => None,
+    }
+}
+
+/// Write GSA session material (tokens, dsid, adsid, hashed password) as a
+/// plist — owner-only, inside the 0700 state dir. Called from the account's
+/// `update_persist` callback as the login flow produces the data.
+fn save_persisted_account(path: &Path, data: &PersistAccountData) -> Result<()> {
+    let mut buf: Vec<u8> = Vec::new();
+    plist::to_writer_binary(&mut buf, data)?;
+    write_private_file(path, &buf)?;
+    log::debug!("persisted account session -> {}", path.display());
+    Ok(())
+}
+
+/// Write a file owner-only (0600) — for state-dir material that holds secrets
+/// or device identity.
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ transport
 
 pub struct ImessageTransport {
@@ -237,10 +521,13 @@ pub struct ImessageTransport {
 
 impl ImessageTransport {
     pub fn new(cfg: SidecarConfig, os_config: MacBotConfig, tx: mpsc::Sender<InboundMessage>) -> Self {
+        // Chat ids are part of the webhook contract, so the registry persists
+        // under the state dir (restarts keep handing agents the same ids).
+        let registry = ChatRegistry::persistent(cfg.state_dir.join("chats.json"));
         Self {
             os_config: Arc::new(os_config),
             cfg,
-            registry: Arc::new(Mutex::new(ChatRegistry::new())),
+            registry: Arc::new(Mutex::new(registry)),
             my_handles: Mutex::new(Vec::new()),
             tx,
             client: Mutex::new(None),
@@ -254,9 +541,53 @@ impl ImessageTransport {
         std::fs::create_dir_all(&self.cfg.state_dir)
             .map_err(|e| anyhow::anyhow!("state dir: {e}"))?;
 
-        // --- 1. Interactive sign-in: Apple ID + password (+ 2FA) at /dev/tty ----
-        let apple_id = read_tty_line("Apple ID (email or phone): ")?;
-        let password = read_tty_secret("Password: ")?;
+        // --- 1. Credentials: Apple ID + password (+ 2FA if asked) -------------
+        // A restart should not re-type credentials. If `account.plist` holds a
+        // prior session, its username is offered as the default — one Enter
+        // accepts it (typing a different address starts a fresh sign-in) — and
+        // the stored pre-hashed password is reused without a prompt. Only a
+        // *new* account (or a session with no stored password) prompts. The
+        // update_persist callback overwrites account.plist as sign-in produces
+        // new session material.
+        let account_path = self.cfg.state_dir.join("account.plist");
+        let persisted = load_persisted_account(&account_path);
+        let (default_id, stored_hash) = match persisted.as_ref() {
+            Some(p) if !p.username.is_empty() => (
+                p.username.clone(),
+                (!p.hashed_password.is_empty()).then(|| p.hashed_password.clone()),
+            ),
+            _ => (String::new(), None),
+        };
+        let prompt = if default_id.is_empty() {
+            "Apple ID (email or phone): ".to_string()
+        } else {
+            format!(
+                "Apple ID [{default_id}] (Enter to resume, or type a different address): "
+            )
+        };
+        let entered = read_tty_line(&prompt)?;
+        let trimmed = entered.trim();
+        // One Enter accepts the persisted default; anything else is a fresh
+        // account.
+        let accepted_default = trimmed.is_empty();
+        let apple_id = if accepted_default {
+            default_id
+        } else {
+            trimmed.to_string()
+        };
+        // GSA SRP stretches P₀ = SHA256(password) with PBKDF2-HMAC-SHA256; the
+        // vendored icloud-auth client expects the *pre-hashed* P₀ (raw digest
+        // bytes) as the password. A resumed account already has it stored; a
+        // fresh one is computed here from the TTY password (read once, never
+        // env/argv).
+        let password_hash = match (stored_hash, accepted_default) {
+            (Some(h), true) => h,
+            _ => {
+                let password = read_tty_secret("Password: ")?;
+                use sha2::{Digest, Sha256};
+                Sha256::digest(password.as_bytes()).to_vec()
+            }
+        };
 
         // --- 2. GSA sign-in -> IDS/MME delegate tokens --------------------------
         // Remote anisette-v3 provider (derives anisette data from our identity
@@ -267,11 +598,11 @@ impl ImessageTransport {
         // Apple's GSA runs a provenance check at sign-in: the platform we claim
         // in X-MMe-Client-Info must match the platform that minted the anisette
         // machine-id (ADI). The anisette-v3 servers in the pool all declare a
-        // *Mac* environment, so we claim a modern Mac platform (`macOS;14.x`) —
-        // which also dodges the legacy `Mac OS X;10.x` form that makes Apple's
-        // edge answer the password/2FA steps with an HTML error page instead of
-        // a plist. `login_client_info()` carries the full identity; the
-        // per-server fetch below is only a reachability/declaration probe.
+        // *Mac* environment at /v3/client_info (the functional ones declare
+        // `Mac OS X;10.12.6;16G29` on a MacBookPro13,3), so we claim that same
+        // Mac platform — a mismatched platform is refused with -29004.
+        // `login_client_info()` carries the full identity; the per-server fetch
+        // below is only a reachability/declaration probe.
         let login_info = self.os_config.login_client_info();
         let primary = self
             .cfg
@@ -316,28 +647,29 @@ impl ImessageTransport {
             if attempt > 1 {
                 let _ = std::fs::remove_file(anisette_dir.join("state.plist"));
             }
-            let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(
-                DefaultAnisetteProvider::new(
-                    server.clone(),
-                    login_info.clone(),
-                    anisette_dir.clone(),
-                ),
-            )));
-            let (id, pw) = (apple_id.clone(), password.clone());
-            match rustpush::AppleAccount::login(
-                // GSA SRP stretches P₀ = SHA256(password) with PBKDF2-HMAC-SHA256;
-                // the vendored icloud-auth client expects the *pre-hashed* P₀ as
-                // the password and formats it per the selected protocol (raw
-                // digest bytes for s2k, lowercase hex for s2k_fo). SHA256 is
-                // cheap, so recompute on each call (the closure is Fn).
-                move || {
-                    use sha2::{Digest, Sha256};
-                    let hashed = Sha256::digest(pw.as_bytes());
-                    (id.clone(), hashed.to_vec())
-                },
-                move || read_tty_line("2FA code: ").unwrap_or_default(),
+            let mut provider = DefaultAnisetteProvider::new(
+                server.clone(),
+                login_info.clone(),
+                anisette_dir.clone(),
+            );
+            // Bind the anisette machine identity to the hardware UDID, so
+            // X-Mme-Device-Id / X-Apple-I-MD-LU match the platform UUID the
+            // NAC validation blob embeds — one coherent device story across
+            // the anisette, GSA, and NAC layers (a real Mac's anisette
+            // device-id *is* its IOPlatformUUID). Pre-setting the state also
+            // sidesteps any stale state.plist from a prior identity; the ADI
+            // is re-provisioned against this fixed device-id.
+            provider.state =
+                Some(AnisetteState::with_device_uuid(&self.os_config.get_device_uuid()));
+            let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(provider)));
+            match signin_attempt(
+                &apple_id,
+                password_hash.clone(),
                 login_info.clone(),
                 anisette,
+                persisted.clone(),
+                account_path.clone(),
+                false,
             )
             .await
             {
@@ -376,7 +708,7 @@ impl ImessageTransport {
                 }
             }
         }
-        let account = account.expect("sign-in loop yields an account or returns early");
+        let mut account = account.expect("sign-in loop yields an account or returns early");
 
         // --- 3-4. Post-login: delegate tokens, IDS auth, APNs + registration ----
         // These steps are network-heavy and can transiently fail (Apple 5xx,
@@ -422,12 +754,65 @@ impl ImessageTransport {
                 // inside APSConnectionResource / IMClient — we supply the identity
                 // + OS config.
                 let handle = ids_user.user_id.clone();
-                let identity = IDSNGMIdentity::new()
-                    .map_err(|e| anyhow::anyhow!("ids identity: {e}"))?;
+                // Reuse the device's IDS identity across restarts: Apple limits
+                // IDS registrations per serial, so minting a fresh identity
+                // every run burns that budget and orphans NGM key state.
+                // save/restore are keystore-encrypted, so the keystore must be
+                // initialized before connect() (main.rs does that).
+                let ids_identity_path = self.cfg.state_dir.join("ids-identity.bin");
+                let identity = match std::fs::read(&ids_identity_path) {
+                    Ok(blob) => match IDSNGMIdentity::restore(&blob, "cider") {
+                        Ok(id) => {
+                            log::info!("reusing persisted IDS device identity");
+                            id
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "could not restore IDS identity ({e}); minting a fresh one"
+                            );
+                            IDSNGMIdentity::new()
+                                .map_err(|e| anyhow::anyhow!("ids identity: {e}"))?
+                        }
+                    },
+                    Err(_) => {
+                        let id = IDSNGMIdentity::new()
+                            .map_err(|e| anyhow::anyhow!("ids identity: {e}"))?;
+                        match id.save("cider") {
+                            Ok(blob) => {
+                                if let Err(e) = write_private_file(&ids_identity_path, &blob) {
+                                    log::warn!("could not persist IDS identity: {e}");
+                                }
+                            }
+                            Err(e) => log::warn!(
+                                "could not encrypt IDS identity for storage ({e}); \
+                                 continuing without persistence"
+                            ),
+                        }
+                        id
+                    }
+                };
+                // Reuse the activated APS state (APNs token + FairPlay keypair)
+                // across restarts — without it every boot re-runs device
+                // activation.
+                let aps_path = self.cfg.state_dir.join("aps-state.plist");
+                let aps_state: Option<APSState> =
+                    std::fs::read(&aps_path).ok().and_then(|b| plist::from_bytes(&b).ok());
                 let (conn, conn_err) =
-                    rustpush::APSConnectionResource::new(self.os_config.clone(), None).await;
+                    rustpush::APSConnectionResource::new(self.os_config.clone(), aps_state).await;
                 if let Some(e) = conn_err {
                     return Err(anyhow::anyhow!("aps connection: {e}"));
+                }
+                // Persist the (now activated) APS state so restarts — and later
+                // post-login retries — skip APNs re-activation.
+                let aps_snapshot = conn.resource.state.read().await.clone();
+                let mut aps_buf: Vec<u8> = Vec::new();
+                match plist::to_writer_binary(&mut aps_buf, &aps_snapshot) {
+                    Ok(()) => {
+                        if let Err(e) = write_private_file(&aps_path, &aps_buf) {
+                            log::warn!("could not persist APS state: {e}");
+                        }
+                    }
+                    Err(e) => log::warn!("could not serialize APS state: {e}"),
                 }
                 let im_client = IMClient::new(
                     conn,
@@ -452,10 +837,99 @@ impl ImessageTransport {
                     break;
                 }
                 Err(e) => {
-                    log::warn!(
-                        "post-login attempt {} failed ({e:#}); retrying the sequence",
-                        attempt + 1
-                    );
+                    let msg = format!("{e:#}");
+                    if is_auth_failure(&msg) {
+                        // Apple rejected the session's PET at the delegate step
+                        // (a stale-but-within-grace PET, or a session the edge
+                        // won't accept). Retrying the same sequence reuses the
+                        // same dead PET and fails identically, so re-authenticate
+                        // to mint a fresh PET. The GSA sign-in itself rides out
+                        // Apple's intermittent machine-identity refusals
+                        // (-29004/-29003 "environment mismatch") by re-provisioning
+                        // a fresh anisette identity and retrying — the same
+                        // robustness the main sign-in loop has — rather than
+                        // giving up after a single attempt and falling back to
+                        // the dead PET. Each attempt rotates to the next anisette
+                        // server, wipes the cached ADI, and builds a fresh provider
+                        // bound to the same device UUID (credentials + device
+                        // identity are reused; a 2FA code is re-entered only if
+                        // Apple triggers one).
+                        const MAX_REAUTH_ATTEMPTS: u32 = 6;
+                        log::warn!(
+                            "post-login attempt {} failed with an auth rejection ({msg}); \
+                             re-authenticating with a fresh machine identity",
+                            attempt + 1
+                        );
+                        for reauth_attempt in 1..=MAX_REAUTH_ATTEMPTS {
+                            let reauth_server = &self.cfg.anisette_servers[
+                                (attempt + reauth_attempt) as usize
+                                    % self.cfg.anisette_servers.len()
+                            ];
+                            let reauth_anisette_dir = self.cfg.state_dir.join("anisette");
+                            let _ = std::fs::remove_file(reauth_anisette_dir.join("state.plist"));
+                            let mut reauth_provider = DefaultAnisetteProvider::new(
+                                reauth_server.clone(),
+                                login_info.clone(),
+                                reauth_anisette_dir,
+                            );
+                            reauth_provider.state = Some(AnisetteState::with_device_uuid(
+                                &self.os_config.get_device_uuid(),
+                            ));
+                            let reauth_anisette = Arc::new(tokio::sync::Mutex::new(
+                                AnisetteClient::new(reauth_provider),
+                            ));
+                            match signin_attempt(
+                                &apple_id,
+                                password_hash.clone(),
+                                login_info.clone(),
+                                reauth_anisette,
+                                persisted.clone(),
+                                account_path.clone(),
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(fresh) => {
+                                    account = fresh;
+                                    break;
+                                }
+                                Err(re_auth_err) => {
+                                    let reauth_msg = format!("{re_auth_err:#}");
+                                    if reauth_attempt < MAX_REAUTH_ATTEMPTS
+                                        && is_retryable_signin(&reauth_msg)
+                                    {
+                                        // Progressive backoff: refusals cluster in
+                                        // correlated degradation windows, so ride
+                                        // the window out instead of hammering.
+                                        let delay = (5 * reauth_attempt).min(60) as u64;
+                                        log::warn!(
+                                            "re-authentication attempt {reauth_attempt} failed \
+                                             ({reauth_msg}); re-provisioning a fresh anisette \
+                                             identity and retrying in {delay}s"
+                                        );
+                                        tokio::time::sleep(
+                                            std::time::Duration::from_secs(delay),
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    log::warn!(
+                                        "re-authentication failed ({reauth_msg}); will retry the \
+                                         sequence on the next attempt"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        // Non-auth failure (e.g. IDS auth, APNs connection, IMClient
+                        // registration): the session/PET is fine, so just retry the
+                        // same sequence — no re-authentication needed.
+                        log::warn!(
+                            "post-login attempt {} failed ({msg}); retrying the sequence",
+                            attempt + 1
+                        );
+                    }
                     last_err = Some(e);
                 }
             }
@@ -531,6 +1005,9 @@ impl ImessageTransport {
         let conn = client.conn.clone();
         let tx = self.tx.clone();
         let registry = self.registry.clone();
+        // Snapshot the bot's own handles (recorded in connect() before the pump
+        // starts) so to_inbound can flag echoes of the bot's own sends.
+        let my_handles = self.my_handles.lock().unwrap().clone();
         tokio::spawn(async move {
             // Every push frame goes into IMClient::handle; only real messages
             // (Message::Message) become InboundMessages (see to_inbound).
@@ -539,7 +1016,7 @@ impl ImessageTransport {
                 match push.recv().await {
                     Ok(aps_msg) => {
                         if let Ok(Some(inst)) = client.handle(aps_msg).await {
-                            if let Some(inbound) = to_inbound(&inst, &registry) {
+                            if let Some(inbound) = to_inbound(&inst, &registry, &my_handles) {
                                 if tx.send(inbound).await.is_err() {
                                     break; // consumer went away
                                 }
@@ -556,7 +1033,11 @@ impl ImessageTransport {
 
 /// Convert a rustpush `MessageInst` into an `InboundMessage`. Returns `None` for
 /// non-message events (typing, delivered/read receipts, errors).
-fn to_inbound(inst: &MessageInst, registry: &Arc<Mutex<ChatRegistry>>) -> Option<InboundMessage> {
+fn to_inbound(
+    inst: &MessageInst,
+    registry: &Arc<Mutex<ChatRegistry>>,
+    my_handles: &[String],
+) -> Option<InboundMessage> {
     // Text messages arrive as Message::Message(NormalMessage); receipts/typing/
     // errors are skipped.
     let (text, participants, cv_name) = match &inst.message {
@@ -569,11 +1050,19 @@ fn to_inbound(inst: &MessageInst, registry: &Arc<Mutex<ChatRegistry>>) -> Option
     };
 
     let is_group = participants.len() > 2;
-    let key = chat_key(&participants, &cv_name);
+    let key = chat_key(&participants);
     let chat_id = registry
         .lock()
         .ok()?
         .identify(key.clone(), participants.clone(), cv_name.clone());
+
+    // A message sent by one of the bot's own handles is an echo of its own send
+    // (e.g. redelivered via push) — flag it so CIDER_SKIP_FROM_ME filters it
+    // out instead of forwarding the bot's own words to the agent.
+    let is_from_me = inst
+        .sender
+        .as_deref()
+        .map_or(false, |s| my_handles.iter().any(|h| h == s));
 
     Some(InboundMessage {
         chat_id,
@@ -584,7 +1073,7 @@ fn to_inbound(inst: &MessageInst, registry: &Arc<Mutex<ChatRegistry>>) -> Option
         text,
         participants: Some(participants),
         guid: Some(inst.id.clone()),
-        is_from_me: false,
+        is_from_me,
     })
 }
 
@@ -604,5 +1093,127 @@ fn normal_message_text(nm: &NormalMessage) -> Option<String> {
         None
     } else {
         Some(texts.join(""))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chat ids are part of the webhook contract: they must survive a restart,
+    /// and a group *rename* must not move its id (the key is the participant
+    /// set, not the name).
+    #[test]
+    fn chat_ids_persist_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("cider-chatreg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chats.json");
+
+        let group = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+        ];
+        let dm = vec!["dave@x.com".to_string()];
+
+        // First "run": a named group and a DM get ids 1 and 2.
+        let (gid, did) = {
+            let mut reg = ChatRegistry::persistent(path.clone());
+            (
+                reg.identify(chat_key(&group), group.clone(), Some("Team".into())),
+                reg.identify(chat_key(&dm), dm.clone(), None),
+            )
+        };
+        assert_eq!((gid, did), (1, 2));
+
+        // "Restart": reload from disk — same keys map to the same ids even when
+        // the group is renamed, and a brand-new chat gets the next free id.
+        {
+            let mut reg = ChatRegistry::persistent(path.clone());
+            assert_eq!(
+                reg.identify(chat_key(&group), group.clone(), Some("Renamed Team".into())),
+                gid
+            );
+            assert_eq!(reg.identify(chat_key(&dm), dm, None), did);
+            let new = vec![
+                "erin@x.com".to_string(),
+                "finn@x.com".to_string(),
+                "gus@x.com".to_string(),
+            ];
+            assert_eq!(reg.identify(chat_key(&new), new, None), 3);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The keystore global must be initialized before any rustpush key
+    /// operation — `RsaKey::overwrite` is the call that panics with
+    /// "GLOBAL not initialized" otherwise (the APNs-activation path).
+    #[test]
+    fn keystore_init_supports_key_operations() {
+        let dir = std::env::temp_dir().join(format!("cider-ks-{}", uuid::Uuid::new_v4()));
+        crate::keystore::init(&dir).unwrap();
+
+        // Would panic if the keystore global weren't installed.
+        let _key =
+            keystore::RsaKey::overwrite("test:rsa", 2048, keystore::KeystoreAccessRules::default())
+                .unwrap();
+
+        // The keystore persisted to disk (so keys — and device identity —
+        // survive the next restart).
+        let plist = dir.join("keystore.plist");
+        assert!(plist.exists(), "keystore.plist was not written");
+        assert!(std::fs::metadata(&plist).unwrap().len() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The resume gate decides whether a restart can skip 2FA: it must match
+    /// the account being signed in *and* still hold a valid PET. Any missing
+    /// piece falls back to a full sign-in (which re-enters only a 2FA code).
+    #[test]
+    fn resume_gate_requires_matching_account_and_valid_pet() {
+        // Resumable: matching username + non-empty ADSID + non-zero DSID + valid PET.
+        assert!(persisted_session_resumable("a@x.com", "a@x.com", "123", 456, true));
+        // Wrong account → fresh sign-in.
+        assert!(!persisted_session_resumable("b@x.com", "a@x.com", "123", 456, true));
+        // Missing ADSID → fresh sign-in.
+        assert!(!persisted_session_resumable("a@x.com", "a@x.com", "", 456, true));
+        // Missing DSID → fresh sign-in.
+        assert!(!persisted_session_resumable("a@x.com", "a@x.com", "123", 0, true));
+        // Stale PET → fresh sign-in (Apple would reject the aged-out token).
+        assert!(!persisted_session_resumable("a@x.com", "a@x.com", "123", 456, false));
+    }
+
+    /// The resume fast-path is only as good as the session persistence behind
+    /// it: `save_persisted_account` → `load_persisted_account` must round-trip
+    /// the account context (username, ADSID, DSID, hashed password) so a
+    /// restart can reuse the session instead of discarding it.
+    #[test]
+    fn persisted_account_session_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("cider-acct-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account.plist");
+
+        let mut data = PersistAccountData::default();
+        data.username = "cider.cider@icloud.com".to_string();
+        data.adsid = "12345".to_string();
+        data.dsid = 67890;
+        data.hashed_password = vec![0xde, 0xad, 0xbe, 0xef];
+
+        save_persisted_account(&path, &data).expect("save should succeed");
+        let loaded = load_persisted_account(&path).expect("session should reload");
+
+        assert_eq!(loaded.username, data.username);
+        assert_eq!(loaded.adsid, data.adsid);
+        assert_eq!(loaded.dsid, data.dsid);
+        assert_eq!(loaded.hashed_password, data.hashed_password);
+        // The reloaded context is exactly what the resume gate checks.
+        assert!(persisted_session_resumable(
+            &loaded.username,
+            &loaded.username,
+            &loaded.adsid,
+            loaded.dsid,
+            true
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

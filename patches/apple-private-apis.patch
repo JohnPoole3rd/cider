@@ -17,10 +17,78 @@ literal 0
 HcmV?d00001
 
 diff --git a/icloud-auth/src/client.rs b/icloud-auth/src/client.rs
-index 34591f0..6ea38f8 100644
+index 34591f0..b96e561 100644
 --- a/icloud-auth/src/client.rs
 +++ b/icloud-auth/src/client.rs
-@@ -264,14 +264,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
+@@ -104,7 +104,7 @@ where
+     Ok(s.into())
+ }
+ 
+-#[derive(Serialize, Deserialize, Default)]
++#[derive(Serialize, Deserialize, Default, Clone)]
+ pub struct PersistAccountData {
+     pub username: String,
+     pub first_name: Option<String>,
+@@ -132,7 +132,7 @@ impl PersistAccountData {
+     }
+ }
+ 
+-#[derive(Serialize, Deserialize)]
++#[derive(Serialize, Deserialize, Clone)]
+ pub struct FetchedToken {
+     token: String,
+     expiration: SystemTime,
+@@ -201,6 +201,19 @@ pub struct VerifyBody {
+     security_code: Option<VerifyCode>
+ }
+ 
++impl VerifyBody {
++    /// Convenience constructor for the SMS 2FA verification step — the body
++    /// Apple expects at `POST /auth/verify/phone/securitycode` when the code
++    /// was delivered by SMS to the account's trusted phone number.
++    pub fn sms(phone_id: u32) -> Self {
++        Self {
++            phone_number: PhoneNumber { id: phone_id },
++            mode: "sms".to_string(),
++            security_code: None,
++        }
++    }
++}
++
+ #[derive(Serialize)]
+ #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+ pub enum GenerateVerificationTokenRequest {
+@@ -229,6 +242,11 @@ pub struct TrustedPhoneNumber {
+ pub struct AuthenticationExtras {
+     #[serde(default)]
+     pub trusted_phone_numbers: Vec<TrustedPhoneNumber>,
++    // Apple's *current* /auth response returns a singular `phoneNumber`
++    // object (not a `trustedPhoneNumbers` array), which otherwise silently
++    // deserializes to an empty list and trips a false HardwareKeyError.
++    // Support both shapes so the SMS target resolves either way.
++    pub phone_number: Option<TrustedPhoneNumber>,
+     pub recovery_url: Option<String>,
+     pub cant_use_phone_number_url: Option<String>,
+     pub dont_have_access_url: Option<String>,
+@@ -239,6 +257,17 @@ pub struct AuthenticationExtras {
+     pub new_state: Option<LoginState>,
+ }
+ 
++impl AuthenticationExtras {
++    /// Resolve the SMS target phone from the /auth payload. Apple's current
++    /// response returns a singular `phoneNumber` object rather than a
++    /// `trustedPhoneNumbers` array, so accept either shape.
++    pub fn sms_target(&self) -> Option<&TrustedPhoneNumber> {
++        self.trusted_phone_numbers
++            .first()
++            .or(self.phone_number.as_ref())
++    }
++}
++
+ // impl Send2FAToDevices {
+ //     pub fn send_2fa_to_devices(&self) -> LoginResponse {
+ //         self.account.send_2fa_to_devices().unwrap()
+@@ -264,14 +293,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
  impl<T: AnisetteProvider> AppleAccount<T> {
  
      pub fn new_with_anisette(client_info: LoginClientInfo, anisette:  ArcAnisetteClient<T>, persisted: Option<PersistAccountData>, update_persist: Box<dyn FnMut(&PersistAccountData) + Send + Sync>) -> Result<Self, crate::Error> {
@@ -50,7 +118,127 @@ index 34591f0..6ea38f8 100644
  
          Ok(AppleAccount {
              client,
-@@ -784,14 +797,33 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -345,8 +387,45 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+                     response = _self.verify_2fa(tfa_closure()).await?
+                 }
+                 LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
+-                    _self.send_2fa_to_devices().await?;
+-                    response = _self.send_sms_2fa_to_devices(1).await?
++                    // The delivery triggers are best-effort. Apple typically
++                    // pushes the 2FA code to trusted devices/phones on the 409
++                    // itself, so a rejected trigger (e.g. 401/403 from
++                    // account-level rate limiting after repeated sign-ins)
++                    // shouldn't fail the whole sign-in. Fall through to the
++                    // verification step either way — it prompts the user for the
++                    // code via the TFA closure.
++                    let _ = _self.send_2fa_to_devices().await;
++
++                    // Target the account's *real* trusted phone for the SMS
++                    // trigger rather than hardcoding id 1. get_auth_extras can
++                    // itself be rate-limited, so this is best-effort with a
++                    // sensible fallback; either way the prompt still appears.
++                    let phone_id = match _self.get_auth_extras().await {
++                        Ok(extras) if extras.sms_target().is_some() => {
++                            let phone = extras.sms_target().unwrap();
++                            info!(
++                                "2FA SMS target: {} (id {})",
++                                phone.number_with_dial_code, phone.id
++                            );
++                            phone.id
++                        }
++                        Ok(_) => {
++                            warn!("get_auth_extras returned no phone number; defaulting SMS target to id 1");
++                            1
++                        }
++                        Err(e) => {
++                            warn!("get_auth_extras failed ({e}); defaulting SMS target to id 1");
++                            1
++                        }
++                    };
++
++                    response = _self.send_sms_2fa_to_devices(phone_id).await.unwrap_or_else(|_| {
++                        LoginState::NeedsSMS2FAVerification(VerifyBody {
++                            phone_number: PhoneNumber { id: phone_id },
++                            mode: "sms".to_string(),
++                            security_code: None,
++                        })
++                    });
+                 }
+                 LoginState::NeedsSMS2FAVerification(body) => {
+                     response = _self.verify_sms_2fa(tfa_closure(), body).await?
+@@ -370,6 +449,32 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         self.persisted.as_ref()?.tokens.get("com.apple.gs.idms.pet").map(|t| &t.token).cloned()
+     }
+ 
++    /// Whether the persisted session can resume without 2FA: the PET is either
++    /// still valid, or expired within `grace`. Apple's idmsa edge is lenient
++    /// with recently-issued PETs, and a consistent machine identity plus the
++    /// long-lived HB token keep the session fundamentally sound — so a PET that
++    /// expired moments-to-hours ago should still let a restart skip the 2FA
++    /// challenge rather than force a full re-sign-in. This is the resume
++    /// fast-path gate: when true, cider skips the GSA SRP + 2FA flow and goes
++    /// straight to post-login (delegates, IDS, APNs). Once the PET ages past the
++    /// grace window this returns false and the caller falls back to a full
++    /// sign-in.
++    pub fn has_resumable_pet(&self, grace: Duration) -> bool {
++        match self
++            .persisted
++            .as_ref()
++            .and_then(|p| p.tokens.get("com.apple.gs.idms.pet"))
++        {
++            Some(t) => {
++                let now = SystemTime::now();
++                // Still valid (expiry in the future), OR expired within the grace
++                // window (Apple accepts recently-issued PETs past nominal TTL).
++                t.expiration.duration_since(now).is_ok() || t.expiration > now - grace
++            }
++            None => false,
++        }
++    }
++
+     pub fn get_name(&self) -> (String, String) {
+         (
+             self.persisted.as_ref().unwrap().first_name.clone().unwrap(),
+@@ -698,6 +803,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+         gsa_headers.extend(valid_anisette.get_gsservice_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
+ 
++        // Diagnostic: the exact environment GSA evaluates at the grandslam
++        // lookup — the ADI machine-identity headers (compare across
++        // re-provisions to see whether the identity is truly fresh or cached
++        // by the reused device UUID) plus the client-info claim. Used to pin
++        // down the -29004 "environment mismatch" refusals.
++        debug!(
++            "grandslam env: client-info={:?} ua={:?} MD={:?} MD-LU={:?} MD-M={:?} MD-RINFO={:?} device-id={:?}",
++            gsa_headers.get("X-MMe-Client-Info"),
++            gsa_headers.get("User-Agent"),
++            gsa_headers.get("X-Apple-I-MD"),
++            gsa_headers.get("X-Apple-I-MD-LU"),
++            gsa_headers.get("X-Apple-I-MD-M"),
++            gsa_headers.get("X-Apple-I-MD-RINFO"),
++            gsa_headers.get("X-Mme-Device-Id"),
++        );
++
+         let request_id = Uuid::new_v4().to_string().to_uppercase();
+ 
+         let header = RequestHeader {
+@@ -720,8 +841,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         plist::to_writer_xml(&mut buffer, &packet)?;
+         let buffer = String::from_utf8(buffer).unwrap();
+ 
+-        // println!("{:?}", gsa_headers.clone());
+-        // println!("{:?}", buffer);
++        // Diagnostic: dump the complete grandslam sign-in request — every HTTP
++        // header plus the full XML-plist body (SRP init + cpd environment) — so
++        // the exact environment GSA evaluates for the -29004 "environment
++        // mismatch" refusal can be inspected end to end (check for a missing
++        // field like X-Apple-I-Client-Time, or an inconsistent cpd value).
++        debug!("grandslam request headers: {:#?}", gsa_headers);
++        debug!("grandslam request body:\n{}", buffer);
+ 
+         let res = self
+             .client
+@@ -784,14 +910,33 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -91,7 +279,7 @@ index 34591f0..6ea38f8 100644
          let err_check = Self::check_error(&res);
          if err_check.is_err() {
              return Err(err_check.err().unwrap());
-@@ -846,6 +878,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -846,6 +991,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              }
          }
  
@@ -113,7 +301,7 @@ index 34591f0..6ea38f8 100644
          Ok(LoginState::LoggedIn)
      }
  
-@@ -870,22 +917,49 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -870,28 +1030,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      pub async fn send_2fa_to_devices(&self) -> Result<LoginState, crate::Error> {
@@ -153,9 +341,13 @@ index 34591f0..6ea38f8 100644
 +                    if res.status().is_success() {
 +                        return Ok(LoginState::Needs2FAVerification);
 +                    }
++                    // Capture response headers before consuming the body: a
++                    // Retry-After / error-code header distinguishes account-level
++                    // 2FA throttling from a header/provenance rejection.
 +                    let status = res.status();
++                    let resp_headers = res.headers().clone();
 +                    let body = res.text().await.unwrap_or_default();
-+                    warn!("send_2fa_to_devices transient failure: HTTP {status} — body: {body}; retrying");
++                    warn!("send_2fa_to_devices transient failure: HTTP {status} — body: {body}; headers: {resp_headers:?}; retrying");
 +                }
 +                Err(e) => {
 +                    warn!("send_2fa_to_devices network error ({e}); retrying");
@@ -178,7 +370,89 @@ index 34591f0..6ea38f8 100644
      }
  
      pub async fn send_sms_2fa_to_devices(&self, phone_id: u32) -> Result<LoginState, crate::Error> {
-@@ -1110,6 +1184,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+-        let headers = self.build_2fa_headers(true);
+-
+-
+         let body = VerifyBody {
+             phone_number: PhoneNumber {
+                 id: phone_id
+@@ -900,19 +1088,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+             security_code: None
+         };
+ 
+-        let res = self
++        // Trigger SMS delivery exactly *once*, then hand straight off to the
++        // 2FA prompt. Apple's per-number throttle (-28248, "Verification codes
++        // can't be sent to this phone number at this time") can persist for
++        // hours, but the 6-digit code is validated against the account's
++        // *pending challenge*, not the client that triggered the send — so a
++        // code forced from iCloud.com (or any trusted device) verifies this
++        // sign-in identically. Firing once keeps the prompt up within seconds
++        // instead of making the user wait out a multi-hour auto-send window;
++        // if the SMS never lands, the prompt tells them to force a send from
++        // iCloud.com and type that code here.
++        let headers = self.build_2fa_headers(true).await?;
++        match self
+             .client
+             .put("https://gsa.apple.com/auth/verify/phone")
+-            .headers(headers.await?)
++            .headers(headers)
+             .header("Accept", "application/json")
+             .json(&body)
+-            .send().await?;
+-
+-        if !res.status().is_success() {
+-            return Err(Error::AuthSrp);
++            .send()
++            .await
++        {
++            Ok(res) => {
++                let status = res.status();
++                if status.is_success() {
++                    info!("send_sms_2fa_to_devices (phone_id={phone_id}) triggered SMS delivery (HTTP {status})");
++                } else {
++                    // Capture response headers before consuming the body: a
++                    // Retry-After / error-code header distinguishes account-level
++                    // 2FA throttling (e.g. -28248) from a header/provenance
++                    // rejection. Either way we still hand off to the prompt —
++                    // the user can force a fresh send from iCloud.com.
++                    let resp_headers = res.headers().clone();
++                    let resp_body = res.text().await.unwrap_or_default();
++                    warn!("send_sms_2fa_to_devices (phone_id={phone_id}) trigger not confirmed: HTTP {status} — body: {resp_body}; headers: {resp_headers:?}");
++                }
++            }
++            Err(e) => {
++                // Network blip — not fatal; the prompt still appears and the
++                // user can force a send from iCloud.com.
++                warn!("send_sms_2fa_to_devices (phone_id={phone_id}) network error ({e})");
++            }
+         }
+-
+-        return Ok(LoginState::NeedsSMS2FAVerification(body));
++        // Regardless of whether the trigger succeeded, hand off to the
++        // verification prompt: the code is checked against the account's
++        // pending challenge, so a website/device-triggered send works too.
++        Ok(LoginState::NeedsSMS2FAVerification(body))
+     }
+ 
+     pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
+@@ -932,13 +1152,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         let resp = req.bytes().await?;
+         info!("Got gsa auth extras {:?}", str::from_utf8(&resp).unwrap());
+         let mut new_state: AuthenticationExtras = serde_json::from_slice(&resp)?;
+-        if new_state.trusted_phone_numbers.is_empty() {
++        if new_state.sms_target().is_none() {
+             return Err(Error::HardwareKeyError);
+         }
+         if status == 201 {
+             new_state.new_state = Some(LoginState::NeedsSMS2FAVerification(VerifyBody {
+                 phone_number: PhoneNumber {
+-                    id: new_state.trusted_phone_numbers.first().unwrap().id
++                    id: new_state.sms_target().unwrap().id
+                 },
+                 mode: "sms".to_string(),
+                 security_code: None
+@@ -1110,6 +1330,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
@@ -187,10 +461,37 @@ index 34591f0..6ea38f8 100644
              Some(plist::Value::Dictionary(d)) => d,
              _ => &res,
 diff --git a/omnisette/src/anisette_clearadi.rs b/omnisette/src/anisette_clearadi.rs
-index 4612aae..b404596 100644
+index 4612aae..5f04dfd 100644
 --- a/omnisette/src/anisette_clearadi.rs
 +++ b/omnisette/src/anisette_clearadi.rs
-@@ -202,12 +202,20 @@ impl AnisetteData {
+@@ -147,6 +147,26 @@ impl AnisetteState {
+         AnisetteState::default()
+     }
+ 
++    /// Deterministic machine identity: derives the keychain identifier — and
++    /// hence the `X-Mme-Device-Id` / `X-Apple-I-MD-LU` the anisette layer
++    /// presents — from a stable seed instead of a fresh random one, so wiping
++    /// the anisette cache (re-provisioning) keeps the *same* device-id: one
++    /// hardware identity tells Apple one coherent machine story across
++    /// sign-ins, rather than appearing as a brand-new machine each time.
++    /// `provisioned` is left unset so the caller re-provisions a fresh ADI
++    /// against the stable identity.
++    pub fn with_seed(seed: &[u8]) -> AnisetteState {
++        let mut hasher = Sha256::new();
++        hasher.update(seed);
++        let digest = hasher.finalize();
++        let mut keychain_identifier = [0u8; 16];
++        keychain_identifier.copy_from_slice(&digest[..16]);
++        AnisetteState {
++            keychain_identifier,
++            provisioned: None,
++        }
++    }
++
+     pub fn is_provisioned(&self) -> bool {
+         self.provisioned.is_some()
+     }
+@@ -202,16 +222,45 @@ impl AnisetteData {
  }
  
  fn make_reqwest() -> Result<Client, AnisetteError> {
@@ -213,7 +514,50 @@ index 4612aae..b404596 100644
  }
  
  impl ClearADIClient {
-@@ -351,7 +359,9 @@ impl AnisetteProvider for ClearADIClient {
+ 
++    /// Stable seed for the anisette machine identity, derived from the client
++    /// identity being presented (context/app/bundle + the MME client-info
++    /// blobs). Tying the device-id to this — rather than a fresh random one —
++    /// means anisette cache wipes / re-provisioning don't make the bot look
++    /// like a brand-new machine to Apple's provenance check.
++    fn identity_seed(info: &LoginClientInfo) -> Vec<u8> {
++        let mut seed = Vec::new();
++        for field in [
++            info.ak_context_type.as_str(),
++            info.client_app_name.as_str(),
++            info.client_bundle_id.as_str(),
++            info.mme_client_info.as_str(),
++            info.mme_client_info_akd.as_str(),
++            info.update_account_bundle_id.as_str(),
++        ] {
++            seed.extend_from_slice(field.as_bytes());
++            seed.push(0);
++        }
++        seed
++    }
++
+     fn build_apple_request(&self, state: &AnisetteState, mut builder: RequestBuilder) -> RequestBuilder {
+         let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
+ 
+@@ -314,7 +363,7 @@ impl AnisetteProvider for ClearADIClient {
+         let mut state = if let Ok(text) = plist::from_file(&config_path) {
+             text
+         } else {
+-            AnisetteState::new()
++            AnisetteState::with_seed(&Self::identity_seed(&self.login_info))
+         };
+         
+         if !state.is_provisioned() {
+@@ -336,7 +385,7 @@ impl AnisetteProvider for ClearADIClient {
+         let mut state = if let Ok(text) = plist::from_file(&config_path) {
+             text
+         } else {
+-            AnisetteState::new()
++            AnisetteState::with_seed(&Self::identity_seed(&self.login_info))
+         };
+         
+         if !state.is_provisioned() {
+@@ -351,7 +400,9 @@ impl AnisetteProvider for ClearADIClient {
                      self.provision(&mut state).await?;
                      plist::to_file_xml(config_path, &mut state)?;
                      self.get_headers(&state).await?
@@ -224,8 +568,25 @@ index 4612aae..b404596 100644
              },
          };
          Ok(data.get_headers())
+diff --git a/omnisette/src/lib.rs b/omnisette/src/lib.rs
+index 131b7d5..afc5726 100644
+--- a/omnisette/src/lib.rs
++++ b/omnisette/src/lib.rs
+@@ -29,6 +29,12 @@ pub mod remote_anisette_v3;
+ #[cfg(target_os = "macos")]
+ pub mod aos_kit;
+ 
++/// Re-exported so consumers can bind the anisette machine identity to a
++/// hardware UUID (e.g. `AnisetteState::with_device_uuid`) without reaching
++/// into the provider-specific module.
++#[cfg(feature = "remote-anisette-v3")]
++pub use remote_anisette_v3::AnisetteState;
++
+ #[allow(dead_code)]
+ pub struct AnisetteHeaders;
+ 
 diff --git a/omnisette/src/remote_anisette_v3.rs b/omnisette/src/remote_anisette_v3.rs
-index 58cb1fb..ef2325f 100644
+index 58cb1fb..2355291 100644
 --- a/omnisette/src/remote_anisette_v3.rs
 +++ b/omnisette/src/remote_anisette_v3.rs
 @@ -21,6 +21,12 @@ use async_trait::async_trait;
@@ -241,7 +602,58 @@ index 58cb1fb..ef2325f 100644
  
  fn plist_to_string<T: serde::Serialize>(value: &T) -> Result<String, plist::Error> {
      plist_to_buf(value).map(|val| String::from_utf8(val).unwrap())
-@@ -157,12 +163,26 @@ impl AnisetteData {
+@@ -102,6 +108,50 @@ impl AnisetteState {
+         AnisetteState::default()
+     }
+ 
++    /// Deterministic machine identity. Derives the keychain identifier — and
++    /// hence the `X-Mme-Device-Id` / `X-Apple-I-MD-LU` the anisette layer
++    /// presents — from a stable seed instead of a fresh random one, so wiping
++    /// the anisette cache (re-provisioning) keeps the *same* device-id: one
++    /// hardware identity tells Apple one coherent machine story across
++    /// sign-ins, rather than appearing as a brand-new machine each time.
++    /// `adi_pb` is left unset so the caller re-provisions a fresh ADI against
++    /// the stable identity.
++    pub fn with_seed(seed: &[u8]) -> AnisetteState {
++        let mut hasher = Sha256::new();
++        hasher.update(seed);
++        let digest = hasher.finalize();
++        let mut keychain_identifier = [0u8; 16];
++        keychain_identifier.copy_from_slice(&digest[..16]);
++        AnisetteState {
++            keychain_identifier,
++            adi_pb: None,
++        }
++    }
++
++    /// Bind the anisette machine identity directly to a hardware device UUID,
++    /// so `X-Mme-Device-Id` / `X-Apple-I-MD-LU` present the same UUID the NAC
++    /// validation blob embeds as its platform UUID — one coherent device story
++    /// across the anisette, GSA, and NAC layers (exactly how a real Mac
++    /// behaves: its anisette device-id *is* its IOPlatformUUID). Inputs that
++    /// aren't UUID-shaped fall back to a SHA-256-derived identifier, so any
++    /// stable string works as a seed.
++    pub fn with_device_uuid(uuid: &str) -> AnisetteState {
++        let keychain_identifier = match Uuid::parse_str(uuid) {
++            Ok(parsed) => *parsed.as_bytes(),
++            Err(_) => {
++                let mut hasher = Sha256::new();
++                hasher.update(uuid.as_bytes());
++                let mut bytes = [0u8; 16];
++                bytes.copy_from_slice(&hasher.finalize()[..16]);
++                bytes
++            }
++        };
++        AnisetteState {
++            keychain_identifier,
++            adi_pb: None,
++        }
++    }
++
+     pub fn is_provisioned(&self) -> bool {
+         self.adi_pb.is_some()
+     }
+@@ -157,12 +207,26 @@ impl AnisetteData {
  }
  
  fn make_reqwest() -> Result<Client, AnisetteError> {
@@ -270,7 +682,48 @@ index 58cb1fb..ef2325f 100644
  }
  
  impl AnisetteClient {
-@@ -328,10 +348,39 @@ impl AnisetteClient {
+@@ -287,8 +351,38 @@ impl AnisetteClient {
+         }
+ 
+         loop {
+-            let Some(Ok(data)) = connection.next().await else {
+-                continue
++            // Bound each frame read: a stalled provisioning server would
++            // otherwise hang here indefinitely, stalling the caller's
++            // re-provisioning retry loop. On timeout the error propagates and
++            // the caller re-provisions with the next anisette server.
++            let data = match tokio::time::timeout(
++                std::time::Duration::from_secs(20),
++                connection.next(),
++            )
++            .await
++            {
++                Ok(Some(Ok(frame))) => frame,
++                // Stream closed (server hung up) or a frame-level error before
++                // provisioning completed: surface an error so the caller
++                // re-provisions with the next anisette server.
++                Ok(Some(Err(_))) | Ok(None) => {
++                    return Err(AnisetteError::IOError(std::io::Error::new(
++                        std::io::ErrorKind::ConnectionReset,
++                        "anisette provisioning stream closed before ProvisioningSuccess",
++                    )))
++                }
++                // Read timed out: surface as a retryable socket error so the
++                // caller rotates to the next anisette server.
++                Err(_) => {
++                    return Err(AnisetteError::WsError(
++                        tokio_tungstenite::tungstenite::error::Error::Io(
++                            std::io::Error::new(
++                                std::io::ErrorKind::TimedOut,
++                                "anisette provisioning frame timed out",
++                            ),
++                        ),
++                    ))
++                }
+             };
+             if data.is_text() {
+                 let txt = data.to_text().unwrap();
+@@ -328,10 +422,39 @@ impl AnisetteClient {
                          let resp = self.build_apple_request(state, http_client.post(end_provisioning_url))
                              .body(plist_to_string(&body_data)?)
                              .send().await?;
@@ -311,7 +764,7 @@ index 58cb1fb..ef2325f 100644
  
                          debug!("GiveEndProvisioningData");
  
-@@ -342,9 +391,31 @@ impl AnisetteClient {
+@@ -342,9 +465,31 @@ impl AnisetteClient {
                              rinfo: &'t str,
                          }
                          let end_provisioning = EndProvisioning {
@@ -346,7 +799,48 @@ index 58cb1fb..ef2325f 100644
                          };
                          connection.send(Message::Text(serde_json::to_string(&end_provisioning)?)).await?;
                      },
-@@ -416,7 +487,9 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
+@@ -383,6 +528,28 @@ impl RemoteAnisetteProviderV3 {
+             info
+         }
+     }
++
++    /// A stable seed for the anisette machine identity, derived from the client
++    /// identity presented at sign-in. The same identity always maps to the same
++    /// device-id, so anisette cache wipes / re-provisioning don't make the bot
++    /// look like a brand-new machine to Apple's provenance check. (Tied to the
++    /// client identity — context/app/bundle + the MME client-info blobs — which
++    /// is itself derived from the fabricated hardware identity.)
++    fn identity_seed(info: &LoginClientInfo) -> Vec<u8> {
++        let mut seed = Vec::new();
++        for field in [
++            info.ak_context_type.as_str(),
++            info.client_app_name.as_str(),
++            info.client_bundle_id.as_str(),
++            info.mme_client_info.as_str(),
++            info.mme_client_info_akd.as_str(),
++            info.update_account_bundle_id.as_str(),
++        ] {
++            seed.extend_from_slice(field.as_bytes());
++            seed.push(0);
++        }
++        seed
++    }
+ }
+ 
+ impl AnisetteProvider for RemoteAnisetteProviderV3 {
+@@ -399,7 +566,10 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
+             self.state = Some(if let Ok(text) = plist::from_file(&config_path) {
+                 text
+             } else {
+-                AnisetteState::new()
++                // Derive a stable machine identity from the presented client
++                // identity (not a fresh random one), so the device-id survives
++                // cache wipes / re-provisioning.
++                AnisetteState::with_seed(&Self::identity_seed(&self.info))
+             });
+         }
+ 
+@@ -416,7 +586,9 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
                      client.provision(state).await?;
                      plist::to_file_xml(config_path, state)?;
                      client.get_headers(&state).await?

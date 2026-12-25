@@ -73,20 +73,27 @@ cider/
 ├── README.md                  ← you are here
 ├── LICENSE                    ← GPL-3.0
 ├── Cargo.toml                 ← path deps on the vendored rustpush (remote-anisette-v3)
-├── build.sh                   ← vendor rustpush + generate FairPlay certs + cargo build
-├── hardware-identity.example.json
+├── build.rs                   ← linker glue for the vendored C deps (open-absinthe/qemu)
+├── build.sh                   ← vendor rustpush + apply patches + FairPlay certs + cargo build
+├── hardware-identity.example.json  ← template; `cider init` writes hardware-identity.json
+├── certs/fairplay-identity/   ← FairPlay (Apple-chain) identity used at albert activation
+├── patches/                   ← deltas onto the vendored repos (rustpush / apple-private-apis / open-absinthe)
 ├── docs/
 │   ├── findings.md            ← research: every option considered (incl. the VM route)
 │   ├── architecture.md        ← the design, data flow, scaling to 20, failure modes
 │   ├── setup-guide.md         ← step-by-step: identity → build → sign-in → group → webhook → agent
 │   ├── agent-integration.md   ← webhook contract + connecting Hermes / OpenCode
-│   └── bridge-guide.md        ← identity→OSConfig mapping + running the bridge
+│   ├── bridge-guide.md        ← identity→OSConfig mapping + running the bridge
+│   ├── reference-repos.md     ← how reference bridges solve sign-in / 2FA / anisette / state
+│   ├── reference-repos-deep-analysis.md ← gap analysis + prioritized fixes (status-marked)
+│   └── 409/503/5008-*-research.md ← root-cause notes: delegate + IDS cert failures
 ├── examples/                  ← optional agent-side webhook receivers (OpenCode, Hermes)
 └── src/
     ├── main.rs                ← CLI: `init` (fabricate identity) | `run` (the daemon)
     ├── identity.rs            ← the fabricated hardware identity + its generator
     ├── config.rs              ← runtime settings (env)
     ├── os_config.rs           ← the OSConfig impl: "what device am I?"
+    ├── keystore.rs            ← persistent plist-backed keystore for device keys
     ├── transport.rs           ← sign-in, registration, inbound pump, send
     └── agent.rs               ← the webhook client (POST inbound → agent, reply → iMessage)
 ```

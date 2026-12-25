@@ -61,7 +61,7 @@ so later runs re-register automatically.
 | `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
 | `CIDER_STATE_DIR` | `~/.local/share/cider` | where tokens / IDS identity / activation persist |
 | `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
-| `CIDER_ANISETTE_URL` | `https://ani.sidestore.io` | anisette-v3 endpoint (self-host to avoid a 3rd party) |
+| `CIDER_ANISETTE_URL` | pool: `ani.sidestore.io`, `ani3.stikstore.app`, `anisette.crystall1ne.dev`, `ani.jaydenha.uk` | anisette-v3 endpoint(s) — comma-separated list; cider rotates servers on failed sign-ins (self-host to avoid a 3rd party) |
 | `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
 | `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
@@ -110,7 +110,9 @@ identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** 
 2. Anisette data is derived from it by an anisette-v3 server (default SideStore's; self-host via
    `CIDER_ANISETTE_URL`).
 3. `cider run` signs in **once** with the dedicated Apple ID (password + 2FA at the TTY)
-   → GSA login → device activation → IDS registration. It re-registers itself afterward.
+   → GSA login → device activation → IDS registration. It re-registers itself afterward —
+   and restarts skip sign-in entirely while the persisted session's token is fresh
+   (30-min grace), so the daemon comes back without re-typing credentials.
 4. Prereq: **Contact Key Verification off** on the bot's Apple ID (opt-in, off by default — usually nothing to do).
 
 Downstream crypto (FairPlay keys, NAC validation) is bundled/derived by rustpush — you only

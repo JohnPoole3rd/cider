@@ -27,14 +27,15 @@ use serde::{Deserialize, Serialize};
 /// Intel Mac models: (product_type, board_id, era_year, description).
 /// Board IDs from public Mac model lists (mrmacintosh.com). Extend to add more.
 pub const INTEL_MODELS: &[(&str, &str, u32, &str)] = &[
+    ("MacBookPro13,3", "Mac-5C1335B4D5561EAA", 2016, "MacBook Pro 13-inch (2016)"),
     ("MacBookPro14,3", "Mac-551B86E5744E2388", 2017, "MacBook Pro 15-inch (Mid 2017)"),
     ("MacBookPro15,1", "Mac-937A206F2EE63C01", 2018, "MacBook Pro 15-inch (Mid 2018)"),
     ("MacBookPro15,2", "Mac-827FB448E656EC26", 2018, "MacBook Pro 13-inch (Mid 2018)"),
     ("MacBookPro15,3", "Mac-1E7E29AD0135F9BC", 2019, "MacBook Pro 15-inch (Mid 2019)"),
     ("MacBookPro15,4", "Mac-53FDB3D8DB8CA971", 2019, "MacBook Pro 13-inch (Mid 2019)"),
     ("MacBookPro16,1", "Mac-E1008331FDC96864", 2019, "MacBook Pro 16-inch (Late 2019)"),
-    ("MacBookPro16,2", "Mac-E7203C0F68AA0004", 2020, "MacBook Pro 13-inch (2020)"),
-    ("MacBookPro16,3", "Mac-5F9802EFE386AA28", 2020, "MacBook Pro 13-inch (2020)"),
+    ("MacBookPro16,2", "Mac-5F9802EFE386AA28", 2020, "MacBook Pro 13-inch (2020)"),
+    ("MacBookPro16,3", "Mac-E7203C0F68AA0004", 2020, "MacBook Pro 13-inch (2020)"),
     ("MacBookPro16,4", "Mac-A61BADE1FDAD7B05", 2020, "MacBook Pro 16-inch (2020)"),
 ];
 

@@ -60,6 +60,8 @@ voice messages, typing indicators, read receipts.
 - **Ecosystem:** [jasonlaguidice/imessage](https://github.com/jasonlaguidice/imessage)
   (Rustpush‑Matrix, mautrix bridgev2, Linux‑ready), [boobutler/hermes-rustpush-imessage](https://github.com/boobutler/hermes-rustpush-imessage)
   (Hermes Agent iMessage plugin), OpenBubbles apps (Android/Windows).
+  → Per-repo **sign-in / 2FA / anisette / state** findings (and the repos surveyed) are recorded in
+  [`reference-repos.md`](./reference-repos.md).
 
 **How rustpush signs into an Apple ID** (the only part that touches Apple hardware):
 
@@ -101,6 +103,13 @@ cider init --seed myproject --out hardware-identity.json
 Only the identity is yours to supply; FairPlay keys are bundled in rustpush and anisette/NAC
 are derived from it. See [`bridge-guide.md`](../bridge-guide.md) for the
 identity→`OSConfig` mapping.
+
+> **Verified (2026-12-25):** cider's shipped identity claims `MacBookPro13,3` (2016-era Intel
+> MacBook Pro, MLB `Mac-5C1335B4D5561EAA`), and the *client* environment is unified on `akd`
+> (`Mac OS X 10.12.6 (16G29)`, `com.apple.AuthKit/1 (com.apple.akd/1.0)`) across anisette
+> provisioning, GSA sign-in, and the 2FA endpoints — matching what the anisette pool servers
+> themselves declare. The full sign-in chain (GSA → 2FA → delegate → albert activation → APNs →
+> IDS) has been verified end-to-end against Apple's production services.
 
 ### E) Historical note — pure‑Linux via cloud bridges (ruled out)
 Beeper Desktop (Linux) and mautrix‑imessage route iMessage through **Beeper's cloud** → not

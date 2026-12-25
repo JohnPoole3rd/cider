@@ -3,6 +3,9 @@ hardware-identity.json
 .env
 *.log
 
+# runtime state: session tokens (account.plist), chat registry (chats.json) — never commit
+state/
+
 # python
 __pycache__/
 *.pyc

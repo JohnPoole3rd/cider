@@ -81,7 +81,7 @@ Every setting has a working default; set what you need:
 | `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
 | `CIDER_STATE_DIR` | `~/.local/share/cider` | tokens / IDS identity / activation persist here |
 | `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
-| `CIDER_ANISETTE_URL` | `https://ani.sidestore.io` | anisette-v3 endpoint (self-host to avoid a 3rd party) |
+| `CIDER_ANISETTE_URL` | pool: `ani.sidestore.io`, `ani3.stikstore.app`, `anisette.crystall1ne.dev`, `ani.jaydenha.uk` | anisette-v3 endpoint(s) — comma-separated list; cider rotates servers on failed sign-ins (self-host to avoid a 3rd party) |
 | `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
 | `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
@@ -157,7 +157,7 @@ Then set `CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage`.
 | Symptom | Fix |
 |---|---|
 | iMessage won't activate | Ensure an SMS-capable number is attached to the Apple ID; retry. Contact Key Verification should be off (opt-in, off by default). |
-| Bridge won't sign in | Check the hardware identity is stable + anisette endpoint is reachable (`CIDER_ANISETTE_URL`). |
+| Bridge won't sign in | Check the hardware identity is stable + anisette endpoint(s) reachable (`CIDER_ANISETTE_URL`). Transient refusals (`-28248` SMS throttle, 5xx, `-29004` environment mismatch) auto-retry with a freshly provisioned identity; a *persistent* `-29004` means the claimed client environment and the ADI-minting server disagree — keep `X-MMe-Client-Info` unified on one identity. |
 | Messages received but no reply | Set `CIDER_AGENT_WEBHOOK_URL`; check the agent is up and returns `{"text": ...}`. |
 | No inbound messages | Confirm the group includes the bot's Apple ID; check `CIDER_GROUP_ONLY` / `CIDER_CHAT_FILTER`. |
 | Replies duplicate | Don't auto-retry uncertain sends; the bridge logs these. |

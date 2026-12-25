@@ -1,8 +1,98 @@
+diff --git a/src/activation.rs b/src/activation.rs
+index d9b2d36..1b5b9c1 100644
+--- a/src/activation.rs
++++ b/src/activation.rs
+@@ -1,4 +1,5 @@
+ use keystore::{KeystoreAccessRules, KeystoreDigest, KeystorePadding, KeystorePublicKey, KeystoreSignKey, RsaKey};
++use log::debug;
+ use openssl::{hash::MessageDigest, nid::Nid, pkey::{PKey, Params}, rsa::{Padding, Rsa}, sign::Signer, x509::{X509, X509Name, X509Req}};
+ use plist::{Data, Value};
+ use rand::{seq::SliceRandom, thread_rng};
+@@ -106,6 +107,9 @@ pub async fn activate(os_config: &dyn OSConfig) -> Result<KeyPairNew<RsaKey>, Pu
+     let activation_bytes = plist_to_buf(&activation)?;
+ 
+     let (fair_play_cert_chain, fair_play_signature) = fairplay_sign(&activation_bytes)?;
++    // capture lengths before the fields are moved into the request below
++    let fp_cert_len = fair_play_cert_chain.len();
++    let fp_sig_len = fair_play_signature.len();
+     
+     let request = ActivationRequest {
+         activation_info_complete: true,
+@@ -120,14 +124,28 @@ pub async fn activate(os_config: &dyn OSConfig) -> Result<KeyPairNew<RsaKey>, Pu
+         activation_info: String,
+     }
+ 
++    let activation_info = plist_to_string(&request)?;
++    debug!(
++        "albert activation request: device={} fairplay_cert_len={} sig_len={} body={}",
++        os_config.get_activation_device(),
++        fp_cert_len,
++        fp_sig_len,
++        activation_info
++    );
++
+     let request = REQWEST
+         .post(format!("https://albert.apple.com/deviceservices/deviceActivation?device={}", os_config.get_activation_device()))
+         .header("User-Agent", os_config.get_normal_ua("ApplePushService/4.0"))
+-        .form(&FormBody { activation_info: plist_to_string(&request)? })
++        .form(&FormBody { activation_info })
+         .send().await?
+         .text().await?;
+ 
+-    let protocol = Regex::new(r"<Protocol>(.*)</Protocol>").unwrap();
++    debug!("albert activation response: {request}");
++
++    // (?s) so `.` spans newlines — Apple's activation response wraps the plist
++    // in <Protocol>…</Protocol> pretty-printed across lines, and the default
++    // (dot excludes \n) would fail to capture it -> AlbertCertParseError.
++    let protocol = Regex::new(r"(?s)<Protocol>(.*)</Protocol>").unwrap();
+     let captures = protocol.captures(&request).ok_or(PushError::AlbertCertParseError)?;
+     
+     let parsed: Value = plist::from_bytes(captures[1].as_bytes())?;
 diff --git a/src/auth.rs b/src/auth.rs
-index 3d5e7d9..f0f11df 100644
+index 3d5e7d9..47aaccd 100644
 --- a/src/auth.rs
 +++ b/src/auth.rs
-@@ -408,20 +408,60 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+@@ -217,6 +217,13 @@ impl<T: AnisetteProvider> TokenProvider<T> {
+ pub struct IDSDelegateResponse {
+     pub auth_token: String,
+     pub profile_id: String,
++    // The IDS delegate's service-data also carries a dedicated `realm-user-id`
++    // (typically `D:<dsid>`). Apple's `id-authenticate-ds-id` endpoint keys the
++    // auth cert off the realm user id, so we prefer it over `profile-id` when
++    // present. Optional + defaulted so minimal delegate responses (which may
++    // omit it) still parse.
++    #[serde(default)]
++    pub realm_user_id: Option<String>,
+ }
+ 
+ #[derive(Deserialize, Serialize)]
+@@ -389,18 +396,21 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+     //     password: pet.to_string()
+     // };
+ 
++    // Hoisted so the same value can travel in both the request body
++    // (user-info.client-id) and the X-Apple-Frame-Id header below — Apple's
++    // idmsa edge has required that header since Dec 2026 and answers its
++    // absence with a bare HTML 503 regardless of account or retries.
++    let client_id = Uuid::new_v4().to_string().to_uppercase();
+     let request = V2AuthRequest {
+         delegates: Value::Dictionary(Dictionary::from_iter(delegates.iter().map(|d| d.delegate()))),
+         protocol_version: "1.0".to_string(),
+         user_info: V2AuthUserInfo {
+-            client_id: Uuid::new_v4().to_string().to_uppercase(),
++            client_id: client_id.clone(),
+             language: "en-US".to_string(),
+             timezone: "America/New_York".to_string(),
+         }
+     };
+ 
+-    let validation_data = os_config.generate_validation_data().await?;
+-
+     let base_headers = account.anisette.lock().await.get_headers().await?.clone();
+     let mut anisette_headers: HeaderMap = base_headers.into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), b.parse().unwrap())).collect();
+ 
+@@ -408,20 +418,111 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
          anisette_headers.insert("Cookie", HeaderValue::from_str(cookie).unwrap());
      }
  
@@ -14,7 +104,24 @@ index 3d5e7d9..f0f11df 100644
 +    let body = plist_to_string(&request)?;
 +    let user_agent = os_config.get_normal_ua("com.apple.iCloudHelper/282");
 +    let client_info = os_config.get_mme_clientinfo(&os_config.get_aoskit_version());
-+    let nas_qualify = base64_encode(&validation_data);
++
++    // macOS hardware headers: a real Mac presents its serial / MLB / ROM on
++    // every Apple-service call. Their absence makes the session look like an
++    // unsupported (non-Mac) device at the delegate step. ROM is lowercase hex
++    // (the macos.rs reference is explicit about this); serial + MLB keep the
++    // case Apple stores them in.
++    let serial_header = os_config.get_serial_number();
++    let private_data = os_config.get_private_data();
++    let mlb_header = private_data
++        .get("MLB")
++        .and_then(|v| v.as_string())
++        .map(|s| s.to_string())
++        .unwrap_or_default();
++    let rom_header = private_data
++        .get("ROM")
++        .and_then(|v| v.as_string())
++        .map(|s| s.to_lowercase())
++        .unwrap_or_default();
 +
 +    const MAX_TERMS_ATTEMPTS: u32 = 5;
 +    let mut parsed: Option<plist::Value> = None;
@@ -23,6 +130,13 @@ index 3d5e7d9..f0f11df 100644
 +        if attempt > 0 {
 +            tokio::time::sleep(Duration::from_secs(2u64.pow(attempt).min(15))).await;
 +        }
++        // Mint a FRESH NAC validation blob per attempt: the stamp is
++        // replay-guarded (~15 min validity, one mint = one device record), so
++        // reusing a consumed blob across retries would trip the replay guard.
++        // Each mint attests the same stable hardware identity with a fresh
++        // signature, so the device record stays coherent across retries.
++        let validation_data = os_config.generate_validation_data().await?;
++        let nas_qualify = base64_encode(&validation_data);
 +        let resp = REQWEST.post(os_config.get_login_url())
              .header("Accept-Encoding", "gzip")
 -            .header("User-Agent", os_config.get_normal_ua("com.apple.iCloudHelper/282"))
@@ -32,8 +146,22 @@ index 3d5e7d9..f0f11df 100644
 +            .header("Content-Type", "text/x-xml-plist")
 +            .header("User-Agent", user_agent.clone())
 +            .header("X-Mme-Client-Info", client_info.clone())
-+            .header("X-Mme-Nas-Qualify", nas_qualify.clone())
++            .header("X-Mme-Nas-Qualify", nas_qualify)
++            // macOS hardware headers (values hoisted above the retry loop).
++            .header("X-Apple-I-SRL-NO", serial_header.clone())
++            .header("X-Apple-I-MLB", mlb_header.clone())
++            .header("X-Apple-I-ROM", rom_header.clone())
 +            .header("X-Apple-ADSID", adsid.clone())
++            // Required by Apple's idmsa edge since Dec 2026: without it the
++            // edge answers with a bare HTML 503 on every attempt. Mirrors the
++            // body's user-info.client-id (pyicloud precedent: it sends the
++            // same value as its OAuth state/client-id here).
++            .header("X-Apple-Frame-Id", client_id.clone())
++            // No Connection header here on purpose: the delegate endpoint speaks
++            // HTTP/2, where connection-specific headers are illegal (the
++            // protocol manages connections via SETTINGS frames, not hop-by-hop
++            // headers). Sending one triggers "Connection header illegal in
++            // HTTP/2" warnings for no benefit.
              .headers(anisette_headers.clone())
 -            .basic_auth(username, Some(pet))
 -            .body(plist_to_string(&request)?)
@@ -52,15 +180,28 @@ index 3d5e7d9..f0f11df 100644
 +            .map(|s| s.to_string());
 +        let text = resp.text().await?;
 +        debug!("login_apple_delegates response: status={status} content_type={content_type:?}");
++        // Surface the raw body: PushError's Display is canned guidance text
++        // that masks Apple's actual localizedError/description, so without
++        // this the delegate 401 (and any application-level rejection) is
++        // opaque — we can't tell an edge rejection from an account-level
++        // complaint. Truncated so a token-heavy success body stays readable.
++        debug!("login_apple_delegates body ({status}): {:.1024}", text);
 +
 +        // 5xx and non-plist bodies (e.g. HTML error pages) are transient; retry.
 +        if status.is_server_error() {
++            // Log the body: it distinguishes an edge rejection (HTML error
++            // page) from an application-level failure, which the status and
++            // content type alone can't.
++            debug!("login_apple_delegates 5xx body: {:.512}", text);
 +            last_err = Some(PushError::StatusError(status));
 +            continue;
 +        }
 +        match plist::Value::from_reader(Cursor::new(text.as_str())) {
 +            Ok(value) => { parsed = Some(value); break; }
 +            Err(err) => {
++                // Surface the unparsable body too — e.g. JSON where a plist
++                // was expected (endpoint-shape mismatch).
++                debug!("login_apple_delegates unparsable body ({err}): {:.512}", text);
 +                last_err = Some(PushError::PlistError(err));
 +                continue;
 +            }
@@ -73,8 +214,70 @@ index 3d5e7d9..f0f11df 100644
      let parsed_dict = parsed.as_dictionary().unwrap();
  
      if let Some(error) = parsed_dict.get("localizedError") {
+@@ -456,6 +557,13 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+ 
+     let delegates = parsed_dict.get("delegates").unwrap().as_dictionary().unwrap();
+ 
++    // Debug: surface the raw IDS delegate entry so the exact field set Apple
++    // returns (auth-token / profile-id / realm-user-id) is visible when
++    // diagnosing IDS auth-cert (5008-class) failures.
++    if let Some(ids_entry) = delegates.get("com.apple.private.ids") {
++        debug!("IDS delegate entry (raw): {:?}", ids_entry);
++    }
++
+     let mut mme: Option<MobileMeDelegateResponse> = get_delegate(delegates, "com.apple.mobileme")?;
+ 
+     if let Some(mme) = &mut mme {
+@@ -479,7 +587,11 @@ struct AuthCertRequest {
+ #[derive(Deserialize)]
+ struct AuthCertResponse {
+     status: u64,
+-    cert: Data,
++    // Optional so an error-shaped IDS response (which omits the cert) still
++    // parses and reaches the status check below, instead of failing serde with
++    // "missing field `cert`" and hiding the real Apple-side error.
++    #[serde(default)]
++    cert: Option<Data>,
+ }
+ 
+ fn generate_auth_csr(user_id: &str) -> Result<(RsaKey, Vec<u8>), PushError> {
+@@ -547,7 +659,13 @@ async fn authenticate(os_config: &dyn OSConfig, user_id: &str, request: Value, u
+         return Err(PushError::CertError(plist::from_bytes(&resp)?))
+     }
+ 
+-    let keypair = KeyPairNew { cert: parsed.cert.into(), private: key };
++    // A zero-status response should carry a cert; if it doesn't, surface the
++    // raw dictionary (Debug) so the unexpected shape is visible instead of
++    // panicking on an unwrap.
++    let cert = parsed
++        .cert
++        .ok_or_else(|| PushError::CertError(plist::from_bytes(&resp).unwrap_or_default()))?;
++    let keypair = KeyPairNew { cert: cert.into(), private: key };
+     
+     Ok(IDSUser {
+         auth_keypair: keypair,
+@@ -572,7 +690,18 @@ pub struct AuthPhone {
+ }
+ 
+ pub async fn authenticate_apple(ids_delegate: IDSDelegateResponse, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
+-    authenticate(os_config, &ids_delegate.profile_id, plist::to_value(&AuthApple { auth_token: ids_delegate.auth_token })?, IDSUserType::Apple).await
++    // The realm user id drives both the `realm-user-id` request field and the
++    // CSR common name (uppercase hex SHA-1 of it). Apple's IDS delegate returns
++    // a dedicated `realm-user-id` (typically `D:<dsid>`); prefer it over
++    // `profile-id` when present, falling back to `profile-id` so minimal
++    // delegate responses still work. Sending the wrong realm here is the
++    // difference between a 200 and a deterministic IDS 5008.
++    let realm_user_id = ids_delegate
++        .realm_user_id
++        .clone()
++        .unwrap_or_else(|| ids_delegate.profile_id.clone());
++    debug!("authenticate_apple: profile_id={} realm_user_id={}", ids_delegate.profile_id, realm_user_id);
++    authenticate(os_config, &realm_user_id, plist::to_value(&AuthApple { auth_token: ids_delegate.auth_token })?, IDSUserType::Apple).await
+ }
+ 
+ pub async fn authenticate_phone(number: &str, phone: AuthPhone, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
 diff --git a/src/lib.rs b/src/lib.rs
-index 0b64545..3d01d32 100644
+index 0b64545..0f216da 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -39,7 +39,7 @@ use std::fmt::Debug;
@@ -86,6 +289,22 @@ index 0b64545..3d01d32 100644
  pub use aps::{APSConnectionResource, APSConnection, APSMessage, APSState};
  use async_trait::async_trait;
  pub use auth::{request_update_account, TokenProviderState, UpdateAccountFinish, MobileMeDelegateResponse};
+@@ -47,7 +47,6 @@ pub use mmcs::{FileContainer, prepare_put};
+ pub use omnisette::AnisetteProvider;
+ pub use imessage::messages::{TypingApp, SetTranscriptBackgroundMessage, UpdateProfileMessage, UpdateProfileSharingMessage, MessageInst, ShareProfileMessage, SharedPoster, ScheduleMode, PermanentDeleteMessage, OperatedChat, DeleteTarget, MoveToRecycleBinMessage, TextFormat, TextEffect, TextFlags, LinkMeta, LPLinkMetadata, LPSpecializationMetadata, ReactMessageType, ErrorMessage, Reaction, UnsendMessage, EditMessage, UpdateExtensionMessage, PartExtension, ReactMessage, ChangeParticipantMessage, LPImageMetadata, RichLinkImageAttachmentSubstitute, LPIconMetadata, AttachmentType, ExtensionApp, BalloonLayout, Balloon, ConversationData, Message, MessageType, Attachment, NormalMessage, RenameMessage, IconChangeMessage, MessageParts, MessagePart, MMCSFile, IndexedMessagePart};
+ pub use imessage::aps_client::{IMClient, MADRID_SERVICE};
+-use util::encode_hex;
+ pub use util::{NSArrayClass, EntitlementsResponse, EntitlementAuthState, ResourceState, NSDictionaryClass, NSURL, NSArray, ResourceFailure, NSAttributedString, NSString, NSDictionaryTypedCoder, NSNumber, coder_encode_flattened, coder_decode_flattened, StCollapsedValue};
+ pub use ids::user::{IDSUser, register, IDSUserIdentity, IDSNGMIdentity, PrivateDeviceInfo, SupportAlert, SupportAction, ReportMessage};
+ pub use ids::identity_manager::{SendJob, MessageTarget, IdentityManager, KeyCache};
+@@ -63,6 +62,7 @@ pub use auth::{IdmsAuthListener, IdmsMessage, IdmsRequestedSignIn, ApsData, ApsA
+ use plist::Dictionary;
+ pub use relay::RelayConfig;
+ pub use util::get_gateways_for_mccmnc;
++pub use util::{get_bag, IDS_BAG, REQWEST, plist_to_buf, encode_hex};
+ 
+ 
+ pub struct RegisterMeta {
 diff --git a/src/util.rs b/src/util.rs
 index 49cf985..c575f64 100644
 --- a/src/util.rs

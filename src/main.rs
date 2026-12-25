@@ -9,6 +9,7 @@
 //!
 //!   config.rs    — runtime settings (env)
 //!   identity.rs  — the fabricated hardware identity + its generator
+//!   keystore.rs  — persistent plist-backed keystore for rustpush device keys
 //!   os_config.rs — "what device am I?": the OSConfig impl built from that identity
 //!   transport.rs — sign-in, device registration, inbound pump, outbound send
 //!   agent.rs     — the webhook client (POST inbound -> agent, reply -> iMessage)
@@ -19,6 +20,7 @@
 mod agent;
 mod config;
 mod identity;
+mod keystore;
 mod os_config;
 mod transport;
 
@@ -119,7 +121,19 @@ fn cmd_init(
 /// `run`: the daemon — sign in + register (background, retrying), then forward
 /// inbound messages to the agent webhook and send the replies back.
 async fn cmd_run() -> Result<()> {
+    // Pin rustls's process-level crypto provider *before* any TLS config is
+    // built (APNs, IDS, QUIC). The graph enables both `ring` and
+    // `aws-lc-rs`, so rustls 0.23 can't choose automatically and panics at the
+    // first ClientConfig::builder(). `ring` is pure Rust and matches the
+    // defaults of the vendored crates. Idempotent: ignoring a second install
+    // is fine (OnceLock semantics).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let cfg = SidecarConfig::from_env()?;
+    // Install the persistent keystore *before* any rustpush key operation
+    // (sign-in, IDS identity, APS activation) — rustpush panics with
+    // "GLOBAL not initialized" otherwise.
+    keystore::init(&cfg.state_dir)?;
     let identity = HardwareIdentity::load(&cfg.hw_identity)?;
     let os_config = MacBotConfig::new(identity, cfg.device_name.clone());
 
@@ -164,11 +178,28 @@ async fn cmd_run() -> Result<()> {
     // Forwarder: consume inbound messages, apply the filters, ask the agent, and
     // send the reply. Each message is handled in its own task so a slow agent
     // can't block the stream.
+    //
+    // Dedup by message guid: APNs can redeliver the same push (e.g. after a
+    // reconnect), and re-forwarding would double-post to the agent.
+    let mut seen_guids: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         match rx.recv().await {
             Some(m) => {
                 if !should_forward(&cfg, &m) {
                     continue;
+                }
+                if let Some(guid) = &m.guid {
+                    if !seen_guids.insert(guid.clone()) {
+                        log::debug!("duplicate message (guid {guid}); skipping");
+                        continue;
+                    }
+                    // Keep the dedup set bounded: a ~20-person group does at
+                    // most a few hundred messages a day, so 10k is ~a month of
+                    // headroom; past that, start over (a stale redelivery that
+                    // old would be a rare edge case).
+                    if seen_guids.len() > 10_000 {
+                        seen_guids.clear();
+                    }
                 }
                 let t = transport.clone();
                 let agent = agent.clone();

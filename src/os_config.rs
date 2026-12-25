@@ -9,29 +9,47 @@
 use std::collections::HashMap;
 
 use omnisette::LoginClientInfo;
-use plist::{Dictionary, Value};
-use rustpush::{ActivationInfo, DebugMeta, OSConfig, PushError, RegisterMeta};
+use open_absinthe::nac::{HardwareConfig, ValidationCtx};
+use plist::{Data, Dictionary, Value};
+use rustpush::{
+    get_bag, plist_to_buf, ActivationInfo, DebugMeta, IDS_BAG, OSConfig, PushError,
+    RegisterMeta, REQWEST,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::identity::HardwareIdentity;
 
-/// macOS version knobs. A 2019-era MacBook Pro plausibly runs macOS 14 (Sonoma);
-/// bump these if you impersonate a newer model. They flow into the activation
-/// record, the MME client-info blob, and the GSA hardware headers.
-const OS_VERSION: &str = "14.0";
-const BUILD_VERSION: &str = "23A344";
-const SOFTWARE_VERSION: &str = "14.0";
-/// IDS protocol version (4 is what current Messages clients negotiate).
-const PROTOCOL_VERSION: u32 = 4;
+/// macOS version knobs. Set to the environment the anisette-v3 servers actually
+/// provision (`/v3/client_info` declares `Mac OS X;10.12.6;16G29` on the
+/// functional sidestore/stikstore servers), so the client-info, NAC hardware
+/// attestation, and activation record all tell one coherent story that GSA's
+/// provenance check accepts. Bump these (together with `product_type` in the
+/// hardware identity) if you impersonate a different Mac era. They flow into
+/// the activation record, the MME client-info blob, and the GSA hardware
+/// headers.
+const OS_VERSION: &str = "10.12.6";
+const BUILD_VERSION: &str = "16G29";
+const SOFTWARE_VERSION: &str = "10.12.6";
+/// IDS protocol version for the `x-protocol-version` header on IDS calls
+/// (`id-authenticate-ds-id`, `id-register`, …). Current Messages clients
+/// negotiate a 4-digit value here (BlueBubbles 1640 end-to-end; imsg 1630;
+/// zerotistic 1660) — NOT the `4` that appears as the *MME delegate*
+/// `protocol-version` inside the signin/v2 delegate body. Conflating the two
+/// makes authenticateDS reject the request with a deterministic 5008.
+const PROTOCOL_VERSION: u32 = 1640;
 
-/// Platform claim for the auth/MME layers: a *current* Mac. Every anisette-v3
-/// server cider uses declares a Mac environment at `/v3/client_info`, and
-/// Apple's GSA provenance check refuses a sign-in (`-29004`/`-80045`) when the
-/// claimed platform differs from the anisette's — and answers the legacy
-/// `Mac OS X;10.x` form with an HTML error page at the password/2FA steps. So
-/// we claim a modern Mac (`macOS;14.x`, not `Mac OS X;10.x`) with the
-/// Apple-standard `com.apple.akd` service token (never `com.apple.dt.Xcode`,
-/// which makes the edge answer 503 HTML). The model comes from the fabricated
-/// hardware identity, so activation, GSA, and IDS all tell one coherent story.
+/// Platform claim for the auth/MME layers: match the Mac environment the
+/// anisette-v3 servers actually provision. Every anisette-v3 server declares
+/// its environment at `/v3/client_info`, and Apple's GSA provenance check
+/// refuses a sign-in (`-29004`/`-80045`) when the claimed platform differs from
+/// the anisette's. The functional servers (sidestore/stikstore) declare
+/// `Mac OS X;10.12.6;16G29` on a MacBookPro13,3, so we claim that same model +
+/// platform (model from the fabricated hardware identity, platform from the OS
+/// constants) with the Apple-standard `com.apple.akd` service token (never
+/// `com.apple.dt.Xcode`, which makes the edge answer 503 HTML). Activation,
+/// GSA, and IDS then all tell one coherent story.
 
 pub struct MacBotConfig {
     identity: HardwareIdentity,
@@ -47,40 +65,60 @@ impl MacBotConfig {
         &self.identity.product_type
     }
 
-    /// The platform segment of the client-info blob: `macOS;<version>;<build>`,
+    /// The platform segment of the client-info blob: `Mac OS X;<version>;<build>`,
     /// built from the same OS constants as the activation record so every layer
-    /// (activation, GSA, IDS) tells one coherent story. Modern `macOS` naming,
-    /// not the legacy `Mac OS X;10.x` form that makes Apple's edge answer with
-    /// an HTML error page at the password/2FA steps.
+    /// (activation, GSA, IDS) tells one coherent story. Uses the `Mac OS X;10.x`
+    /// form to match the environment the anisette-v3 servers declare at
+    /// `/v3/client_info` (`Mac OS X;10.12.6;16G29`) — GSA's provenance check
+    /// cross-references this against the ADI and refuses a mismatched platform
+    /// with `-29004`.
     fn platform_claim() -> String {
-        format!("macOS;{};{}", OS_VERSION, BUILD_VERSION)
+        format!("Mac OS X;{};{}", OS_VERSION, BUILD_VERSION)
     }
 
-    /// The `LoginClientInfo` used for GSA/anisette sign-in: which Messages client
-    /// we present to Apple's auth services. The model + platform are a *current*
-    /// Mac (model from the fabricated hardware identity), matching the Mac
-    /// environment the anisette-v3 servers declare, so Apple's provenance check
-    /// passes. The service token (third group) stays Apple-standard — never
-    /// `com.apple.dt.Xcode`, which makes the edge answer 503 HTML.
+    /// The `LoginClientInfo` used for GSA/anisette sign-in: which client we
+    /// present to Apple's auth services. We claim the *Apple-ID-settings* client
+    /// (AppleIDSettings / com.apple.systempreferences.AppleIDSettings), matching
+    /// the known-functional OpenBubbles/rustpush GSA config — the
+    /// `gsa.apple.com/auth/*` 2FA endpoints expect that identity rather than the
+    /// Messages app. The model + platform are a *current* Mac (model from the
+    /// fabricated hardware identity), matching the Mac environment the
+    /// anisette-v3 servers declare, so Apple's provenance check passes without
+    /// needing a Mac. The service token (third group) stays Apple-standard —
+    /// never `com.apple.dt.Xcode`, which makes the edge answer 503 HTML.
     pub fn login_client_info(&self) -> LoginClientInfo {
         let model = self.model();
         let platform = Self::platform_claim();
         LoginClientInfo {
-            ak_context_type: "imessage".to_string(),
-            client_app_name: "Messages".to_string(),
-            client_bundle_id: "com.apple.MobileSMS".to_string(),
+            // GSA sign-in presents the `akd` client identity — the same
+            // environment the anisette-v3 servers declare at /v3/client_info
+            // (`<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1
+            // (com.apple.akd/1.0)>` + the akd/CFNetwork UA). The ADI the server
+            // mints encodes this akd environment, so BOTH the grandslam lookup
+            // and the ADI provisioning request must claim it. Presenting one app
+            // to provisioning (akd) and a different one to grandslam
+            // (AppleIDSettings) is exactly the crossed environment GSA rejects
+            // with -29004 "environment mismatch". iMessage-specific registration
+            // (madrid) still happens later via get_register_meta /
+            // get_mme_clientinfo, so this only shapes the auth/sign-in layer.
+            ak_context_type: "icloud".to_string(),
+            client_app_name: "akd".to_string(),
+            client_bundle_id: "com.apple.akd".to_string(),
             mme_client_info: format!(
-                "<{model}> <{platform}> <com.apple.madrid/2.0 (com.apple.madrid/2.0)>"
+                "<{model}> <{platform}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
             ),
             mme_client_info_akd: format!(
                 "<{model}> <{platform}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
             ),
-            // A current akd/CFNetwork user-agent (Darwin/23.x = macOS 14). The
-            // provenance check keys on the client-info platform, not the UA, but
-            // a stale fixed Darwin version against a current client-info has
-            // itself been a refusal trigger — keep the UA modern.
-            akd_user_agent: "akd/1.0 CFNetwork/1494.0.7 Darwin/23.4.0".to_string(),
-            browser_user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15".to_string(),
+            // akd/CFNetwork user-agent matching the claimed OS era (Darwin/16.7
+            // = Mac OS X 10.12), consistent with the client-info platform and
+            // the UA the anisette servers declare at `/v3/client_info`. A Darwin
+            // version from a different era than the client-info has itself been
+            // a refusal trigger, so keep the two in step.
+            akd_user_agent: "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".to_string(),
+            // Browser-style UA for the /auth/* 2FA header set; matches the
+            // observed Apple traffic (static Mac UA, no Safari/Version token).
+            browser_user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)".to_string(),
             // X-Mme-Device-Id is intentionally NOT set here: the anisette layer
             // sets it to the machine's own device-id (derived from the
             // keychain identifier) in both the provisioning requests and the
@@ -93,6 +131,31 @@ impl MacBotConfig {
             ),
         }
     }
+
+    /// Map the fabricated [`HardwareIdentity`] onto the NAC [`HardwareConfig`]
+    /// that `open-absinthe` attests. The `_enc` (obfuscated-IOKit) fields are
+    /// left empty on purpose: `ValidationCtx::new` derives them from the
+    /// plaintext counterparts via the XNU kernel-encryption routine (the
+    /// `has_xnu_encrypt` path), so we only supply the plaintext identity here.
+    fn hardware_config(&self) -> Result<HardwareConfig, PushError> {
+        let mac = parse_mac_bytes(&self.identity.mac_rom)?;
+        Ok(HardwareConfig {
+            product_name: self.identity.product_type.clone(),
+            io_mac_address: mac,
+            platform_serial_number: self.identity.serial.clone(),
+            platform_uuid: self.identity.udid.clone(),
+            root_disk_uuid: fabricate_root_disk_uuid(&self.identity),
+            board_id: self.identity.board_id.clone(),
+            os_build_num: BUILD_VERSION.to_string(),
+            platform_serial_number_enc: vec![],
+            platform_uuid_enc: vec![],
+            root_disk_uuid_enc: vec![],
+            rom: mac.to_vec(),
+            rom_enc: vec![],
+            mlb: self.identity.mlb.clone(),
+            mlb_enc: vec![],
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -102,30 +165,80 @@ impl OSConfig for MacBotConfig {
     fn build_activation_info(&self, csr: Vec<u8>) -> ActivationInfo {
         ActivationInfo {
             // Random per-activation; Apple just needs it present + well-formed.
-            activation_randomness: uuid::Uuid::new_v4().to_string().replace('-', ""),
-            activation_state: "Activated",
+            // Reference (macos.rs) uses the uppercase dashed UUID form.
+            activation_randomness: uuid::Uuid::new_v4().to_string().to_uppercase(),
+            // "Unactivated" is the state a device is in when it's being
+            // activated — matches rustpush's MacOSConfig reference.
+            activation_state: "Unactivated",
             build_version: BUILD_VERSION.to_string(),
             device_cert_request: plist::Data::from(csr),
-            device_class: "Mac".to_string(),
+            // Platform class, not the raw product id — matches the reference.
+            device_class: "MacOS".to_string(),
             product_type: self.model().to_string(),
             product_version: OS_VERSION.to_string(),
             serial_number: self.identity.serial.clone(),
-            unique_device_id: self.identity.udid.clone(),
+            // Reference uppercases the UDID here (matches the "u" field in
+            // get_private_data); keep the activation record consistent.
+            unique_device_id: self.identity.udid.to_uppercase(),
         }
     }
 
-    /// The `device=` query param on the activation URL — the product type.
+    /// The `device=` query param on the activation URL — the device *platform*
+    /// class ("MacOS"), not the specific product type. Apple's deviceActivation
+    /// endpoint keys off this param to route the activation; a raw product id
+    /// like "MacBookPro13,3" there is unrecognized and earns a "Device Unknown"
+    /// error page. The specific model still travels in the activation payload's
+    /// ProductType field.
     fn get_activation_device(&self) -> String {
-        self.model().to_string()
+        "MacOS".to_string()
     }
 
-    /// NAC / NAS validation data for the `X-Mme-Nas-Qualify` header. With the
-    /// `macos-validation-data` feature this is real attestation data from
-    /// open-absinthe; on the `remote-anisette-v3` path the anisette server owns
-    /// provisioning, so we supply a plausible, stable blob derived from the
-    /// identity. (Tune if Apple starts rejecting the qualify header.)
+    /// NAC / NAS validation data for the `X-Mme-Nas-Qualify` header: a real,
+    /// signed Absinthe attestation blob (the v7 / 597-byte layout MME v2
+    /// expects), minted fresh per call via the three-step NAC handshake:
+    ///   1. fetch Apple's validation cert chain,
+    ///   2. `ValidationCtx::new` → session-info-request (NACInit),
+    ///   3. POST it to `id-initialize-validation`, feed the session-info
+    ///      response back in (key establishment), then `sign`.
+    /// The blob embeds the hardware block + the `X-Mme-Client-Info` string and
+    /// is replay-guarded (~15 min), so the caller must mint a fresh one per
+    /// delegate attempt — never carry one across the 2FA wait.
     async fn generate_validation_data(&self) -> Result<Vec<u8>, PushError> {
-        Ok(self.identity.udid.as_bytes().to_vec())
+        let hw = self.hardware_config()?;
+
+        // 1. Fetch the NAC cert chain (the DRM-root cert's RSA key is what the
+        //    session-info-request gets encrypted to).
+        let cert_url = get_bag(IDS_BAG, "id-validation-cert")
+            .await?
+            .into_string()
+            .ok_or(PushError::BagKeyNotFound)?;
+        let cert_resp = REQWEST.get(cert_url).send().await?;
+        let cert_chain: CertsResponse = plist::from_bytes(&cert_resp.bytes().await?)?;
+        let certs: Vec<u8> = cert_chain.cert.into();
+
+        // 2. Build the session-info-request (NACInit) for this hardware config.
+        let mut out_request = vec![];
+        let mut ctx = ValidationCtx::new(&certs, &mut out_request, &hw)?;
+
+        // 3. POST it to Apple's initialize-validation endpoint …
+        let init = SessionInfoRequest {
+            session_info_request: out_request.into(),
+        };
+        let info = plist_to_buf(&init)?;
+        let init_url = get_bag(IDS_BAG, "id-initialize-validation")
+            .await?
+            .into_string()
+            .ok_or(PushError::BagKeyNotFound)?;
+        let activation = REQWEST.post(init_url).body(info).send().await?;
+
+        // 4. … feed the session-info response back in (key establishment) …
+        let info_resp: SessionInfoResponse =
+            plist::from_bytes(&activation.bytes().await?)?;
+        let session_info: Vec<u8> = info_resp.session_info.into();
+        ctx.key_establishment(&session_info)?;
+
+        // 5. … then sign into the final validation blob.
+        Ok(ctx.sign()?)
     }
 
     fn get_protocol_version(&self) -> u32 {
@@ -183,6 +296,10 @@ impl OSConfig for MacBotConfig {
         d.insert("MLB".into(), Value::String(self.identity.mlb.clone()));
         d.insert("BoardId".into(), Value::String(self.identity.board_id.clone()));
         d.insert("ROM".into(), Value::String(self.identity.mac_rom.clone()));
+        // Device UUID — the rustpush macos.rs reference carries `u` in the IDS
+        // registration private data; keeps the registration fingerprint tied to
+        // the same hardware identity the NAC blob attests.
+        d.insert("u".into(), Value::String(self.identity.udid.to_uppercase()));
         d
     }
 
@@ -195,9 +312,14 @@ impl OSConfig for MacBotConfig {
         }
     }
 
-    /// GSA sign-in endpoint (also returns the IDS/MME delegate tokens).
+    /// IDS/MME delegate login endpoint. The plist v2 delegate request
+    /// (`V2AuthRequest`: delegates + protocol-version + user-info,
+    /// `text/x-xml-plist`, plist response) targets this setup.icloud.com
+    /// endpoint — upstream rustpush and its forks all use it. The idmsa
+    /// `/appleauth/auth/signin` URL is the web-UI JSON flow and would answer
+    /// this plist request with JSON/HTML instead of the expected plist.
     fn get_login_url(&self) -> &'static str {
-        "https://idmsa.apple.com/appleauth/auth/signin"
+        "https://setup.icloud.com/setup/signin/v2/login"
     }
 
     fn get_serial_number(&self) -> String {
@@ -223,6 +345,68 @@ impl OSConfig for MacBotConfig {
     fn get_udid(&self) -> String {
         self.identity.udid.clone()
     }
+}
+
+// ---------------------------------------------------------------- NAC helpers
+
+/// Plist shapes for the NAC validation handshake (mirrors rustpush's
+/// `macos.rs`): the session-info-request we POST, the session-info response,
+/// and the cert-chain response from Apple's validation-cert endpoint.
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct SessionInfoRequest {
+    session_info_request: Data,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct SessionInfoResponse {
+    session_info: Data,
+}
+
+#[derive(Deserialize)]
+struct CertsResponse {
+    cert: Data,
+}
+
+/// Parse a 12-hex-char MAC (colon- or dash-separated or bare) into 6 raw
+/// bytes, as the NAC `io_mac_address` / `rom` fields expect.
+fn parse_mac_bytes(mac: &str) -> Result<[u8; 6], PushError> {
+    let clean: String = mac
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-')
+        .collect();
+    if clean.len() != 12 {
+        return Err(PushError::KeyNotFound(format!(
+            "MAC must be 12 hex chars, got {clean:?} ({} chars)",
+            clean.len()
+        )));
+    }
+    let mut bytes = [0u8; 6];
+    for (i, chunk) in clean.as_bytes().chunks(2).enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|e| PushError::KeyNotFound(format!("invalid MAC hex: {e}")))?;
+        bytes[i] =
+            u8::from_str_radix(s, 16).map_err(|e| PushError::KeyNotFound(format!("invalid MAC hex: {e}")))?;
+    }
+    Ok(bytes)
+}
+
+/// Fabricate a STABLE, plausible root-disk (APFS volume) UUID from the
+/// identity. Deterministic (SHA-256 of the serial) so it never changes between
+/// sign-ins, and formatted as a UUID v4 like a real disk UUID. `HardwareIdentity`
+/// doesn't carry a disk UUID, but the NAC hardware block requires one.
+fn fabricate_root_disk_uuid(identity: &HardwareIdentity) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(identity.serial.as_bytes());
+    hasher.update(b"|cider-root-disk-uuid|");
+    let hash = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    // RFC 4122 version-4 + variant bits (same convention as gen_udid).
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string().to_uppercase()
 }
 
 #[cfg(test)]
