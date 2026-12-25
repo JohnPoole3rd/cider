@@ -1,3 +1,20 @@
+diff --git a/icloud-auth/src/anisette.rs b/icloud-auth/src/anisette.rs
+index d1ed4fb..501cd75 100644
+--- a/icloud-auth/src/anisette.rs
++++ b/icloud-auth/src/anisette.rs
+@@ -19,7 +19,11 @@ impl AnisetteData {
+     pub fn get_gsservice_headers(&self) -> HashMap<String, String> {
+         // user must supply, content-type and accept
+         // unaccounted headers: Accept-Encoding, Connection, Host
+-        const ACCEPTABLE_HEADERS: &[&'static str] = &["X-Apple-I-MD-LU", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-M", "X-Apple-I-MD", "X-Mme-Device-Id"];
++        // X-Apple-I-Client-Time / X-Apple-I-TimeZone are part of the machine
++        // environment GSA evaluates for the -29004 "environment mismatch"
++        // check (every sibling header set includes them); base_headers already
++        // carries them, so pass them through instead of filtering them out.
++        const ACCEPTABLE_HEADERS: &[&'static str] = &["X-Apple-I-MD-LU", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-M", "X-Apple-I-MD", "X-Mme-Device-Id", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone"];
+         self.base_headers.clone().into_iter().filter(|(key, _)| ACCEPTABLE_HEADERS.contains(&key.as_str()))
+             .chain([
+                 ("X-Apple-AK-Context-Type", self.client_info.ak_context_type.as_str()),
 diff --git a/icloud-auth/src/apple_root_g3.der b/icloud-auth/src/apple_root_g3.der
 new file mode 100644
 index 0000000000000000000000000000000000000000..228bfa39cbd5acfe53fb9d196e3c1bbbd28649f8
@@ -17,7 +34,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/icloud-auth/src/client.rs b/icloud-auth/src/client.rs
-index 34591f0..b96e561 100644
+index 34591f0..f9f01ff 100644
 --- a/icloud-auth/src/client.rs
 +++ b/icloud-auth/src/client.rs
 @@ -104,7 +104,7 @@ where
@@ -238,7 +255,7 @@ index 34591f0..b96e561 100644
  
          let res = self
              .client
-@@ -784,14 +910,33 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -784,14 +910,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -270,6 +287,11 @@ index 34591f0..b96e561 100644
 +                        return Err(Error::ReqwestError(e));
 +                    }
 +                    warn!("proof request attempt {send_attempt} hit a transient network error ({e}); retrying on a fresh connection");
++                    // Edge resets arrive in bursts; an immediate retry
++                    // usually lands inside the same burst and gets reset
++                    // too. Back off briefly so the retry rides out the
++                    // window before re-sending M1.
++                    tokio::time::sleep(Duration::from_millis(750)).await;
 +                }
 +            }
 +        }
@@ -279,7 +301,7 @@ index 34591f0..b96e561 100644
          let err_check = Self::check_error(&res);
          if err_check.is_err() {
              return Err(err_check.err().unwrap());
-@@ -846,6 +991,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -846,6 +996,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              }
          }
  
@@ -301,7 +323,7 @@ index 34591f0..b96e561 100644
          Ok(LoginState::LoggedIn)
      }
  
-@@ -870,28 +1030,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -870,28 +1035,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      pub async fn send_2fa_to_devices(&self) -> Result<LoginState, crate::Error> {
@@ -376,7 +398,7 @@ index 34591f0..b96e561 100644
          let body = VerifyBody {
              phone_number: PhoneNumber {
                  id: phone_id
-@@ -900,19 +1088,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -900,19 +1093,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              security_code: None
          };
  
@@ -436,7 +458,7 @@ index 34591f0..b96e561 100644
      }
  
      pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
-@@ -932,13 +1152,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -932,13 +1157,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          let resp = req.bytes().await?;
          info!("Got gsa auth extras {:?}", str::from_utf8(&resp).unwrap());
          let mut new_state: AuthenticationExtras = serde_json::from_slice(&resp)?;
@@ -452,7 +474,7 @@ index 34591f0..b96e561 100644
                  },
                  mode: "sms".to_string(),
                  security_code: None
-@@ -1110,6 +1330,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -1110,6 +1335,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      fn check_error(res: &plist::Dictionary) -> Result<(), Error> {

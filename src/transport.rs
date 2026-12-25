@@ -542,13 +542,14 @@ impl ImessageTransport {
             .map_err(|e| anyhow::anyhow!("state dir: {e}"))?;
 
         // --- 1. Credentials: Apple ID + password (+ 2FA if asked) -------------
-        // A restart should not re-type credentials. If `account.plist` holds a
-        // prior session, its username is offered as the default — one Enter
-        // accepts it (typing a different address starts a fresh sign-in) — and
-        // the stored pre-hashed password is reused without a prompt. Only a
-        // *new* account (or a session with no stored password) prompts. The
-        // update_persist callback overwrites account.plist as sign-in produces
-        // new session material.
+        // A restart with a persisted session is fully unattended — no prompt at
+        // all. If `account.plist` holds a prior session, its stored username +
+        // pre-hashed password are reused as-is (the resume gate inside
+        // `signin_attempt` decides whether the session can skip 2FA). Only a
+        // *new* account (no account.plist yet) prompts for the Apple ID +
+        // password at the TTY. A different account later is a different
+        // `CIDER_STATE_DIR`. The update_persist callback overwrites
+        // account.plist as sign-in produces new session material.
         let account_path = self.cfg.state_dir.join("account.plist");
         let persisted = load_persisted_account(&account_path);
         let (default_id, stored_hash) = match persisted.as_ref() {
@@ -558,22 +559,15 @@ impl ImessageTransport {
             ),
             _ => (String::new(), None),
         };
-        let prompt = if default_id.is_empty() {
-            "Apple ID (email or phone): ".to_string()
+        // Resume unattended when a session is persisted; prompt only for a new
+        // account. `accepted_default` is true on the resume path so the stored
+        // pre-hashed password is reused without a password prompt.
+        let (apple_id, accepted_default) = if default_id.is_empty() {
+            let entered = read_tty_line("Apple ID (email or phone): ")?;
+            (entered.trim().to_string(), false)
         } else {
-            format!(
-                "Apple ID [{default_id}] (Enter to resume, or type a different address): "
-            )
-        };
-        let entered = read_tty_line(&prompt)?;
-        let trimmed = entered.trim();
-        // One Enter accepts the persisted default; anything else is a fresh
-        // account.
-        let accepted_default = trimmed.is_empty();
-        let apple_id = if accepted_default {
-            default_id
-        } else {
-            trimmed.to_string()
+            log::info!("resuming persisted session for {default_id} (no prompt)");
+            (default_id, true)
         };
         // GSA SRP stretches P₀ = SHA256(password) with PBKDF2-HMAC-SHA256; the
         // vendored icloud-auth client expects the *pre-hashed* P₀ (raw digest
