@@ -276,6 +276,44 @@ index 3d5e7d9..47aaccd 100644
  }
  
  pub async fn authenticate_phone(number: &str, phone: AuthPhone, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
+diff --git a/src/ids/identity_manager.rs b/src/ids/identity_manager.rs
+index 02392e1..6d52704 100644
+--- a/src/ids/identity_manager.rs
++++ b/src/ids/identity_manager.rs
+@@ -371,10 +371,33 @@ impl Resource for IdentityResource {
+             debug!("Register failed {}!", err);
+             drop(users_lock);
+ 
++            // Classify the failure so the resource manager knows whether to keep
++            // retrying or stop:
++            //   * 6005 — the session itself is invalid; a fresh sign-in is required.
++            //   * 6009 / CustomerMessage — an account-level iMessage block (e.g. a
++            //     brand-new Apple ID tripping Apple's fraud filter before it has
++            //     built standing). This is an account-state condition, not a
++            //     transient network blip, so retrying id-register on a short
++            //     cadence won't help: stop and surface a clear, actionable
++            //     message instead. The user resolves account standing, then
++            //     restarts to retry registration.
++            //   * anything else — transient (Apple 5xx, connection resets); retry.
+             let needs_relog = matches!(err, PushError::AuthInvalid(IDSError(6005)) | PushError::RegisterFailed(IDSError(6005)));
++            let is_account_block = matches!(err, PushError::CustomerMessage(_) | PushError::RegisterFailed(IDSError(6009)));
+             return Err(if needs_relog {
+                 info!("Auth returns 6005, relog required!");
+                 PushError::DoNotRetry(Box::new(err))
++            } else if is_account_block {
++                warn!(
++                    "iMessage access is blocked for this Apple Account (account-level \
++                     block, IDS 6009). Stopping registration retries — this is an \
++                     account-state condition, not a transient error. To resolve: \
++                     verify the email + trusted phone at account.apple.com and let \
++                     the account build standing (24-48h); adding a payment method can \
++                     help but is not required. Then restart to retry iMessage \
++                     registration."
++                );
++                PushError::DoNotRetry(Box::new(err))
+             } else {
+                 err
+             })
 diff --git a/src/lib.rs b/src/lib.rs
 index 0b64545..0f216da 100644
 --- a/src/lib.rs
