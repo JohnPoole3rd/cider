@@ -219,6 +219,57 @@ fn read_tty_secret(prompt: &str) -> Result<String> {
     result
 }
 
+/// Let the user choose which of the account's addresses cider uses as its
+/// iMessage identity. Shows a numbered picker over the account's reachable
+/// handles when they're known; falls back to a plain prompt (defaulting to the
+/// sign-in address) when the list can't be fetched. Reads from /dev/tty —
+/// never env/argv, never stdout (which is reserved for logs).
+fn pick_cider_handle(handles: &[String], primary: &str) -> Result<String> {
+    use std::io::{BufRead, Write};
+    let mut tty = std::fs::File::options().read(true).write(true).open("/dev/tty")?;
+    if handles.is_empty() {
+        // Fallback: plain prompt defaulting to the sign-in (primary) address.
+        write!(tty, "Email to use for cider [{primary}]: ")?;
+        tty.flush()?;
+        let mut line = String::new();
+        std::io::BufReader::new(tty.try_clone()?).read_line(&mut line)?;
+        let entered = line.trim();
+        return Ok(if entered.is_empty() {
+            primary.to_string()
+        } else {
+            entered.to_string()
+        });
+    }
+    // Numbered picker over the account's reachable addresses.
+    write!(tty, "Select the email address cider should use:\n")?;
+    for (i, h) in handles.iter().enumerate() {
+        write!(tty, "  {}) {}\n", i + 1, h)?;
+    }
+    write!(
+        tty,
+        "Enter a number (1-{}), or an email [{primary}]: ",
+        handles.len()
+    )?;
+    tty.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty.try_clone()?).read_line(&mut line)?;
+    let entered = line.trim();
+    if entered.is_empty() {
+        return Ok(primary.to_string());
+    }
+    // A bare number selects from the list; otherwise treat the input as an
+    // email (matching a listed handle case-insensitively when possible).
+    if let Ok(n) = entered.parse::<usize>() {
+        if n >= 1 && n <= handles.len() {
+            return Ok(handles[n - 1].clone());
+        }
+    }
+    if let Some(m) = handles.iter().find(|h| h.eq_ignore_ascii_case(entered)) {
+        return Ok(m.clone());
+    }
+    Ok(entered.to_string())
+}
+
 // ------------------------------------------------------------------ anisette identity
 
 /// The client identity an anisette-v3 server declares at `/v3/client_info`.
@@ -747,12 +798,11 @@ impl ImessageTransport {
                 // Activation (APNs cert via FairPlay) and IDS registration happen
                 // inside APSConnectionResource / IMClient — we supply the identity
                 // + OS config.
-                // The bot's identity is the address it was set up with:
-                // registration claims only that handle (preferred_handle) and
-                // outbound replies send from it — not the internal realm id
-                // (D:<dsid>) that authenticate_apple assigns as user_id.
-                ids_user.preferred_handle = Some(apple_id.clone());
-                let handle = apple_id.clone();
+                // The bot's iMessage identity is chosen from the account's own
+                // addresses by an interactive picker once the push connection is
+                // up (see the handle picker below) — not hard-coded to the sign-in
+                // address. Registration claims only the chosen handle, and
+                // outbound replies send from it.
                 // Reuse the device's IDS identity across restarts: Apple limits
                 // IDS registrations per serial, so minting a fresh identity
                 // every run burns that budget and orphans NGM key state.
@@ -813,6 +863,34 @@ impl ImessageTransport {
                     }
                     Err(e) => log::warn!("could not serialize APS state: {e}"),
                 }
+                // Let the user choose which of the account's addresses cider uses
+                // as its iMessage identity. The picker lists the account's
+                // reachable handles; a plain prompt is the fallback when the list
+                // can't be fetched. The choice is persisted so unattended restarts
+                // reuse it (no re-prompt).
+                let handles = ids_user
+                    .get_possible_handles(&aps_snapshot)
+                    .await
+                    .unwrap_or_default();
+                let handle_path = self.cfg.state_dir.join("cider-handle");
+                let persisted = std::fs::read_to_string(&handle_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let handle = match persisted {
+                    Some(p) => {
+                        log::info!("reusing previously chosen cider handle {p}");
+                        p
+                    }
+                    None => {
+                        let c = pick_cider_handle(&handles, &apple_id)?;
+                        if let Err(e) = std::fs::write(&handle_path, c.as_bytes()) {
+                            log::warn!("could not persist cider handle choice: {e}");
+                        }
+                        c
+                    }
+                };
+                ids_user.preferred_handle = Some(handle.clone());
                 let im_client = IMClient::new(
                     conn,
                     vec![ids_user],
