@@ -288,67 +288,46 @@ fn handle_key(h: &str) -> String {
 
 // ------------------------------------------------------------------ anisette identity
 
-/// The client identity an anisette-v3 server declares at `/v3/client_info`.
-/// Apple's GSA provenance check requires the sign-in's `X-MMe-Client-Info` +
-/// `User-Agent` to match this — the client that minted the anisette machine-id.
-#[derive(Debug, serde::Deserialize)]
-struct AnisetteClientInfo {
-    client_info: String,
-    user_agent: String,
-}
-
-/// Fetch an anisette server's declared client identity (10s timeout). On error the
-/// caller falls back to the fabricated hardware identity.
-async fn fetch_anisette_client_info(url: &str) -> Result<AnisetteClientInfo, reqwest::Error> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-    let url = format!("{}/v3/client_info", url.trim_end_matches('/'));
-    let info = client.get(url).send().await?.json::<AnisetteClientInfo>().await?;
-    log::debug!("anisette client_info: {info:?}");
-    Ok(info)
-}
-
-/// Whether a sign-in failure is worth retrying with a fresh anisette provider.
-/// Three kinds of failure qualify — all recoverable by wiping the cached ADI
-/// and re-provisioning (which also means a fresh connection):
+/// Whether a sign-in failure is worth retrying. Three kinds of failure qualify
+/// — all recoverable by retrying with the same persisted in-process anisette
+/// identity (which also means a fresh connection, no re-provisioning):
 ///   * machine-identity refusals — Apple's transient refusal of freshly
 ///     provisioned machines (since late Dec 2026) surfaces as `-29004`
 ///     "environment mismatch" plus the sibling provenance codes `-80044` /
-///     `-80045` — which a fresh ADI fixes;
+///     `-80045` — which a retry fixes;
 ///   * transient network errors (timeouts, resets) — a fresh connection can
 ///     recover a stalled request;
-///   * transient anisette/provisioning errors (e.g. a `502` from the anisette
-///     server) — re-provisioning from scratch recovers these.
+///   * transient anisette/provisioning errors (e.g. a `502` from Apple's
+///     provisioning endpoint) — a retry recovers these.
 /// Credentials / 2FA errors are *not* retryable this way and fall through, so
 /// the caller gives up (or surfaces them) instead of burning attempts. The GSA
 /// error's Display is `"{message} ({ec})"`, so a substring match on the
 /// formatted error is enough.
 fn is_retryable_signin(msg: &str) -> bool {
-    // Machine-identity refusals: a fresh anisette provisioning fixes these.
+    // Machine-identity refusals: a retry fixes these.
     let identity_refusal = msg.contains("-29004")
         || msg.contains("-80044")
         || msg.contains("-80045")
         || msg.contains("environment mismatch");
-    // Transient network errors: a fresh provider = a fresh connection, which
-    // can recover a stalled request.
+    // Transient network errors: a retry = a fresh connection, which can
+    // recover a stalled request.
     let transient_network = msg.contains("timed out")
         || msg.contains("timeout")
         || msg.contains("Connection reset")
         || msg.contains("connection closed");
-    // Transient anisette/provisioning errors (e.g. 502 from the server): the
-    // retry re-provisions from scratch, which recovers these.
+    // Transient anisette/provisioning errors (e.g. 502 from Apple): a retry
+    // recovers these.
     let transient_anisette =
         msg.contains("Failed getting anisette data") || msg.contains("Provisioning socket error");
     // 2FA-delivery (send_2fa) rejections after its own retries: a 401/403 here
-    // is a session-level rejection, so the retry mints a fresh anisette + GSA
-    // session rather than re-hammering the same refused one.
+    // is a session-level rejection, so the retry mints a fresh GSA session
+    // rather than re-hammering the same refused one.
     let transient_2fa = msg.contains("2fa delivery failed");
     // Transient server error pages: an Apple endpoint answered with HTML (or
     // other non-plist) where a plist was expected — typically a 5xx/throttle
-    // error page rather than a malformed-request problem. Re-provisioning and
-    // re-issuing the request recovers these, and this happens before the 2FA
-    // prompt, so retrying consumes no code.
+    // error page rather than a malformed-request problem. Re-issuing the
+    // request recovers these, and this happens before the 2FA prompt, so
+    // retrying consumes no code.
     let transient_parse = msg.contains("Failed to parse a plist");
     identity_refusal || transient_network || transient_anisette || transient_2fa || transient_parse
 }
@@ -685,83 +664,48 @@ impl ImessageTransport {
         };
 
         // --- 2. GSA sign-in -> IDS/MME delegate tokens --------------------------
-        // Remote anisette-v3 provider (derives anisette data from our identity
-        // via the server pool in cfg.anisette_servers), persisting its cache
-        // under state_dir. The login closures feed credentials to the sign-in
-        // flow — 2FA, if Apple asks, is read from /dev/tty here (never env/argv).
+        // In-process ClearADI provider: mints and persists the anisette machine
+        // identity directly — one deterministic identity bound to our hardware
+        // UUID, provisioned against Apple's GSA once, then reused. No third-party
+        // anisette server, no per-attempt cache wipe. The login closures feed
+        // credentials to the sign-in flow — 2FA, if Apple asks, is read from
+        // /dev/tty here (never env/argv).
         //
         // Apple's GSA runs a provenance check at sign-in: the platform we claim
         // in X-MMe-Client-Info must match the platform that minted the anisette
-        // machine-id (ADI). The anisette-v3 servers in the pool all declare a
-        // *Mac* environment at /v3/client_info (the functional ones declare
-        // `Mac OS X;10.12.6;16G29` on a MacBookPro13,3), so we claim that same
-        // Mac platform — a mismatched platform is refused with -29004.
-        // `login_client_info()` carries the full identity; the per-server fetch
-        // below is only a reachability/declaration probe.
+        // machine-id (ADI). ClearADI provisions the ADI under the very same
+        // `login_client_info()` it presents, so the two always agree — a
+        // mismatched platform is refused with -29004.
         let login_info = self.os_config.login_client_info();
-        let primary = self
-            .cfg
-            .anisette_servers
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "https://ani.sidestore.io".to_string());
-        if let Ok(id) = fetch_anisette_client_info(&primary).await {
-            log::info!(
-                "anisette server {primary} declares client_info '{}' / UA '{}' — \
-                 claiming a modern Mac to match its Mac environment",
-                id.client_info,
-                id.user_agent
-            );
-        }
+        // Build the anisette provider *once*, outside the retry loop: the
+        // in-process identity is deterministic and persisted, so a retry reuses
+        // the same machine-id rather than minting a fresh one. Bind the machine
+        // identity to the hardware UDID so X-Mme-Device-Id / X-Apple-I-MD-LU
+        // match the platform UUID the NAC validation blob embeds — one coherent
+        // device story across the anisette, GSA, and NAC layers (a real Mac's
+        // anisette device-id *is* its IOPlatformUUID).
+        let anisette_dir = self.cfg.state_dir.join("anisette");
+        let provider = DefaultAnisetteProvider {
+            login_info: login_info.clone(),
+            configuration_path: anisette_dir,
+            state: Some(AnisetteState::with_device_uuid(&self.os_config.get_device_uuid())),
+        };
+        let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(provider)));
         // Apple has been known to randomly refuse freshly-provisioned machine
         // identities at GSA sign-in (since late Dec 2026 roughly half of new
         // ones come back with `-29004` "environment mismatch", or the sibling
-        // provenance refusals `-80044`/`-80045`). That is a *machine-identity*
-        // problem, not an account problem, so the remedy is to mint a fresh
-        // anisette identity and retry rather than hammer the same refused one.
-        // On each rejected attempt we wipe the cached ADI and rebuild the
-        // provider; the credentials + identity above are reused (no re-prompt).
-        // This mirrors what Sidelight/AltServer do to ride out transient
-        // refusals. The window is deliberately generous (~30+ minutes with the
-        // progressive backoff below) because transient failures cluster in
-        // correlated degradation windows — a fixed short delay just re-provisions
-        // into the same throttled window and never gets ahead of it.
+        // provenance refusals `-80044`/`-80045`). Those refusals cluster in
+        // correlated degradation windows, so the remedy is a patient progressive
+        // backoff that rides the window out — retrying with the *same* persisted
+        // in-process identity (no re-provisioning, no re-prompt).
         const MAX_SIGNIN_ATTEMPTS: u32 = 40;
-        let anisette_dir = self.cfg.state_dir.join("anisette");
-        let servers = &self.cfg.anisette_servers;
         let mut account = None;
         for attempt in 1..=MAX_SIGNIN_ATTEMPTS {
-            // Rotate across the anisette server pool: a machine-level refusal
-            // is per-machine, so the remedy is a fresh machine minted by the
-            // *next* server, not re-provisioning the same refused one on the
-            // same server. Build a fresh provider each attempt so it mints a
-            // new machine-id; on retries the cached ADI is wiped first so the
-            // provider can't reload the refused one (credentials + identity are
-            // reused — no re-prompt).
-            let server = &servers[(attempt - 1) as usize % servers.len()];
-            if attempt > 1 {
-                let _ = std::fs::remove_file(anisette_dir.join("state.plist"));
-            }
-            let mut provider = DefaultAnisetteProvider::new(
-                server.clone(),
-                login_info.clone(),
-                anisette_dir.clone(),
-            );
-            // Bind the anisette machine identity to the hardware UDID, so
-            // X-Mme-Device-Id / X-Apple-I-MD-LU match the platform UUID the
-            // NAC validation blob embeds — one coherent device story across
-            // the anisette, GSA, and NAC layers (a real Mac's anisette
-            // device-id *is* its IOPlatformUUID). Pre-setting the state also
-            // sidesteps any stale state.plist from a prior identity; the ADI
-            // is re-provisioned against this fixed device-id.
-            provider.state =
-                Some(AnisetteState::with_device_uuid(&self.os_config.get_device_uuid()));
-            let anisette = Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(provider)));
             match signin_attempt(
                 &apple_id,
                 password_hash.clone(),
                 login_info.clone(),
-                anisette,
+                Arc::clone(&anisette),
                 persisted.clone(),
                 account_path.clone(),
                 false,
@@ -782,10 +726,10 @@ impl ImessageTransport {
                         //    re-triggering delivery instead of hammering the
                         //    throttled endpoint and keeping the throttle alive.
                         //  - Other transient failures (identity refusals, HTML
-                        //    error pages, anisette 5xx) cluster in correlated
+                        //    error pages, provisioning 5xx) cluster in correlated
                         //    degradation windows rather than being independent
                         //    coin flips, so use a progressive backoff that rides
-                        //    the window out instead of re-provisioning every few
+                        //    the window out instead of hammering every few
                         //    seconds and never getting ahead of it.
                         let delay = if msg.contains("2fa delivery failed") {
                             (30 * attempt).min(180) as u64
@@ -793,8 +737,7 @@ impl ImessageTransport {
                             (5 * attempt).min(60) as u64
                         };
                         log::warn!(
-                            "sign-in attempt {attempt} failed ({msg}); re-provisioning a \
-                             fresh anisette identity and retrying in {delay}s"
+                            "sign-in attempt {attempt} failed ({msg}); retrying in {delay}s"
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
                         continue;
@@ -985,46 +928,23 @@ impl ImessageTransport {
                         // (a stale-but-within-grace PET, or a session the edge
                         // won't accept). Retrying the same sequence reuses the
                         // same dead PET and fails identically, so re-authenticate
-                        // to mint a fresh PET. The GSA sign-in itself rides out
-                        // Apple's intermittent machine-identity refusals
-                        // (-29004/-29003 "environment mismatch") by re-provisioning
-                        // a fresh anisette identity and retrying — the same
-                        // robustness the main sign-in loop has — rather than
-                        // giving up after a single attempt and falling back to
-                        // the dead PET. Each attempt rotates to the next anisette
-                        // server, wipes the cached ADI, and builds a fresh provider
-                        // bound to the same device UUID (credentials + device
-                        // identity are reused; a 2FA code is re-entered only if
-                        // Apple triggers one).
+                        // to mint a fresh PET. The anisette machine identity is
+                        // the same in-process one (deterministic + persisted), so
+                        // the re-auth reuses it rather than minting a fresh
+                        // machine — only the GSA session/PET is refreshed (a 2FA
+                        // code is re-entered only if Apple triggers one).
                         const MAX_REAUTH_ATTEMPTS: u32 = 6;
                         log::warn!(
                             "post-login attempt {} failed with an auth rejection ({msg}); \
-                             re-authenticating with a fresh machine identity",
+                             re-authenticating to mint a fresh PET",
                             attempt + 1
                         );
                         for reauth_attempt in 1..=MAX_REAUTH_ATTEMPTS {
-                            let reauth_server = &self.cfg.anisette_servers[
-                                (attempt + reauth_attempt) as usize
-                                    % self.cfg.anisette_servers.len()
-                            ];
-                            let reauth_anisette_dir = self.cfg.state_dir.join("anisette");
-                            let _ = std::fs::remove_file(reauth_anisette_dir.join("state.plist"));
-                            let mut reauth_provider = DefaultAnisetteProvider::new(
-                                reauth_server.clone(),
-                                login_info.clone(),
-                                reauth_anisette_dir,
-                            );
-                            reauth_provider.state = Some(AnisetteState::with_device_uuid(
-                                &self.os_config.get_device_uuid(),
-                            ));
-                            let reauth_anisette = Arc::new(tokio::sync::Mutex::new(
-                                AnisetteClient::new(reauth_provider),
-                            ));
                             match signin_attempt(
                                 &apple_id,
                                 password_hash.clone(),
                                 login_info.clone(),
-                                reauth_anisette,
+                                Arc::clone(&anisette),
                                 persisted.clone(),
                                 account_path.clone(),
                                 true,
@@ -1046,8 +966,7 @@ impl ImessageTransport {
                                         let delay = (5 * reauth_attempt).min(60) as u64;
                                         log::warn!(
                                             "re-authentication attempt {reauth_attempt} failed \
-                                             ({reauth_msg}); re-provisioning a fresh anisette \
-                                             identity and retrying in {delay}s"
+                                             ({reauth_msg}); retrying in {delay}s"
                                         );
                                         tokio::time::sleep(
                                             std::time::Duration::from_secs(delay),

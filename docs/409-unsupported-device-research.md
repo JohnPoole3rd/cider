@@ -185,7 +185,7 @@ three-step handshake (imsg `03-nac-absinthe.md`, open-madrid §1.1):
   `io_mac_address`←`mac` bytes, `platform_serial_number`←`serial`, `platform_uuid`←`udid`,
   `root_disk_uuid`←*fabricate a stable one*, `board_id`←`board_id`, `os_build_num`←`BUILD_VERSION`,
   `rom`←`mac_rom` bytes, `mlb`←`mlb`). Then flip
-  `rustpush = { …, features = ["remote-anisette-v3", "macos-validation-data"] }` in `Cargo.toml`
+  `rustpush = { …, features = ["remote-clearadi", "macos-validation-data"] }` in `Cargo.toml`
   and have `generate_validation_data()` drive `ValidationCtx` (mirroring `vendor/rustpush/src/macos.rs`).
 - **(b) Pure-Rust direct implementation** of the v7 signer in `src/` (no emulator dependency): the
   imsg cookbook gives the exact byte layouts (v5 517 B / v7 597 B) and the obfuscated-key labels
@@ -204,16 +204,16 @@ R1 lands.)
 
 ### R2 — Make the anisette device-id consistent with the hardware UDID (fixes H2)
 
-**File:** `vendor/rustpush/third_party/apple-private-apis/omnisette/src/remote_anisette_v3.rs`
+**File:** `vendor/rustpush/third_party/apple-private-apis/omnisette/src/anisette_clearadi.rs`
 (land as a `patches/` entry, consistent with the existing anisette patches) · **Functions:**
-`identity_seed()` / `AnisetteState::with_seed()` / `device_id()`
+`AnisetteState::with_device_uuid()` / `device_id()` — the provider is now the in-process
+`ClearADIClient` (no remote server), so the seed plumbing is its own:
 
 Derive the anisette `keychain_identifier` — and hence `X-Mme-Device-Id` and `X-Apple-I-MD-LU` —
 from the **hardware UDID**, so the anisette machine and the NAC-embedded platform UUID are the same
 device. Concretely, either:
-- seed `with_seed` with the hardware UDID bytes (e.g. `identity_seed` gains the UDID, or
-  `RemoteAnisetteProviderV3` is constructed with the `HardwareIdentity` and seeds from
-  `udid`); or
+- seed the provider state with the hardware UDID bytes (as landed:
+  `AnisetteState::with_device_uuid(&identity.udid)` seeds `ClearADIClient`); or
 - set `keychain_identifier = Uuid::parse_str(&identity.udid)` bytes directly, so
   `device_id()` == the hardware UDID.
 
@@ -248,10 +248,9 @@ explicit about this).
 
 ### R4 — Support: keep the identity stable + clean device records
 
-- Keep the anisette ADI + hardware identity **stable across restarts** (already the case via
-  `with_seed` + persisted `state.plist`); record which anisette server provisioned the surviving
-  ADI (Rustpush-Matrix's `anisette_server` marker) so restarts don't silently re-provision from
-  `servers[0]`.
+- Keep the anisette ADI + hardware identity **stable across restarts** (already the case: the
+  in-process ClearADI identity is deterministic, bound to the hardware UUID, and persisted under
+  `state_dir/anisette/` — there is no server pool to silently rotate away from).
 - If many inconsistent device records have accumulated for `cider.cider@icloud.com` from the test
   runs, deregister the stale ones at
   [appleid.apple.com](https://appleid.apple.com) → Devices before/after the fix, so the account's

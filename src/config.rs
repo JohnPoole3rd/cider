@@ -19,10 +19,6 @@ pub struct SidecarConfig {
     // -- device / transport ---------------------------------------------------
     /// Path to the fabricated hardware identity JSON (made by `init`).
     pub hw_identity: PathBuf,
-    /// anisette-v3 server pool used to derive anisette data from the identity.
-    /// On a machine-level refusal (`-29004`), cider rotates to a fresh machine
-    /// on the *next* server rather than re-provisioning the same refused one.
-    pub anisette_servers: Vec<String>,
     /// Where tokens / IDS identity / activation state are persisted between runs.
     pub state_dir: PathBuf,
     /// Display name Apple shows for this device (Messages "this device").
@@ -56,29 +52,6 @@ impl SidecarConfig {
     pub fn from_env() -> Result<Self> {
         Ok(Self {
             hw_identity: env_path("CIDER_HW_IDENTITY", "hardware-identity.json"),
-            anisette_servers: {
-                // A small, diverse pool of public anisette-v3 servers. cider
-                // rotates across them on a machine-level refusal (`-29004`):
-                // the remedy is a fresh machine minted by the *next* server,
-                // not re-provisioning the same refused one. `CIDER_ANISETTE_URL`
-                // may be a single URL or a comma-separated list; self-host and
-                // override if you'd rather not depend on third parties. iMessage
-                // *content* is never routed through these — only anisette
-                // provisioning material.
-                let raw = env::var("CIDER_ANISETTE_URL").unwrap_or_else(|_| {
-                    "https://ani.sidestore.io,https://ani3.stikstore.app,https://anisette.crystall1ne.dev,https://ani.jaydenha.uk".to_string()
-                });
-                let servers: Vec<String> = raw
-                    .split(',')
-                    .map(|s| s.trim().trim_end_matches('/').to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if servers.is_empty() {
-                    vec!["https://ani.sidestore.io".to_string()]
-                } else {
-                    servers
-                }
-            },
             state_dir: env::var("CIDER_STATE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| {

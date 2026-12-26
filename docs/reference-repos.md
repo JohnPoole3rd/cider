@@ -45,10 +45,11 @@ sessions don't contradict them:
    activation → APNs → IDS) completes.
 7. **Cider's verified platform claim**: `MacBookPro13,3` / `Mac OS X 10.12.6 (16G29)` / `akd`
    client — `com.apple.AuthKit/1 (com.apple.akd/1.0)` bundle, UA
-   `akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0`. Cross-checked against the *live*
+   `akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0`. Originally cross-checked against the *live*
    `/v3/client_info` of the anisette pool servers (`ani3.stikstore.app`, `ani.sidestore.io`),
-   which declare exactly this. The same identity is used for ADI provisioning, grandslam
-   `init`, and the `/auth/*` 2FA endpoints.
+   which declare exactly this; cider now mints the ADI in-process (ClearADI) under this same
+   claim. The same identity is used for ADI provisioning, grandslam `init`, and the `/auth/*`
+   2FA endpoints.
 
 ---
 
@@ -82,11 +83,12 @@ sessions don't contradict them:
     `trustedPhoneNumbers` array — Apple's current `/auth` returns the singular form).
   - Verification: `verify_sms_2fa` → `POST /auth/verify/phone/securitycode`.
 - **Anisette / platform**: `omnisette` derives device-fingerprint headers (`X-Apple-I-MD`,
-  `X-Apple-I-MD-M`) from a remote anisette-v3 server. cider claims **MacBookPro13,3 /
-  Mac OS X 10.12.6 (16G29) / `akd`** in `X-MMe-Client-Info` — the exact environment the anisette
-  pool servers declare at `/v3/client_info` (Apple's GSA provenance check requires the claimed
-  platform to match the ADI-minting client; a crossed claim between provisioning and sign-in
-  is what produced cider's systematic `-29004`, now resolved — established fact #6). The *same*
+  `X-Apple-I-MD-M`) via cider's built-in **in-process ClearADI** provisioner (no third-party
+  server: one-time GSA provisioning, then local per-request OTP). cider claims **MacBookPro13,3 /
+  Mac OS X 10.12.6 (16G29) / `akd`** in `X-MMe-Client-Info` — the environment ClearADI
+  provisions the ADI under (Apple's GSA provenance check requires the claimed platform to
+  match the ADI-minting client; a crossed claim between provisioning and sign-in is what
+  produced cider's systematic `-29004`, now resolved — established fact #6). The *same*
   `akd` identity (`client_app_name`/`client_bundle_id` = `com.apple.akd`, akd UA, akd
   `mme_client_info`) is used across anisette provisioning, GSA grandslam, and the `/auth/*` 2FA
   endpoints.
@@ -217,11 +219,11 @@ sessions don't contradict them:
    hard-requires a trusted device** — SMS-only is a first-class path. ✅ (validates cider's goal)
 3. **Rate-limiting / throttling is expected and recoverable** — handle it with **backoff**, not by
    demanding account changes. (hermes even has an `apple_rate_limited` category.) ✅
-4. **Anisette comes from a remote anisette-v3 server** (SideStore default: `ani.sidestore.io` /
-   `new.ani.sidestore.io`), is **self-hostable**, and **never receives credentials**. The claimed
-   platform must match the ADI-minting client — cider claims `MacBookPro13,3` /
-   `Mac OS X 10.12.6` / `akd`, verified against the pool servers' own `/v3/client_info`
-   declarations. ✅
+4. **Anisette is minted in-process** (cider's built-in ClearADI provisioner: local crypto, a
+   one-time GSA provisioning exchange, **no third-party server, and credentials never leave
+   the machine**). The claimed platform must match the ADI-minting client — cider claims
+   `MacBookPro13,3` / `Mac OS X 10.12.6` / `akd`, the same identity ClearADI provisions
+   under (originally verified against the pool servers' own `/v3/client_info` declarations). ✅
 5. **Persist session state** (`state.plist` / encrypted account state / tokens) so restarts skip
    re-auth + re-2FA. Re-provisioning anisette *does* force a fresh 2FA. ✅
 6. **Linux viability**: register as an Apple *device* — no Mac at runtime. rustpush-based repos

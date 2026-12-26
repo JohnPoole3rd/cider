@@ -21,14 +21,13 @@ use uuid::Uuid;
 
 use crate::identity::HardwareIdentity;
 
-/// macOS version knobs. Set to the environment the anisette-v3 servers actually
-/// provision (`/v3/client_info` declares `Mac OS X;10.12.6;16G29` on the
-/// functional sidestore/stikstore servers), so the client-info, NAC hardware
-/// attestation, and activation record all tell one coherent story that GSA's
-/// provenance check accepts. Bump these (together with `product_type` in the
-/// hardware identity) if you impersonate a different Mac era. They flow into
-/// the activation record, the MME client-info blob, and the GSA hardware
-/// headers.
+/// macOS version knobs. Set to the environment the in-process ClearADI
+/// provisioner (and hence the anisette machine-id) is provisioned under, so
+/// the client-info, NAC hardware attestation, and activation record all tell
+/// one coherent story that GSA's provenance check accepts. Bump these
+/// (together with `product_type` in the hardware identity) if you impersonate
+/// a different Mac era. They flow into the activation record, the MME
+/// client-info blob, and the GSA hardware headers.
 const OS_VERSION: &str = "10.12.6";
 const BUILD_VERSION: &str = "16G29";
 const SOFTWARE_VERSION: &str = "10.12.6";
@@ -41,15 +40,15 @@ const SOFTWARE_VERSION: &str = "10.12.6";
 const PROTOCOL_VERSION: u32 = 1640;
 
 /// Platform claim for the auth/MME layers: match the Mac environment the
-/// anisette-v3 servers actually provision. Every anisette-v3 server declares
-/// its environment at `/v3/client_info`, and Apple's GSA provenance check
-/// refuses a sign-in (`-29004`/`-80045`) when the claimed platform differs from
-/// the anisette's. The functional servers (sidestore/stikstore) declare
-/// `Mac OS X;10.12.6;16G29` on a MacBookPro13,3, so we claim that same model +
-/// platform (model from the fabricated hardware identity, platform from the OS
-/// constants) with the Apple-standard `com.apple.akd` service token (never
-/// `com.apple.dt.Xcode`, which makes the edge answer 503 HTML). Activation,
-/// GSA, and IDS then all tell one coherent story.
+/// in-process ClearADI provisioner provisions under. Apple's GSA provenance
+/// check refuses a sign-in (`-29004`/`-80045`) when the claimed platform
+/// differs from the anisette's — and ClearADI provisions the ADI under the
+/// very same `login_client_info()` it presents, so the two always agree. We
+/// claim `Mac OS X;10.12.6;16G29` on a MacBookPro13,3 (model from the
+/// fabricated hardware identity, platform from the OS constants) with the
+/// Apple-standard `com.apple.akd` service token (never `com.apple.dt.Xcode`,
+/// which makes the edge answer 503 HTML). Activation, GSA, and IDS then all
+/// tell one coherent story.
 
 pub struct MacBotConfig {
     identity: HardwareIdentity,
@@ -68,10 +67,9 @@ impl MacBotConfig {
     /// The platform segment of the client-info blob: `Mac OS X;<version>;<build>`,
     /// built from the same OS constants as the activation record so every layer
     /// (activation, GSA, IDS) tells one coherent story. Uses the `Mac OS X;10.x`
-    /// form to match the environment the anisette-v3 servers declare at
-    /// `/v3/client_info` (`Mac OS X;10.12.6;16G29`) — GSA's provenance check
-    /// cross-references this against the ADI and refuses a mismatched platform
-    /// with `-29004`.
+    /// form (`Mac OS X;10.12.6;16G29`) — GSA's provenance check cross-references
+    /// this against the ADI (which ClearADI provisions under this very claim) and
+    /// refuses a mismatched platform with `-29004`.
     fn platform_claim() -> String {
         format!("Mac OS X;{};{}", OS_VERSION, BUILD_VERSION)
     }
@@ -82,18 +80,19 @@ impl MacBotConfig {
     /// the known-functional OpenBubbles/rustpush GSA config — the
     /// `gsa.apple.com/auth/*` 2FA endpoints expect that identity rather than the
     /// Messages app. The model + platform are a *current* Mac (model from the
-    /// fabricated hardware identity), matching the Mac environment the
-    /// anisette-v3 servers declare, so Apple's provenance check passes without
-    /// needing a Mac. The service token (third group) stays Apple-standard —
-    /// never `com.apple.dt.Xcode`, which makes the edge answer 503 HTML.
+    /// fabricated hardware identity), and this exact claim is also what the
+    /// in-process ClearADI provisioner provisions the ADI under, so Apple's
+    /// provenance check passes without needing a Mac. The service token (third
+    /// group) stays Apple-standard — never `com.apple.dt.Xcode`, which makes
+    /// the edge answer 503 HTML.
     pub fn login_client_info(&self) -> LoginClientInfo {
         let model = self.model();
         let platform = Self::platform_claim();
         LoginClientInfo {
-            // GSA sign-in presents the `akd` client identity — the same
-            // environment the anisette-v3 servers declare at /v3/client_info
+            // GSA sign-in presents the `akd` client identity — the environment
+            // the in-process ClearADI provisioner provisions under
             // (`<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1
-            // (com.apple.akd/1.0)>` + the akd/CFNetwork UA). The ADI the server
+            // (com.apple.akd/1.0)>` + the akd/CFNetwork UA). The ADI ClearADI
             // mints encodes this akd environment, so BOTH the grandslam lookup
             // and the ADI provisioning request must claim it. Presenting one app
             // to provisioning (akd) and a different one to grandslam
@@ -412,18 +411,17 @@ fn fabricate_root_disk_uuid(identity: &HardwareIdentity) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omnisette::{AnisetteClient, DefaultAnisetteProvider};
+    use omnisette::{AnisetteClient, AnisetteState, DefaultAnisetteProvider};
 
     /// Non-interactive smoke test for the core sign-in fix: cider's Mac
     /// `login_client_info()` must provision a valid anisette machine-id (ADI)
-    /// against a live anisette-v3 server. Anisette provisioning needs no Apple
+    /// via the in-process ClearADI provider. Provisioning needs no Apple
     /// credentials, so this runs without a TTY / without signing in. It asserts
-    /// (a) the identity we present tells one coherent story — the
-    /// anisette-declared platform (the `Mac OS X;10.12.6` era the functional
-    /// sidestore/stikstore servers provision) together with the fabricated
-    /// Mac model — and (b) the provisioned headers carry the two fields
-    /// Apple's environment/provenance check keys on: the device-id and the
-    /// machine-id (`X-Apple-I-MD-M`).
+    /// (a) the identity we present tells one coherent story — the platform the
+    /// provider provisions under (`Mac OS X;10.12.6` era) together with the
+    /// fabricated Mac model — and (b) the provisioned headers carry the two
+    /// fields Apple's environment/provenance check keys on: the device-id and
+    /// the machine-id (`X-Apple-I-MD-M`).
     ///
     /// Run with: `cargo test mac_identity_provisions` (needs network).
     #[tokio::test]
@@ -434,10 +432,10 @@ mod tests {
         let login_info = config.login_client_info();
 
         // (a) Every client-info field must tell one coherent story: the
-        //     platform the anisette-v3 servers declare at /v3/client_info
-        //     (built from the same OS constants as the activation record, so
-        //     GSA's provenance check — which cross-references the claim
-        //     against the ADI — accepts it) plus the fabricated Mac model.
+        //     platform the provider provisions under (built from the same OS
+        //     constants as the activation record, so GSA's provenance check —
+        //     which cross-references the claim against the ADI — accepts it)
+        //     plus the fabricated Mac model.
         let platform = MacBotConfig::platform_claim();
         for field in [
             &login_info.mme_client_info,
@@ -455,12 +453,13 @@ mod tests {
             );
         }
 
-        // (b) Provision against a live anisette-v3 server into a throwaway state
-        //     dir (never the daemon's real anisette cache). Apple randomly
-        //     refuses some freshly-minted machines (`-29003`/`-29004`
+        // (b) Provision via the in-process ClearADI provider into a throwaway
+        //     state dir (never the daemon's real anisette cache), bound to the
+        //     identity's device UUID exactly as the daemon does. Apple randomly
+        //     refuses some freshly-provisioned machines (`-29003`/`-29004`
         //     "environment mismatch"), so — mirroring the daemon's retry loop —
-        //     re-provision a fresh machine until one sticks, rather than failing
-        //     on the first transient refusal.
+        //     retry the *same* persisted machine until one sticks, rather than
+        //     failing on the first transient refusal.
         let state_dir = std::env::temp_dir().join(format!(
             "cider-anisette-test-{}",
             std::process::id()
@@ -468,17 +467,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
         std::fs::create_dir_all(&state_dir).expect("create temp anisette state dir");
 
+        let mut anisette = AnisetteClient::new(DefaultAnisetteProvider {
+            login_info,
+            configuration_path: state_dir.clone(),
+            state: Some(AnisetteState::with_device_uuid(&config.get_device_uuid())),
+        });
         let mut headers = None;
         let mut last_err = String::new();
         for attempt in 1..=8u32 {
-            // Fresh machine per attempt: wipe the cached ADI so the provider
-            // re-provisions from scratch (what the daemon does between retries).
-            let _ = std::fs::remove_file(state_dir.join("state.plist"));
-            let mut anisette = AnisetteClient::new(DefaultAnisetteProvider::new(
-                "https://ani.sidestore.io".to_string(),
-                login_info.clone(),
-                state_dir.clone(),
-            ));
             match anisette.get_headers().await {
                 Ok(h) => {
                     headers = Some(h.clone());

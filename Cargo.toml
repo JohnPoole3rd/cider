@@ -17,10 +17,10 @@ path = "src/main.rs"
 # because upstream (a) never committed the FairPlay certs that activation.rs
 # include_bytes!()s — build.sh generates them — and (b) keeps ActivationInfo
 # (needed to implement OSConfig) in a private module — build.sh adds a one-line
-# re-export. `remote-anisette-v3` is the Linux-friendly anisette path; we also
+# re-export. `remote-clearadi` is the Linux-friendly in-process anisette path; we also
 # enable `macos-validation-data` so the delegate step can present a real
 # NAC/Absinthe attestation blob (open-absinthe) instead of a bare UDID string.
-rustpush = { path = "vendor/rustpush", default-features = false, features = ["remote-anisette-v3", "macos-validation-data"] }
+rustpush = { path = "vendor/rustpush", default-features = false, features = ["remote-clearadi", "macos-validation-data"] }
 # NAC/Absinthe validation-data signer (`ValidationCtx` + `HardwareConfig`) used
 # by `OSConfig::generate_validation_data`. This is the same crate rustpush's
 # `macos-validation-data` feature pulls in, so the types unify — no duplicate
@@ -29,7 +29,7 @@ rustpush = { path = "vendor/rustpush", default-features = false, features = ["re
 open-absinthe = { path = "vendor/rustpush/open-absinthe", features = ["serde"] }
 # Direct access to the anisette client + LoginClientInfo for sign-in (the same
 # crate rustpush uses, so features unify — no duplicate types).
-omnisette = { path = "vendor/rustpush/third_party/apple-private-apis/omnisette", features = ["remote-anisette-v3"] }
+omnisette = { path = "vendor/rustpush/third_party/apple-private-apis/omnisette", features = ["remote-clearadi"] }
 # rustpush's keystore crate — cider installs a persistent plist-backed
 # SoftwareKeystore under CIDER_STATE_DIR before sign-in (rustpush panics with
 # "GLOBAL not initialized" otherwise; see src/keystore.rs).

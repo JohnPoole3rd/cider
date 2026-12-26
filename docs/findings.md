@@ -55,8 +55,8 @@ voice messages, typing indicators, read receipts.
   the bot's Apple ID is disposable if Apple ever changes the protocol.
 - **Cons / risks:** private protocol (Apple can change it anytime); **SSPL v1** license (fine for
   self‑hosting); young project (one‑line README, no docs/releases); **Contact Key Verification
-  should be off (opt‑in, off by default)**; sign‑in exchanges anisette data with a third‑party server by default
-  (self‑hostable via `CIDER_ANISETTE_URL`).
+  should be off (opt‑in, off by default)**; anisette data is minted in-process (ClearADI) with a
+  one-time provisioning exchange against Apple's GSA — no third-party server involved.
 - **Ecosystem:** [jasonlaguidice/imessage](https://github.com/jasonlaguidice/imessage)
   (Rustpush‑Matrix, mautrix bridgev2, Linux‑ready), [boobutler/hermes-rustpush-imessage](https://github.com/boobutler/hermes-rustpush-imessage)
   (Hermes Agent iMessage plugin), OpenBubbles apps (Android/Windows).
@@ -74,9 +74,10 @@ voice messages, typing indicators, read receipts.
    - **Fabricate IDs** → Apple doesn't strictly validate these; randomizing plausible data
      generally works (maintainer guidance), with slightly more risk of odd activation behavior.
 2. **Anisette data.** Device‑fingerprint headers (`X-Apple-I-MD`, `X-Apple-I-MD-M`) for GSA
-   login. On Linux these come from a remote anisette‑v3 server (default SideStore's,
-   `https://ani.sidestore.io`; override `CIDER_ANISETTE_URL`; self‑hostable). Your Apple ID,
-   password, and 2FA never go to that server.
+   login. On Linux cider mints these **in-process** with its built-in ClearADI provisioner
+   (pure local crypto: one-time provisioning exchange against Apple's GSA, then per-request
+   OTP generation with no network). Your Apple ID, password, and 2FA never leave the machine
+   except to Apple.
 3. **Interactive sign‑in** (like first‑time Messages setup on a new Mac): Apple ID + password +
    2FA (typed at TTY, never env/argv) → GSA login → IDS + MobileMe delegates → device
    activation at `albert.apple.com` (APNs push certificate) → NAC/Absinthe validation → IDS

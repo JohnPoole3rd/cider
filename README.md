@@ -72,7 +72,7 @@ Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md).
 cider/
 ├── README.md                  ← you are here
 ├── LICENSE                    ← GPL-3.0
-├── Cargo.toml                 ← path deps on the vendored rustpush (remote-anisette-v3)
+├── Cargo.toml                 ← path deps on the vendored rustpush (remote-clearadi)
 ├── build.rs                   ← linker glue for the vendored C deps (open-absinthe/qemu)
 ├── build.sh                   ← vendor rustpush + apply patches + FairPlay certs + cargo build
 ├── hardware-identity.example.json  ← template; `cider init` writes hardware-identity.json

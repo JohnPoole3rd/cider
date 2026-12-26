@@ -484,8 +484,9 @@ Ordered by (impact × urgency), each with the smallest change that captures most
 - **`setup-guide.md`** — the systemd unit is the one place the docs and code *contradict*: a
   `Type=simple` service with `Restart=on-failure` cannot satisfy cider's current TTY-first design
   (P0-2). After the session-persistence fix, the unit becomes correct as-is; until then it should
-  carry `StandardInput=tty` or a note. The `CIDER_ANISETTE_URL` (singular) vs
-  `SidecarConfig.anisette_servers` (pool) naming also deserves a reconciliation pass.
+  carry `StandardInput=tty` or a note. The old `CIDER_ANISETTE_URL` vs
+  `SidecarConfig.anisette_servers` naming question is now moot — anisette is minted
+  in-process (ClearADI), so there is no anisette URL config at all.
 - **`bridge-guide.md` / `agent-integration.md`** — the webhook contract is sound; add the
   durability caveat for `chat_id` (P0-3) and the loss-awareness guarantees (P2-8) once
   implemented, so agent authors know what they can rely on.

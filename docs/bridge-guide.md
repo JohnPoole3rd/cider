@@ -59,9 +59,8 @@ so later runs re-register automatically.
 |---|---|---|
 | `CIDER_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
 | `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
-| `CIDER_STATE_DIR` | `~/.local/share/cider` | where tokens / IDS identity / activation persist |
+| `CIDER_STATE_DIR` | `~/.local/share/cider` | where tokens / IDS identity / activation / anisette ADI persist |
 | `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
-| `CIDER_ANISETTE_URL` | pool: `ani.sidestore.io`, `ani3.stikstore.app`, `anisette.crystall1ne.dev`, `ani.jaydenha.uk` | anisette-v3 endpoint(s) — comma-separated list; cider rotates servers on failed sign-ins (self-host to avoid a 3rd party) |
 | `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
 | `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
@@ -107,8 +106,10 @@ identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** 
 ## From identity to signed-in bot
 
 1. `cider init` → one consistent identity (above).
-2. Anisette data is derived from it by an anisette-v3 server (default SideStore's; self-host via
-   `CIDER_ANISETTE_URL`).
+2. Anisette data (device-fingerprint headers) is minted **in-process** by cider's built-in
+   ClearADI provisioner — pure local crypto: a one-time provisioning exchange against Apple's
+   GSA, then per-request OTP generation with no network. No third-party server; the machine
+   identity persists under `CIDER_STATE_DIR`.
 3. `cider run` signs in **once** with the dedicated Apple ID (password + 2FA at the TTY)
    → GSA login → device activation → IDS registration. It re-registers itself afterward —
    and restarts skip sign-in entirely while the persisted session's token is fresh
