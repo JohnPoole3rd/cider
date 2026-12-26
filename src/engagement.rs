@@ -42,27 +42,6 @@ pub enum Engagement {
 /// How many recent bot message guids to track per chat for reply detection.
 const MAX_TRACKED_GUIDS: usize = 50;
 
-/// True if the message looks like conversation *backlog*: older than
-/// `max_age_s` at wall-clock `now`. When the device registers, Apple
-/// re-delivers recent chat history — those replays carry the messages'
-/// *original* send times, so age is the reliable signal. Messages with no
-/// timestamp, or a future one (clock skew), are treated as new.
-pub fn is_backlog(m: &InboundMessage, now: SystemTime, max_age_s: u64) -> bool {
-    if max_age_s == 0 {
-        return false;
-    }
-    let Some(ts_ms) = m.timestamp else {
-        return false;
-    };
-    let Some(sent) = UNIX_EPOCH.checked_add(Duration::from_millis(ts_ms)) else {
-        return false;
-    };
-    // A future timestamp (clock skew) is an Err from duration_since —
-    // treat it as new rather than dropping it.
-    now.duration_since(sent)
-        .map_or(false, |age| age.as_secs() > max_age_s)
-}
-
 /// The per-chat engagement state machine. Not `Send`-shared internally —
 /// callers wrap it in a mutex if messages are handled concurrently.
 pub struct EngagementGate {
@@ -71,7 +50,6 @@ pub struct EngagementGate {
     require_wake_word: bool,
     dm_always_engages: bool,
     respond_to_replies: bool,
-    max_age_s: u64,
     /// This run's start time — the replay high-water mark. A message sent
     /// before this is registration-replay history, not new activity (see
     /// `decide_at` step 0).
@@ -110,7 +88,6 @@ impl EngagementGate {
             require_wake_word: cfg.require_wake_word,
             dm_always_engages: cfg.dm_always_engages,
             respond_to_replies: cfg.respond_to_replies,
-            max_age_s: cfg.max_age_s,
             started_at: SystemTime::now(),
             engaged_until: HashMap::new(),
             recent_bot_guids: HashMap::new(),
@@ -130,9 +107,9 @@ impl EngagementGate {
         //    already recorded it in the chat's context window, so it must
         //    not engage (or open a conversation window), however recent it
         //    looks. This is what stops the "replies to the whole backlog"
-        //    flood on restart: max_age_s alone misses replays sent within
-        //    the last few minutes (e.g. while the daemon was restarting),
-        //    and DMs would otherwise always engage.
+        //    flood on restart: replays sent within the last few minutes
+        //    (e.g. while the daemon was restarting) would otherwise engage,
+        //    and DMs would always engage.
         if let Some(ts_ms) = m.timestamp {
             if let Some(sent) = UNIX_EPOCH.checked_add(Duration::from_millis(ts_ms)) {
                 if sent < self.started_at {
@@ -141,18 +118,11 @@ impl EngagementGate {
             }
         }
 
-        // 1. Backlog: the registration replay carries original send
-        //    times, so anything older than max_age_s is context, not a new
-        //    message to reply to — and must not open a conversation window.
-        if is_backlog(m, SystemTime::now(), self.max_age_s) {
-            return Engagement::Skip;
-        }
-
         // A message with no text has nothing to wake on (and nothing to
         // forward) unless the whole wake-word requirement is off.
         let has_text = m.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
 
-        // 2. Conversation window already open for this chat? Keep it open
+        // 1. Conversation window already open for this chat? Keep it open
         //    (sliding) and engage — no wake word needed.
         if let Some(until) = self.engaged_until.get(&m.chat_id) {
             if *until > now {
@@ -161,7 +131,7 @@ impl EngagementGate {
             }
         }
 
-        // 3. No wake-word requirement: everything engages (the old
+        // 2. No wake-word requirement: everything engages (the old
         //    "fire on every message" behavior).
         if !self.require_wake_word && has_text {
             self.open_window(m.chat_id, now);
@@ -174,13 +144,13 @@ impl EngagementGate {
         }
         let text = m.text.as_deref().unwrap();
 
-        // 4. 1:1 DMs engage without a wake word.
+        // 3. 1:1 DMs engage without a wake word.
         if !m.is_group && self.dm_always_engages {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;
         }
 
-        // 5. Inline reply to one of the bot's own recent messages.
+        // 4. Inline reply to one of the bot's own recent messages.
         if self.respond_to_replies {
             if let Some(rg) = &m.reply_guid {
                 let engaged = self
@@ -194,7 +164,7 @@ impl EngagementGate {
             }
         }
 
-        // 6. Wake word (whole-word, case-insensitive when configured).
+        // 5. Wake word (whole-word, case-insensitive when configured).
         if self.wake_patterns.iter().any(|re| re.is_match(text)) {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;
@@ -420,28 +390,6 @@ mod tests {
         let mut no_ts = msg(3, true, "cider, hey");
         no_ts.timestamp = None;
         assert_eq!(g.decide_at(&no_ts, t0), Engagement::Engage);
-    }
-
-    #[test]
-    fn backlog_age_respects_threshold_and_clock_skew() {
-        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let ts = |secs: u64| wall.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 - secs * 1000;
-        let m = |timestamp: Option<u64>| InboundMessage {
-            timestamp,
-            ..msg(1, true, "x")
-        };
-        // Older than the 900s default -> backlog.
-        assert!(is_backlog(&m(Some(ts(3600))), wall, 900));
-        // Younger -> new.
-        assert!(!is_backlog(&m(Some(ts(60))), wall, 900));
-        // No timestamp -> can't age it -> new.
-        assert!(!is_backlog(&m(None), wall, 900));
-        // Future timestamp (clock skew) -> new, not backlog.
-        let future = wall + Duration::from_secs(120);
-        let future_ms = future.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-        assert!(!is_backlog(&m(Some(future_ms)), wall, 900));
-        // max_age_s = 0 disables the filter entirely.
-        assert!(!is_backlog(&m(Some(ts(999_999))), wall, 0));
     }
 
     /// The replay guard: a message sent *before this run started* is

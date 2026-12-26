@@ -150,12 +150,6 @@ pub struct EngagementConfig {
     /// without the wake word (reply-to detection via the message's
     /// reply_guid).
     pub respond_to_replies: bool,
-    /// Messages older than this many seconds are treated as conversation
-    /// backlog: when the device registers, Apple re-delivers recent chat
-    /// history, and the bot shouldn't reply to the whole replay — only to
-    /// genuinely new messages. Compared against each message's original
-    /// send time. 0 disables the filter (reply to everything, however old).
-    pub max_age_s: u64,
 }
 
 impl Default for EngagementConfig {
@@ -167,7 +161,6 @@ impl Default for EngagementConfig {
             require_wake_word: true,
             dm_always_engages: true,
             respond_to_replies: true,
-            max_age_s: 900,
         }
     }
 }
@@ -360,9 +353,6 @@ impl SidecarConfig {
         if let Some(v) = env_bool("CIDER_RESPOND_TO_REPLIES") {
             self.engagement.respond_to_replies = v;
         }
-        if let Some(v) = env_u64("CIDER_ENGAGEMENT_MAX_AGE_S") {
-            self.engagement.max_age_s = v;
-        }
 
         if let Some(v) = env_bool("CIDER_CONTEXT_ENABLED") {
             self.context.enabled = v;
@@ -512,7 +502,6 @@ resilience:
         assert!(cfg.filtering.skip_from_me);
         assert_eq!(cfg.engagement.wake_words, vec!["cider"]);
         assert_eq!(cfg.engagement.window_s, 300);
-        assert_eq!(cfg.engagement.max_age_s, 900);
         // Context is opt-in: off by default, with a 1h window / 50-message cap.
         assert!(!cfg.context.enabled);
         assert_eq!(cfg.context.lookback_s, 3600);
