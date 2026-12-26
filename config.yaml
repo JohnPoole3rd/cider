@@ -99,14 +99,14 @@ context:
   # Send the chat's recent messages along with each inbound message, so the
   # agent knows what was said before — and can react to / quote-reply to
   # specific past messages (each context entry carries its guid). Off by
-  # default; enabled here with a one-day window.
+  # default; enabled here with a one-week window.
   enabled: true
 
-  # How far back to look, in seconds (86400 = the past day).
-  lookback_s: 86400
+  # How far back to look, in seconds (604800 = the past week).
+  lookback_s: 604800
 
   # Cap on how many recent messages are included; the newest are kept.
-  max_messages: 100
+  max_messages: 500
 
 security:
   # Who may talk to the bot.
