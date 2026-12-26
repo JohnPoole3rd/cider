@@ -15,6 +15,7 @@
 //!   agent.rs     — the webhook client (POST inbound -> agent, reply -> iMessage)
 //!   engagement.rs — when to talk: wake word / reply / DM + conversation window
 //!   security.rs  — who may talk: owner + allowed-sender resolution
+//!   forward.rs   — ordered dispatch: per-chat queues keep a burst answered in arrival order
 //!
 //! The first `run` is interactive (Apple ID + password + 2FA at /dev/tty); later
 //! runs reload persisted state from the config's `device.state_dir` and
@@ -23,6 +24,7 @@
 mod agent;
 mod config;
 mod engagement;
+mod forward;
 mod identity;
 mod keystore;
 mod os_config;
@@ -39,6 +41,7 @@ use tokio::sync::mpsc;
 use agent::AgentClient;
 use config::SidecarConfig;
 use engagement::{Engagement, EngagementGate};
+use forward::{Forwarder, TransportSink};
 use identity::HardwareIdentity;
 use os_config::MacBotConfig;
 use security::AccessPolicy;
@@ -200,6 +203,11 @@ async fn cmd_run() -> Result<()> {
     // DM + conversation window). Shared with the reply tasks so the bot's
     // own sends keep the conversation window open.
     let gate = Arc::new(std::sync::Mutex::new(EngagementGate::new(&cfg.engagement)));
+    // Ordered dispatch: a per-chat worker replies to + sends each message
+    // before taking the next, so a burst is answered in arrival order while
+    // different chats still run in parallel (see forward.rs).
+    let sink = Arc::new(TransportSink::new(transport.clone(), gate.clone()));
+    let mut forwarder = Forwarder::new(agent, sink);
     loop {
         match rx.recv().await {
             Some(m) => {
@@ -252,37 +260,11 @@ async fn cmd_run() -> Result<()> {
                 let mut m = m;
                 m.is_owner = policy.is_owner(m.sender.as_deref().unwrap_or(""));
                 m.owner_addresses = policy.owner_addresses().to_vec();
-                let t = transport.clone();
-                let agent = agent.clone();
-                let gate = gate.clone();
-                tokio::spawn(async move {
-                    let chat = m
-                        .chat_name
-                        .clone()
-                        .unwrap_or_else(|| format!("chat {}", m.chat_id));
-                    log::info!(
-                        "inbound [{}] {}: {}",
-                        chat,
-                        m.sender.as_deref().unwrap_or("?"),
-                        m.text.as_deref().unwrap_or("").chars().take(80).collect::<String>()
-                    );
-                    if let Some(reply) = agent.reply(&m).await {
-                        match t.send_reply(m.chat_id, reply).await {
-                            Ok(guid) => {
-                                log::info!("replied to {}", chat);
-                                // The bot's reply keeps this chat's
-                                // conversation window open and lets the
-                                // engagement gate detect inline replies to
-                                // it.
-                                gate
-                                    .lock()
-                                    .unwrap()
-                                    .note_bot_send(m.chat_id, &guid, std::time::Instant::now());
-                            }
-                            Err(e) => log::error!("send failed: {e:#}"),
-                        }
-                    }
-                });
+                // Hand off to the ordered dispatcher: the chat's worker will
+                // ask the agent and send the reply (then note the bot's send to
+                // keep the conversation window open) without blocking the
+                // forwarder or other chats.
+                forwarder.dispatch(m);
             }
             // All senders dropped (the pump ended); nothing more to forward.
             None => break,
