@@ -28,9 +28,17 @@ use crate::identity::HardwareIdentity;
 /// (together with `product_type` in the hardware identity) if you impersonate
 /// a different Mac era. They flow into the activation record, the MME
 /// client-info blob, and the GSA hardware headers.
-const OS_VERSION: &str = "10.12.6";
-const BUILD_VERSION: &str = "16G29";
-const SOFTWARE_VERSION: &str = "10.12.6";
+///
+/// Set to the macOS 15 Sequoia era — a current, widely-deployed release. The
+/// `Mac OS X;10.12.6` (Sierra, 2017) claim this replaces was anachronistic for
+/// a late-2026 sign-in and, paired with the pre-rebrand `Mac OS X;` naming,
+/// read as a stale environment to GSA's provenance check (a deterministic
+/// `-29004` refusal trigger on top of the random new-identity wave). The
+/// modern `macOS;` naming matches what verified clients present (imsg,
+/// SideStore's anisette-v3 server).
+const OS_VERSION: &str = "15.5";
+const BUILD_VERSION: &str = "24F74";
+const SOFTWARE_VERSION: &str = "15.5";
 /// IDS protocol version for the `x-protocol-version` header on IDS calls
 /// (`id-authenticate-ds-id`, `id-register`, …). Current Messages clients
 /// negotiate a 4-digit value here (BlueBubbles 1640 end-to-end; imsg 1630;
@@ -44,11 +52,11 @@ const PROTOCOL_VERSION: u32 = 1640;
 /// check refuses a sign-in (`-29004`/`-80045`) when the claimed platform
 /// differs from the anisette's — and ClearADI provisions the ADI under the
 /// very same `login_client_info()` it presents, so the two always agree. We
-/// claim `Mac OS X;10.12.6;16G29` on a MacBookPro13,3 (model from the
-/// fabricated hardware identity, platform from the OS constants) with the
-/// Apple-standard `com.apple.akd` service token (never `com.apple.dt.Xcode`,
-/// which makes the edge answer 503 HTML). Activation, GSA, and IDS then all
-/// tell one coherent story.
+/// claim `macOS;15.5;24F74` on a MacBookPro13,3 (model from the fabricated
+/// hardware identity, platform from the OS constants) with the Apple-standard
+/// `com.apple.akd` service token (never `com.apple.dt.Xcode`, which makes the
+/// edge answer 503 HTML). Activation, GSA, and IDS then all tell one coherent
+/// story.
 
 pub struct MacBotConfig {
     identity: HardwareIdentity,
@@ -64,14 +72,15 @@ impl MacBotConfig {
         &self.identity.product_type
     }
 
-    /// The platform segment of the client-info blob: `Mac OS X;<version>;<build>`,
+    /// The platform segment of the client-info blob: `macOS;<version>;<build>`,
     /// built from the same OS constants as the activation record so every layer
-    /// (activation, GSA, IDS) tells one coherent story. Uses the `Mac OS X;10.x`
-    /// form (`Mac OS X;10.12.6;16G29`) — GSA's provenance check cross-references
-    /// this against the ADI (which ClearADI provisions under this very claim) and
-    /// refuses a mismatched platform with `-29004`.
+    /// (activation, GSA, IDS) tells one coherent story. Uses the modern
+    /// `macOS;` naming (`macOS;15.5;24F74`) that current Apple clients present —
+    /// GSA's provenance check cross-references this against the ADI (which
+    /// ClearADI provisions under this very claim) and refuses a mismatched or
+    /// stale platform with `-29004`.
     fn platform_claim() -> String {
-        format!("Mac OS X;{};{}", OS_VERSION, BUILD_VERSION)
+        format!("macOS;{};{}", OS_VERSION, BUILD_VERSION)
     }
 
     /// The `LoginClientInfo` used for GSA/anisette sign-in: which client we
@@ -91,7 +100,7 @@ impl MacBotConfig {
         LoginClientInfo {
             // GSA sign-in presents the `akd` client identity — the environment
             // the in-process ClearADI provisioner provisions under
-            // (`<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1
+            // (`<MacBookPro13,3> <macOS;15.5;24F74> <com.apple.AuthKit/1
             // (com.apple.akd/1.0)>` + the akd/CFNetwork UA). The ADI ClearADI
             // mints encodes this akd environment, so BOTH the grandslam lookup
             // and the ADI provisioning request must claim it. Presenting one app
@@ -109,12 +118,12 @@ impl MacBotConfig {
             mme_client_info_akd: format!(
                 "<{model}> <{platform}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
             ),
-            // akd/CFNetwork user-agent matching the claimed OS era (Darwin/16.7
-            // = Mac OS X 10.12), consistent with the client-info platform and
+            // akd/CFNetwork user-agent matching the claimed OS era (Darwin/24.5
+            // = macOS 15 Sequoia), consistent with the client-info platform and
             // the UA the anisette servers declare at `/v3/client_info`. A Darwin
             // version from a different era than the client-info has itself been
             // a refusal trigger, so keep the two in step.
-            akd_user_agent: "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0".to_string(),
+            akd_user_agent: "akd/1.0 CFNetwork/3860.40.345 Darwin/24.5.0".to_string(),
             // Browser-style UA for the /auth/* 2FA header set; matches the
             // observed Apple traffic (static Mac UA, no Safari/Version token).
             browser_user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)".to_string(),
@@ -418,10 +427,11 @@ mod tests {
     /// via the in-process ClearADI provider. Provisioning needs no Apple
     /// credentials, so this runs without a TTY / without signing in. It asserts
     /// (a) the identity we present tells one coherent story — the platform the
-    /// provider provisions under (`Mac OS X;10.12.6` era) together with the
-    /// fabricated Mac model — and (b) the provisioned headers carry the two
-    /// fields Apple's environment/provenance check keys on: the device-id and
-    /// the machine-id (`X-Apple-I-MD-M`).
+    /// provider provisions under (`macOS;15.5` Sequoia era) together with the
+    /// fabricated Mac model — and (b) the provisioned headers carry the three
+    /// fields Apple's environment/provenance check keys on: the device-id
+    /// (`X-Mme-Device-Id`), the machine-id (`X-Apple-I-MD-M`), and the
+    /// local-user id (`X-Apple-I-MD-LU`).
     ///
     /// Run with: `cargo test mac_identity_provisions` (needs network).
     #[tokio::test]
@@ -493,15 +503,21 @@ mod tests {
             panic!("anisette provisioning failed after 8 attempts (last: {last_err})")
         });
 
-        // The provisioned machine must carry a device-id and a machine-id.
+        // The provisioned machine must carry a device-id, a machine-id, and
+        // the local-user id — GSA's provenance check keys on all three, and
+        // the sign-in environment must match the provisioning-time one.
         let device_id = headers
             .get("X-Mme-Device-Id")
             .expect("missing X-Mme-Device-Id header");
         let machine_id = headers
             .get("X-Apple-I-MD-M")
             .expect("missing X-Apple-I-MD-M (machine-id) header");
+        let md_lu = headers
+            .get("X-Apple-I-MD-LU")
+            .expect("missing X-Apple-I-MD-LU (local-user-id) header");
         assert!(!device_id.is_empty(), "device-id should be non-empty");
         assert!(!machine_id.is_empty(), "machine-id should be non-empty");
+        assert!(!md_lu.is_empty(), "local-user-id should be non-empty");
 
         log::info!(
             "anisette provisioning OK: device-id={device_id}, machine-id={}…",
