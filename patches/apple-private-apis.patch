@@ -508,7 +508,7 @@ index 34591f0..9271460 100644
              Some(plist::Value::Dictionary(d)) => d,
              _ => &res,
 diff --git a/omnisette/src/anisette_clearadi.rs b/omnisette/src/anisette_clearadi.rs
-index 4612aae..db5c148 100644
+index 4612aae..adf2e02 100644
 --- a/omnisette/src/anisette_clearadi.rs
 +++ b/omnisette/src/anisette_clearadi.rs
 @@ -147,6 +147,50 @@ impl AnisetteState {
@@ -576,7 +576,21 @@ index 4612aae..db5c148 100644
  }
  
  #[derive(Serialize)]
-@@ -202,16 +253,45 @@ impl AnisetteData {
+@@ -192,7 +243,12 @@ impl AnisetteData {
+             ("X-Apple-I-TimeZone".to_string(), "UTC".to_string()),
+             ("X-Apple-Locale".to_string(), "en_US".to_string()),
+             ("X-Apple-I-MD-RINFO".to_string(), self.routing_info.clone()),
+-            // ("X-Apple-I-MD-LU".to_string(), self.local_user_id.clone()),
++            // Local-user id (hex SHA-256 of the keychain identifier): must be
++            // present at sign-in exactly as it was at provisioning — GSA's
++            // provenance check compares the sign-in environment against the
++            // one encoded in the ADI, and omitting it there reads as an
++            // environment mismatch (-29004).
++            ("X-Apple-I-MD-LU".to_string(), self.local_user_id.clone()),
+             ("X-Mme-Device-Id".to_string(), self.device_unique_identifier.clone()),
+             ("X-Apple-I-MD".to_string(), self.one_time_password.clone()),
+             ("X-Apple-I-MD-M".to_string(), self.machine_id.clone()),
+@@ -202,16 +258,45 @@ impl AnisetteData {
  }
  
  fn make_reqwest() -> Result<Client, AnisetteError> {
@@ -624,7 +638,7 @@ index 4612aae..db5c148 100644
      fn build_apple_request(&self, state: &AnisetteState, mut builder: RequestBuilder) -> RequestBuilder {
          let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
  
-@@ -311,10 +391,12 @@ impl AnisetteProvider for ClearADIClient {
+@@ -311,10 +396,12 @@ impl AnisetteProvider for ClearADIClient {
          fs::create_dir_all(&self.configuration_path)?;
          
          let config_path = self.configuration_path.join("state.plist");
@@ -639,7 +653,7 @@ index 4612aae..db5c148 100644
          };
          
          if !state.is_provisioned() {
-@@ -333,10 +415,12 @@ impl AnisetteProvider for ClearADIClient {
+@@ -333,10 +420,12 @@ impl AnisetteProvider for ClearADIClient {
          fs::create_dir_all(&self.configuration_path)?;
          
          let config_path = self.configuration_path.join("state.plist");
@@ -654,7 +668,7 @@ index 4612aae..db5c148 100644
          };
          
          if !state.is_provisioned() {
-@@ -351,7 +435,9 @@ impl AnisetteProvider for ClearADIClient {
+@@ -351,7 +440,9 @@ impl AnisetteProvider for ClearADIClient {
                      self.provision(&mut state).await?;
                      plist::to_file_xml(config_path, &mut state)?;
                      self.get_headers(&state).await?
