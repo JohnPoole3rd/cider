@@ -68,9 +68,12 @@ metadata is included but the base64 bytes ride only on the triggering message.
   provided one), and `size` in bytes. Image and audio attachments (up to 25 MB
   each) also carry `data_base64` — the raw bytes, base64-encoded — so a
   multimodal agent can actually see/listen to the picture; larger or non-media
-  attachments are metadata-only. The example adapters write those bytes to
-  files (CLI mode) or send them as data URLs (HTTP mode) so the agent gets the
-  real picture, not just a description.
+  attachments are metadata-only. Uncommon image formats (HEIC/HEIF — the
+  iPhone default — plus TIFF, BMP, AVIF) are converted to **PNG** before they
+  ride the payload (name/mime/size updated to match), so every model can see
+  them; JPEG/PNG/WebP/GIF pass through as-is. The example adapters write those
+  bytes to files (CLI mode) or send them as data URLs (HTTP mode) so the agent
+  gets the real picture, not just a description.
 
 **Agent → bridge** (HTTP response):
 

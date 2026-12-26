@@ -1759,7 +1759,24 @@ async fn extract_attachments(nm: &NormalMessage, conn: &APSConnection) -> Vec<At
                 })
                 .await
             {
-                Ok(()) => info.data_base64 = Some(base64_encode(&bytes)),
+                Ok(()) => {
+                    // Uncommon image formats (HEIC/HEIF, TIFF, BMP, AVIF…)
+                    // become PNG so every model can see them; metadata follows
+                    // the converted bytes. A failed conversion degrades
+                    // gracefully to the original bytes + mime.
+                    match convert_image_to_png(&bytes, &info.mime) {
+                        Some(png) => {
+                            info.mime = "image/png".to_string();
+                            info.uti = "public.png".to_string();
+                            info.size = png.len();
+                            if let Some(name) = info.name.as_mut() {
+                                *name = with_extension(name, "png");
+                            }
+                            info.data_base64 = Some(base64_encode(&png));
+                        }
+                        None => info.data_base64 = Some(base64_encode(&bytes)),
+                    }
+                }
                 Err(e) => log::warn!("attachment download failed ({}): {e}", info.mime),
             }
         }
@@ -1774,6 +1791,48 @@ async fn extract_attachments(nm: &NormalMessage, conn: &APSConnection) -> Vec<At
 fn base64_encode(data: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// Image mimes every multimodal endpoint accepts as-is; any other `image/*`
+/// attachment is converted to PNG before it rides the webhook.
+const UNIVERSALLY_ACCEPTED_IMAGE_MIMES: &[&str] =
+    &["image/jpeg", "image/png", "image/webp", "image/gif"];
+
+/// Convert an uncommon image format (HEIC/HEIF — the iPhone default — plus
+/// TIFF, BMP, AVIF, …) to PNG so every model can see it: decode via heifer
+/// (pure Rust; applies the file's rotation and ICC/Display-P3 colour), then
+/// re-encode losslessly as PNG. Returns `None` when the mime is already
+/// universal, isn't an image, or the bytes don't decode — the caller then
+/// keeps the original bytes and mime, so a conversion failure can never lose
+/// the attachment.
+fn convert_image_to_png(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    if !base.starts_with("image/") || UNIVERSALLY_ACCEPTED_IMAGE_MIMES.contains(&base.as_str()) {
+        return None;
+    }
+    let image = heifer::decode_srgb_rgba8(bytes, &heifer::Options::new()).ok()?;
+    let png = heifer::encode_rgba8(
+        image.width,
+        image.height,
+        &image.data,
+        &heifer::EncodeOptions::new().with_codec(heifer::EncodeCodec::Png),
+    )
+    .ok()?;
+    Some(png)
+}
+
+/// Replace a file name's extension (IMG_4730.HEIC → IMG_4730.png), so the
+/// agent sees a name that matches the bytes it receives.
+fn with_extension(name: &str, ext: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 => format!("{}.{}", &name[..i], ext),
+        _ => format!("{name}.{ext}"),
+    }
 }
 
 /// Map a rustpush `ReactMessage` to the agent-facing `ReactionInfo`. The six
@@ -1835,6 +1894,49 @@ mod tests {
         assert_eq!(handle_key("mailto:x@gmail.com"), "xgmailcom");
         // Distinct addresses must NOT collide.
         assert_ne!(handle_key("a@gmail.com"), handle_key("b@gmail.com"));
+    }
+
+    /// Uncommon image formats convert to PNG (round-tripped through heifer's
+    /// own HEIC encoder: encode a small gradient as HEIC, convert, and check
+    /// the PNG magic), while universally accepted mimes and non-image
+    /// attachments pass through untouched.
+    #[test]
+    fn convert_image_to_png_roundtrips_uncommon_formats() {
+        // A small 16x16 RGB gradient — encoded as HEIC by heifer itself…
+        let (w, h) = (16u32, 16u32);
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let x = (i % w) as u8;
+                let y = (i / w) as u8;
+                vec![x.saturating_mul(8), y.saturating_mul(8), 128]
+            })
+            .collect();
+        let heic = heifer::encode_rgb8(w, h, &rgb, &heifer::EncodeOptions::default())
+            .expect("heifer encodes its own HEIC test fixture");
+
+        // HEIC → PNG.
+        let png =
+            convert_image_to_png(&heic, "image/heic").expect("HEIC must convert to PNG");
+        assert!(
+            png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "must be PNG bytes"
+        );
+
+        // Universally accepted formats pass through (None = keep original).
+        assert!(convert_image_to_png(&heic, "image/jpeg").is_none());
+        assert!(convert_image_to_png(&heic, "image/png").is_none());
+        // Non-image attachments have nothing to convert.
+        assert!(convert_image_to_png(&heic, "audio/m4a").is_none());
+        // Mimes with parameters are normalized before the check.
+        assert!(convert_image_to_png(&heic, "image/heic; charset=binary").is_some());
+    }
+
+    /// File names follow the converted bytes (IMG_4730.HEIC → IMG_4730.png);
+    /// a name without an extension gets `.png` appended.
+    #[test]
+    fn with_extension_renames_to_the_converted_format() {
+        assert_eq!(with_extension("IMG_4730.HEIC", "png"), "IMG_4730.png");
+        assert_eq!(with_extension("photo", "png"), "photo.png");
     }
 
     /// Chat ids are part of the webhook contract: they must survive a restart,

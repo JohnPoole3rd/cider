@@ -48,6 +48,10 @@ regex = "1"
 # Base64-encode attachment bytes (images/audio) for the agent webhook payload.
 # Same major version rustpush uses, so the crate version unifies.
 base64 = "0.21"
+# HEIC/HEIF (and other uncommon image formats) → PNG conversion so every
+# multimodal endpoint can see iPhone photos. Pure Rust, no libheif/C; the
+# `png-encoder` feature implies the HEIC decode+encode path.
+heifer = { version = "1.11", default-features = false, features = ["png-encoder"] }
 plist = "1.7"
 uuid = { version = "1", features = ["v4"] }
 log = "0.4"
