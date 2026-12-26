@@ -491,33 +491,47 @@ async fn signin_attempt<T: AnisetteProvider>(
                     account.verify_2fa(read_tty_line("2FA code: ").unwrap_or_default()).await?;
             }
             LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
-                // The delivery triggers are best-effort. Apple typically pushes
-                // the 2FA code on the 409 itself, so a rejected trigger (e.g.
-                // 401/403 from account-level rate limiting after repeated
-                // sign-ins) shouldn't fail the whole sign-in — fall through to
-                // the verification step either way.
-                let _ = account.send_2fa_to_devices().await;
-
-                // Target the account's *real* trusted phone for the SMS trigger
-                // rather than hardcoding id 1. get_auth_extras can itself be
-                // rate-limited, so this is best-effort with a sensible fallback;
-                // either way the prompt still appears.
-                let phone_id = match account.get_auth_extras().await {
-                    Ok(extras) if extras.sms_target().is_some() => {
-                        let phone = extras.sms_target().unwrap();
-                        info!(
-                            "2FA SMS target: {} (id {})",
-                            phone.number_with_dial_code, phone.id
+                // Fire the 2FA delivery in priority order instead of blasting
+                // every channel at once: a trusted-device push first (silent
+                // beyond its popup, and it verifies the moment it's approved),
+                // falling back to an SMS trigger only when the trusted-device
+                // send actually fails (e.g. account-level rate limiting on the
+                // trusteddevice endpoint). This stops the screen-hogging popup
+                // firing alongside a redundant text.
+                match account.send_2fa_to_devices().await {
+                    // Trusted-device push succeeded: hand off to the
+                    // verification state — the user approves on the device (or
+                    // types the code it shows). No SMS is sent.
+                    Ok(next) => response = next,
+                    // Trusted-device delivery failed after its retries: fall
+                    // back to SMS, targeting the account's *real* trusted phone
+                    // rather than hardcoding id 1. get_auth_extras can itself be
+                    // rate-limited, so this is best-effort with a sensible
+                    // fallback; either way the prompt still appears.
+                    Err(e) => {
+                        log::warn!(
+                            "trusted-device 2FA unavailable ({e:#}); falling back to SMS"
                         );
-                        phone.id
-                    }
-                    _ => 1,
-                };
+                        let phone_id = match account.get_auth_extras().await {
+                            Ok(extras) if extras.sms_target().is_some() => {
+                                let phone = extras.sms_target().unwrap();
+                                info!(
+                                    "2FA SMS target: {} (id {})",
+                                    phone.number_with_dial_code, phone.id
+                                );
+                                phone.id
+                            }
+                            _ => 1,
+                        };
 
-                response = account
-                    .send_sms_2fa_to_devices(phone_id)
-                    .await
-                    .unwrap_or_else(|_| LoginState::NeedsSMS2FAVerification(VerifyBody::sms(phone_id)));
+                        response = account
+                            .send_sms_2fa_to_devices(phone_id)
+                            .await
+                            .unwrap_or_else(|_| {
+                                LoginState::NeedsSMS2FAVerification(VerifyBody::sms(phone_id))
+                            });
+                    }
+                }
             }
             LoginState::NeedsSMS2FAVerification(body) => {
                 // The 6-digit code is validated against the account's pending
