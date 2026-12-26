@@ -7,21 +7,26 @@
 //!              every inbound group message to an AI agent webhook and send the
 //!              agent's reply back over iMessage.
 //!
-//!   config.rs    — runtime settings (env)
+//!   config.rs    — runtime settings (config.yaml + env overrides)
 //!   identity.rs  — the fabricated hardware identity + its generator
 //!   keystore.rs  — persistent plist-backed keystore for rustpush device keys
 //!   os_config.rs — "what device am I?": the OSConfig impl built from that identity
 //!   transport.rs — sign-in, device registration, inbound pump, outbound send
 //!   agent.rs     — the webhook client (POST inbound -> agent, reply -> iMessage)
+//!   engagement.rs — when to talk: wake word / reply / DM + conversation window
+//!   security.rs  — who may talk: owner + allowed-sender resolution
 //!
 //! The first `run` is interactive (Apple ID + password + 2FA at /dev/tty); later
-//! runs reload persisted state from `CIDER_STATE_DIR` and re-register.
+//! runs reload persisted state from the config's `device.state_dir` and
+//! re-register.
 
 mod agent;
 mod config;
+mod engagement;
 mod identity;
 mod keystore;
 mod os_config;
+mod security;
 mod transport;
 
 use std::path::PathBuf;
@@ -33,8 +38,10 @@ use tokio::sync::mpsc;
 
 use agent::AgentClient;
 use config::SidecarConfig;
+use engagement::{Engagement, EngagementGate};
 use identity::HardwareIdentity;
 use os_config::MacBotConfig;
+use security::AccessPolicy;
 use transport::{ImessageTransport, InboundMessage};
 
 #[derive(Parser)]
@@ -124,32 +131,38 @@ async fn cmd_run() -> Result<()> {
     // Pin rustls's process-level crypto provider *before* any TLS config is
     // built (APNs, IDS, QUIC). The graph enables both `ring` and
     // `aws-lc-rs`, so rustls 0.23 can't choose automatically and panics at the
-    // first ClientConfig::builder(). `ring` is pure Rust and matches the
-    // defaults of the vendored crates. Idempotent: ignoring a second install
-    // is fine (OnceLock semantics).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // first ClientConfig::builder(). `aws_lc_rs` is the non-deprecated
+    // provider and offers post-quantum hybrid key exchange (X25519MLKEM768 by
+    // default) — ring's `default_provider()` is deprecated precisely because
+    // it lacks PQ support. aws-lc-rs is already in the graph (the vendored
+    // rustls_psk fork defaults to it), so this adds no new build deps; PQ is
+    // opportunistic in TLS 1.3 and falls back to X25519 with servers that
+    // don't advertise it. Idempotent: ignoring a second install is fine
+    // (OnceLock semantics).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let cfg = SidecarConfig::from_env()?;
+    // Config: config.yaml (if present) then env overrides on top.
+    let cfg = SidecarConfig::load()?;
     // Install the persistent keystore *before* any rustpush key operation
     // (sign-in, IDS identity, APS activation) — rustpush panics with
     // "GLOBAL not initialized" otherwise.
-    keystore::init(&cfg.state_dir)?;
-    let identity = HardwareIdentity::load(&cfg.hw_identity)?;
-    let os_config = MacBotConfig::new(identity, cfg.device_name.clone());
+    keystore::init(&cfg.device.state_dir)?;
+    let identity = HardwareIdentity::load(&cfg.device.hardware_identity)?;
+    let os_config = MacBotConfig::new(identity, cfg.device.name.clone());
 
     // Wire the transport: an mpsc channel carries inbound messages from the
     // rustpush pump to the forwarder below.
     let (tx, mut rx) = mpsc::channel(256);
     let transport = Arc::new(ImessageTransport::new(cfg.clone(), os_config, tx));
     let agent = Arc::new(AgentClient::new(
-        cfg.agent_webhook_url.clone(),
-        cfg.agent_webhook_headers.clone(),
-        cfg.agent_timeout_s,
+        cfg.agent.webhook_url.clone(),
+        cfg.agent.webhook_headers.clone(),
+        cfg.agent.timeout_s,
     ));
 
     if !agent.enabled() {
         log::warn!(
-            "CIDER_AGENT_WEBHOOK_URL is empty; messages will be received but not forwarded"
+            "agent.webhook_url is empty; messages will be received but not forwarded"
         );
     }
 
@@ -158,7 +171,7 @@ async fn cmd_run() -> Result<()> {
     // below simply waits on the channel until the pump starts delivering.
     {
         let t = transport.clone();
-        let delay = cfg.reconnect_delay_s;
+        let delay = cfg.resilience.reconnect_delay_s;
         tokio::spawn(async move {
             loop {
                 match t.connect().await {
@@ -175,13 +188,18 @@ async fn cmd_run() -> Result<()> {
         });
     }
 
-    // Forwarder: consume inbound messages, apply the filters, ask the agent, and
-    // send the reply. Each message is handled in its own task so a slow agent
-    // can't block the stream.
+    // Forwarder: consume inbound messages, apply the filters + security +
+    // engagement gates, ask the agent, and send the reply. Each engaged
+    // message is handled in its own task so a slow agent can't block the
+    // stream.
     //
     // Dedup by message guid: APNs can redeliver the same push (e.g. after a
     // reconnect), and re-forwarding would double-post to the agent.
     let mut seen_guids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The engagement gate decides WHEN the bot talks (wake word / reply /
+    // DM + conversation window). Shared with the reply tasks so the bot's
+    // own sends keep the conversation window open.
+    let gate = Arc::new(std::sync::Mutex::new(EngagementGate::new(&cfg.engagement)));
     loop {
         match rx.recv().await {
             Some(m) => {
@@ -201,8 +219,41 @@ async fn cmd_run() -> Result<()> {
                         seen_guids.clear();
                     }
                 }
+                // Security gate: owners are auto-pulled from the signed-in
+                // account (transport.account_addresses) + configured extras;
+                // allowed_senders (if non-empty) restricts who may trigger
+                // the webhook. Owners are always allowed.
+                let policy = AccessPolicy::new(
+                    &cfg.security.owner_addresses,
+                    &transport.account_addresses(),
+                    &cfg.security.allowed_senders,
+                );
+                if !policy.allows_sender(m.sender.as_deref()) {
+                    log::debug!(
+                        "sender {:?} not in allowed_senders; not forwarding",
+                        m.sender
+                    );
+                    continue;
+                }
+                // Engagement gate: wake word / inline reply to the bot / DM,
+                // then the sliding conversation window. Messages that don't
+                // engage are silently dropped (no webhook call) — the pump
+                // still acknowledged them with receipts.
+                let engage = gate.lock().unwrap().decide(&m);
+                if engage == Engagement::Skip {
+                    log::debug!(
+                        "not engaging [{}]: no wake word, reply, or open window",
+                        m.chat_name.as_deref().unwrap_or("?")
+                    );
+                    continue;
+                }
+                // Enrich with owner context for the agent's system prompt.
+                let mut m = m;
+                m.is_owner = policy.is_owner(m.sender.as_deref().unwrap_or(""));
+                m.owner_addresses = policy.owner_addresses().to_vec();
                 let t = transport.clone();
                 let agent = agent.clone();
+                let gate = gate.clone();
                 tokio::spawn(async move {
                     let chat = m
                         .chat_name
@@ -216,7 +267,17 @@ async fn cmd_run() -> Result<()> {
                     );
                     if let Some(reply) = agent.reply(&m).await {
                         match t.send_reply(m.chat_id, reply).await {
-                            Ok(()) => log::info!("replied to {}", chat),
+                            Ok(guid) => {
+                                log::info!("replied to {}", chat);
+                                // The bot's reply keeps this chat's
+                                // conversation window open and lets the
+                                // engagement gate detect inline replies to
+                                // it.
+                                gate
+                                    .lock()
+                                    .unwrap()
+                                    .note_bot_send(m.chat_id, &guid, std::time::Instant::now());
+                            }
                             Err(e) => log::error!("send failed: {e:#}"),
                         }
                     }
@@ -229,16 +290,17 @@ async fn cmd_run() -> Result<()> {
     Ok(())
 }
 
-/// The bridge's filtering policy: skip the bot's own
+/// The bridge's basic filtering policy: skip the bot's own
 /// echo, honor group_only + chat_filter, and ignore non-text messages.
+/// (Security + engagement gating happens after this, in the forwarder.)
 fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
-    if cfg.skip_from_me && m.is_from_me {
+    if cfg.filtering.skip_from_me && m.is_from_me {
         return false;
     }
-    if cfg.group_only && !m.is_group {
+    if cfg.filtering.group_only && !m.is_group {
         return false;
     }
-    if !cfg.chat_filter.is_empty() && !cfg.chat_filter.contains(&m.chat_id) {
+    if !cfg.filtering.chat_filter.is_empty() && !cfg.filtering.chat_filter.contains(&m.chat_id) {
         return false;
     }
     match &m.text {

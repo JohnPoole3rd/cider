@@ -32,20 +32,31 @@ group-chat messages to an AI agent webhook.
 
 ## Architecture & runtime ordering
 
-- Flat `src/` (module map is in the `main.rs` header). `transport.rs` (~1400 lines) is
+- Flat `src/` (module map is in the `main.rs` header). `transport.rs` (~1500 lines) is
   the heart: sign-in loop, re-provisioning, IDS/APNs registration, inbound pump, send.
+  `engagement.rs` decides WHEN the bot talks (wake word / inline reply to the bot / DM +
+  a sliding conversation window); `security.rs` decides WHO may talk (owner addresses are
+  auto-pulled from the account + `allowed_senders` restricts who triggers the webhook).
+- Config lives in `config.yaml` (path via `CIDER_CONFIG`, default `./config.yaml`); env
+  vars override the file (every legacy `CIDER_*` key keeps working). Precedence:
+  env > yaml > built-in default; a malformed yaml is a hard error (`deny_unknown_fields`).
 - Order matters at runtime: `keystore::init` must run **before** any rustpush key
   operation (else it panics "GLOBAL not initialized"), and the rustls crypto provider
   must be pinned **before** any TLS config is built (both `ring` and `aws-lc-rs` are in
-  the dependency graph; rustls 0.23 panics without an explicit choice).
+  the dependency graph; rustls 0.23 panics without an explicit choice). cider pins
+  `aws_lc_rs` — the non-deprecated provider with post-quantum hybrid key exchange
+  (ring's `default_provider()` is deprecated for lacking PQ support).
 - Anisette is in-process (ClearADI) under the `remote-clearadi` feature:
   `DefaultAnisetteProvider = ClearADIClient`. The provider is built once, outside the
   retry loop, bound to the hardware UDID. On `-29004`/`-80044`/`-80045` (identity
   refusal) re-provision a fresh ADI machine against the same stable device identity;
   transient errors retry the same machine.
-- Agent webhook contract: each inbound message is POSTed as JSON; a reply of
-  `{"text": ...}`, `{"reply": ...}`, `{"message": ...}`, or a bare string is sent back
-  over iMessage. See `docs/agent-integration.md` and `examples/*.py`.
+- Agent webhook contract: each *engaging* inbound message is POSTed as JSON (incl.
+  `is_owner` + `owner_addresses` so the agent can weigh whose instructions to trust); a
+  reply of `{"text": ...}`, `{"reply": ...}`, `{"message": ...}`, or a bare string is sent
+  back over iMessage. The pump also sends delivery/read receipts (c=101/102, config-gated
+  under `receipts:`) for every received message so senders see the daemon got it —
+  independent of engagement. See `docs/agent-integration.md` and `examples/*.py`.
 
 ## Conventions & invariants
 

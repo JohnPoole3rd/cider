@@ -1,0 +1,105 @@
+# cider — iMessage bridge configuration
+#
+# Every key is optional: omit anything you don't want to change and the
+# built-in default applies. Environment variables override this file
+# (e.g. CIDER_AGENT_WEBHOOK_URL), so you can keep secrets out of it.
+# Path to this file: CIDER_CONFIG (default ./config.yaml).
+#
+# Apple credentials are never read from this file — they're typed at the
+# TTY during the one-time interactive sign-in.
+
+device:
+  # The device's hostname / display name — what Apple shows for this device
+  # in the account's device list (Messages "this device", appleid.apple.com).
+  name: cider
+
+  # Fabricated hardware identity (made by `cider init`). Reuse it across
+  # sign-ins — regenerating breaks device continuity.
+  hardware_identity: hardware-identity.json
+
+  # Where tokens / IDS identity / activation state persist between runs.
+  state_dir: ~/.local/share/cider
+
+agent:
+  # The AI agent's webhook URL. Each engaging inbound message is POSTed here;
+  # the JSON reply ({"text": ...} / {"reply": ...} / {"message": ...} / a bare
+  # string) is sent back over iMessage. Empty = receive but don't forward.
+  webhook_url: ""
+
+  # Extra headers added to the webhook POST (e.g. an auth token).
+  webhook_headers: {}
+  #  webhook_headers:
+  #    Authorization: "Bearer change-me"
+
+  # How long to wait for the agent to reply before giving up on that message.
+  timeout_s: 60
+
+filtering:
+  # Which chats reach the bot at all. Empty = every chat; otherwise only
+  # these integer chat ids (see the `chat_id` in webhook payloads / logs).
+  chat_filter: []
+
+  # Only engage inside group chats (skip 1:1 DMs entirely).
+  group_only: true
+
+  # Don't react to the bot's own outgoing messages.
+  skip_from_me: true
+
+engagement:
+  # When does the bot talk? It does NOT answer every message. It wakes on a
+  # whole-word wake word, an inline reply to one of its own messages, or a
+  # 1:1 DM — then stays engaged for a sliding conversation window, so the
+  # conversation can continue without repeating the name.
+
+  # Words that wake the bot in a group chat (whole-word match, e.g. "cider"
+  # hits "cider, what time is it?" but not "aciderb").
+  wake_words:
+    - cider
+
+  # Match wake words regardless of casing.
+  case_insensitive: true
+
+  # How long the conversation window stays open after each engaging message
+  # (sliding: every engaging message extends it). Within the window, messages
+  # forward without needing the wake word again.
+  window_s: 300
+
+  # False = every message in every (filtered) chat engages — the old
+  # "fire on everything" behavior.
+  require_wake_word: true
+
+  # 1:1 DMs engage without a wake word (the sender is already talking
+  # directly to the bot).
+  dm_always_engages: true
+
+  # An inline reply to one of the bot's own messages engages, even without
+  # the wake word.
+  respond_to_replies: true
+
+security:
+  # Who may talk to the bot.
+  #
+  # Owner addresses are pulled automatically from the signed-in Apple account
+  # (every address on it). Add extra ones here — e.g. your other addresses.
+  # The owner list is injected into every webhook payload (`is_owner`,
+  # `owner_addresses`) so the agent knows whose instructions to trust: if a
+  # friend in the group tells the bot to do something drastic, the agent can
+  # see they're not an owner and weigh it accordingly.
+  owner_addresses: []
+  #  - you@example.com
+
+  # Senders allowed to trigger the webhook (on top of owners, which are
+  # always allowed). Empty = anyone may message the bot; with a list, others'
+  # messages are received (and acknowledged with receipts) but not forwarded.
+  allowed_senders: []
+  #  - david@example.com
+
+receipts:
+  # When the bot's device receives a message, send the corresponding receipt
+  # back so senders see "Delivered" / "Read" — proof the daemon got it.
+  delivery: true
+  read: true
+
+resilience:
+  # Seconds to wait before retrying a failed sign-in / registration.
+  reconnect_delay_s: 5

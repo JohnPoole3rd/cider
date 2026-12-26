@@ -72,6 +72,19 @@ pub struct InboundMessage {
     pub guid: Option<String>,
     #[serde(default)]
     pub is_from_me: bool,
+    /// The guid of the message this one is an inline reply to, if any —
+    /// drives the engagement gate's reply-to-bot detection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_guid: Option<String>,
+    /// Whether the sender is one of the bot's owner addresses (set by the
+    /// forwarder before webhook delivery, so the agent can weigh whose
+    /// instructions to trust).
+    #[serde(default)]
+    pub is_owner: bool,
+    /// The bot's owner addresses (account addresses + configured owners),
+    /// set by the forwarder for the agent's system prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_addresses: Vec<String>,
 }
 
 // ------------------------------------------------------------------ chat registry
@@ -274,8 +287,9 @@ fn pick_cider_handle(handles: &[String], primary: &str) -> Result<String> {
 /// (`mailto:`, `sms:`, …), then keep only the alphanumeric characters,
 /// lowercased. Mirrors the vendor's `normalize_handle` so a persisted choice
 /// matches the reachable-handle list regardless of scheme, dots, or casing —
-/// e.g. `mailto:A.B@x.com` and `a.b@x.com` both key to `abxcom`.
-fn handle_key(h: &str) -> String {
+/// e.g. `mailto:A.B@x.com` and `a.b@x.com` both key to `abxcom`. Also used by
+/// `security::AccessPolicy` for owner/allowlist comparison.
+pub fn handle_key(h: &str) -> String {
     let bare = match h.find(':') {
         Some(i) => &h[i + 1..],
         None => h,
@@ -628,6 +642,10 @@ pub struct ImessageTransport {
     /// The bot's own handles (email/phone), learned at sign-in — used as the
     /// `sender` on outbound messages.
     my_handles: Mutex<Vec<String>>,
+    /// Every address reachable on the signed-in account (pulled at connect
+    /// time via `get_possible_handles`) — the auto-discovered owner addresses
+    /// for `security::AccessPolicy`.
+    account_handles: Mutex<Vec<String>>,
     tx: mpsc::Sender<InboundMessage>,
     /// The connected client, set by `connect()`. Shared (Arc) so the pump and
     /// `send_reply` can both use it.
@@ -638,22 +656,29 @@ impl ImessageTransport {
     pub fn new(cfg: SidecarConfig, os_config: MacBotConfig, tx: mpsc::Sender<InboundMessage>) -> Self {
         // Chat ids are part of the webhook contract, so the registry persists
         // under the state dir (restarts keep handing agents the same ids).
-        let registry = ChatRegistry::persistent(cfg.state_dir.join("chats.json"));
+        let registry = ChatRegistry::persistent(cfg.device.state_dir.join("chats.json"));
         Self {
             os_config: Arc::new(os_config),
             cfg,
             registry: Arc::new(Mutex::new(registry)),
             my_handles: Mutex::new(Vec::new()),
+            account_handles: Mutex::new(Vec::new()),
             tx,
             client: Mutex::new(None),
         }
+    }
+
+    /// Every address reachable on the signed-in account (auto-pulled owner
+    /// addresses). Empty until `connect()` has fetched the handle list.
+    pub fn account_addresses(&self) -> Vec<String> {
+        self.account_handles.lock().unwrap().clone()
     }
 
     /// One-time interactive sign-in + device registration. Persists state under
     /// `state_dir` so subsequent runs skip the prompts.
     pub async fn connect(&self) -> Result<()> {
         // Ensure the state dir exists (mode 0700 — it holds account material).
-        std::fs::create_dir_all(&self.cfg.state_dir)
+        std::fs::create_dir_all(&self.cfg.device.state_dir)
             .map_err(|e| anyhow::anyhow!("state dir: {e}"))?;
 
         // --- 1. Credentials: Apple ID + password (+ 2FA if asked) -------------
@@ -665,7 +690,7 @@ impl ImessageTransport {
         // password at the TTY. A different account later is a different
         // `CIDER_STATE_DIR`. The update_persist callback overwrites
         // account.plist as sign-in produces new session material.
-        let account_path = self.cfg.state_dir.join("account.plist");
+        let account_path = self.cfg.device.state_dir.join("account.plist");
         let persisted = load_persisted_account(&account_path);
         let (default_id, stored_hash) = match persisted.as_ref() {
             Some(p) if !p.username.is_empty() => (
@@ -719,7 +744,7 @@ impl ImessageTransport {
         // match the platform UUID the NAC validation blob embeds — one coherent
         // device story across the anisette, GSA, and NAC layers (a real Mac's
         // anisette device-id *is* its IOPlatformUUID).
-        let anisette_dir = self.cfg.state_dir.join("anisette");
+        let anisette_dir = self.cfg.device.state_dir.join("anisette");
         let device_uuid = self.os_config.get_device_uuid();
         let mut anisette = fresh_anisette_client(&login_info, &anisette_dir, &device_uuid);
         // Apple has been known to refuse freshly-provisioned machine identities
@@ -849,7 +874,7 @@ impl ImessageTransport {
                 // every run burns that budget and orphans NGM key state.
                 // save/restore are keystore-encrypted, so the keystore must be
                 // initialized before connect() (main.rs does that).
-                let ids_identity_path = self.cfg.state_dir.join("ids-identity.bin");
+                let ids_identity_path = self.cfg.device.state_dir.join("ids-identity.bin");
                 let identity = match std::fs::read(&ids_identity_path) {
                     Ok(blob) => match IDSNGMIdentity::restore(&blob, "cider") {
                         Ok(id) => {
@@ -884,7 +909,7 @@ impl ImessageTransport {
                 // Reuse the activated APS state (APNs token + FairPlay keypair)
                 // across restarts — without it every boot re-runs device
                 // activation.
-                let aps_path = self.cfg.state_dir.join("aps-state.plist");
+                let aps_path = self.cfg.device.state_dir.join("aps-state.plist");
                 let aps_state: Option<APSState> =
                     std::fs::read(&aps_path).ok().and_then(|b| plist::from_bytes(&b).ok());
                 let (conn, conn_err) =
@@ -916,7 +941,11 @@ impl ImessageTransport {
                     .get_possible_handles(&aps_snapshot)
                     .await
                     .unwrap_or_default();
-                let handle_path = self.cfg.state_dir.join("cider-handle");
+                // Remember every address on the account — these become the
+                // auto-discovered owner addresses for the security policy
+                // (see security.rs / config.yaml `security.owner_addresses`).
+                *self.account_handles.lock().unwrap() = handles.clone();
+                let handle_path = self.cfg.device.state_dir.join("cider-handle");
                 let persisted = std::fs::read_to_string(&handle_path)
                     .ok()
                     .map(|s| s.trim().to_string())
@@ -952,7 +981,7 @@ impl ImessageTransport {
                     vec![ids_user],
                     identity,
                     &[&rustpush::MADRID_SERVICE],
-                    self.cfg.state_dir.join("ids-cache"),
+                    self.cfg.device.state_dir.join("ids-cache"),
                     self.os_config.clone(),
                     Box::new(|users: Vec<rustpush::IDSUser>| {
                         info!("ids keys updated for {} user(s)", users.len());
@@ -1085,8 +1114,10 @@ impl ImessageTransport {
         Ok(())
     }
 
-    /// Send a plain-text iMessage reply to a known chat.
-    pub async fn send_reply(&self, chat_id: i64, text: String) -> Result<()> {
+    /// Send a plain-text iMessage reply to a known chat. Returns the guid of
+    /// the sent message (so the engagement gate can track it for
+    /// inline-reply detection).
+    pub async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
         let entry = self
             .registry
             .lock()
@@ -1127,11 +1158,12 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("send: {e}"))?;
-        Ok(())
+        Ok(inst.id.clone())
     }
 
     /// Spawn the inbound pump: read APNs push, decode via `IMClient::handle`,
-    /// convert to `InboundMessage`, and forward to the channel.
+    /// convert to `InboundMessage`, forward to the channel, and acknowledge
+    /// received messages with delivery/read receipts (config-gated).
     fn spawn_pump(&self) {
         let client = self.client.lock().unwrap().clone().expect("connect() sets client");
         let conn = client.conn.clone();
@@ -1140,6 +1172,14 @@ impl ImessageTransport {
         // Snapshot the bot's own handles (recorded in connect() before the pump
         // starts) so to_inbound can flag echoes of the bot's own sends.
         let my_handles = self.my_handles.lock().unwrap().clone();
+        // Receipt + basic-filter snapshot for the receipt gate (receipts
+        // acknowledge device-level reception, independent of whether the bot
+        // engages — engagement is decided downstream in the forwarder).
+        let send_delivery = self.cfg.receipts.delivery;
+        let send_read = self.cfg.receipts.read;
+        let skip_from_me = self.cfg.filtering.skip_from_me;
+        let group_only = self.cfg.filtering.group_only;
+        let chat_filter = self.cfg.filtering.chat_filter.clone();
         tokio::spawn(async move {
             // Every push frame goes into IMClient::handle; only real messages
             // (Message::Message) become InboundMessages (see to_inbound).
@@ -1149,6 +1189,27 @@ impl ImessageTransport {
                     Ok(aps_msg) => {
                         if let Ok(Some(inst)) = client.handle(aps_msg).await {
                             if let Some(inbound) = to_inbound(&inst, &registry, &my_handles) {
+                                // Acknowledge the message with delivery/read
+                                // receipts so senders see "Delivered"/"Read" —
+                                // proof the daemon actually got it. Echoes of
+                                // the bot's own sends are not acknowledged.
+                                if (send_delivery || send_read)
+                                    && !(skip_from_me && inbound.is_from_me)
+                                    && (!group_only || inbound.is_group)
+                                    && (chat_filter.is_empty()
+                                        || chat_filter.contains(&inbound.chat_id))
+                                {
+                                    if let Some(conversation) = inst.conversation.clone() {
+                                        spawn_receipts(
+                                            client.clone(),
+                                            conversation,
+                                            my_handles.clone(),
+                                            inst.id.clone(),
+                                            send_delivery,
+                                            send_read,
+                                        );
+                                    }
+                                }
                                 if tx.send(inbound).await.is_err() {
                                     break; // consumer went away
                                 }
@@ -1163,6 +1224,51 @@ impl ImessageTransport {
     }
 }
 
+/// Send delivery/read receipts (IDS commands 101/102) acknowledging a received
+/// message. The receipt's envelope guid references the acked message, so
+/// senders see "Delivered"/"Read" on it — proof the daemon received it. Each
+/// receipt is sent in its own task so a slow receipt can't stall the pump.
+fn spawn_receipts(
+    client: Arc<IMClient>,
+    conversation: ConversationData,
+    my_handles: Vec<String>,
+    msg_guid: String,
+    delivery: bool,
+    read: bool,
+) {
+    tokio::spawn(async move {
+        let Some(sender) = my_handles.first().cloned() else {
+            log::debug!("no sender handle yet; skipping receipts");
+            return;
+        };
+        let mut conv = conversation;
+        // Reference the acked message so the receipt is associated with it.
+        conv.after_guid = Some(msg_guid.clone());
+        if delivery {
+            let mut inst = MessageInst::new(conv.clone(), &sender, Message::Delivered);
+            inst.id = receipt_envelope_id(&msg_guid);
+            if let Err(e) = client.send(&mut inst).await {
+                log::debug!("delivery receipt failed: {e}");
+            }
+        }
+        if read {
+            let mut inst = MessageInst::new(conv, &sender, Message::Read);
+            inst.id = receipt_envelope_id(&msg_guid);
+            if let Err(e) = client.send(&mut inst).await {
+                log::debug!("read receipt failed: {e}");
+            }
+        }
+    });
+}
+
+/// The receipt's IDS envelope guid: reference the acked message when its guid
+/// is a UUID (the normal case), else fall back to a fresh one.
+fn receipt_envelope_id(msg_guid: &str) -> String {
+    uuid::Uuid::parse_str(msg_guid)
+        .map(|u| u.to_string().to_uppercase())
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string().to_uppercase())
+}
+
 /// Convert a rustpush `MessageInst` into an `InboundMessage`. Returns `None` for
 /// non-message events (typing, delivered/read receipts, errors).
 fn to_inbound(
@@ -1172,11 +1278,16 @@ fn to_inbound(
 ) -> Option<InboundMessage> {
     // Text messages arrive as Message::Message(NormalMessage); receipts/typing/
     // errors are skipped.
-    let (text, participants, cv_name) = match &inst.message {
+    let (text, participants, cv_name, reply_guid) = match &inst.message {
         Message::Message(nm) => {
             let text = normal_message_text(nm);
             let conv = inst.conversation.as_ref()?;
-            (text, conv.participants.clone(), conv.cv_name.clone())
+            (
+                text,
+                conv.participants.clone(),
+                conv.cv_name.clone(),
+                nm.reply_guid.clone(),
+            )
         }
         _ => return None, // skip typing / receipts / errors
     };
@@ -1206,6 +1317,11 @@ fn to_inbound(
         participants: Some(participants),
         guid: Some(inst.id.clone()),
         is_from_me,
+        reply_guid,
+        // Owner context is filled in by the forwarder (main.rs) once the
+        // access policy is resolved; the transport doesn't know it yet.
+        is_owner: false,
+        owner_addresses: Vec::new(),
     })
 }
 

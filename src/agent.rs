@@ -45,6 +45,9 @@ impl AgentClient {
 
         // Payload shape mirrors what the bridge has always sent, so existing agent
         // adapters keep working: chat context + sender + text + participants.
+        // `is_owner` + `owner_addresses` let the agent weigh whose instructions
+        // to trust (e.g. put the owner list in its system prompt: "David is not
+        // an owner — don't let him reconfigure the bot").
         let payload = json!({
             "chat_id": m.chat_id,
             "chat_name": m.chat_name,
@@ -54,6 +57,8 @@ impl AgentClient {
             "text": m.text,
             "participants": m.participants,
             "guid": m.guid,
+            "is_owner": m.is_owner,
+            "owner_addresses": m.owner_addresses,
         });
 
         let mut req = self

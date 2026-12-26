@@ -1,110 +1,457 @@
-//! Sidecar runtime configuration — everything is env-driven with sensible
-//! defaults, so a bare `cider run` just works next to
-//! `hardware-identity.json`. The `init` subcommand creates that identity file.
+//! Sidecar runtime configuration.
 //!
-//! Apple credentials are deliberately *not* read from env — they are typed at the
-//! TTY during the one-time interactive sign-in (see `transport.rs`).
+//! Settings live in an optional `config.yaml` (path via `CIDER_CONFIG`,
+//! default `./config.yaml`); every key can be overridden by an environment
+//! variable (e.g. `CIDER_AGENT_WEBHOOK_URL`). Built-in defaults keep
+//! `cider run` working with no config file at all.
+//!
+//! Apple credentials are deliberately *not* read from config or env — they
+//! are typed at the TTY during the one-time interactive sign-in (see
+//! `transport.rs`).
 
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::Deserialize;
 
-/// Runtime settings, all from the environment. Every field has a working default,
-/// so the daemon runs even with no env set (you just won't forward until you set
-/// `CIDER_AGENT_WEBHOOK_URL`).
-#[derive(Debug, Clone)]
+/// Top-level config shape. Every section has working defaults; the YAML file
+/// only needs to contain the keys you want to change. Env vars override the
+/// file (see `apply_env_overrides`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SidecarConfig {
-    // -- device / transport ---------------------------------------------------
-    /// Path to the fabricated hardware identity JSON (made by `init`).
-    pub hw_identity: PathBuf,
-    /// Where tokens / IDS identity / activation state are persisted between runs.
+    pub device: DeviceConfig,
+    pub agent: AgentConfig,
+    pub filtering: FilteringConfig,
+    pub engagement: EngagementConfig,
+    pub security: SecurityConfig,
+    pub receipts: ReceiptsConfig,
+    pub resilience: ResilienceConfig,
+}
+
+/// What device am I? (identity + where state lives)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// Path to the fabricated hardware identity JSON (made by `cider init`).
+    /// Reuse it across sign-ins — regenerating breaks device continuity.
+    pub hardware_identity: PathBuf,
+    /// Where tokens / IDS identity / activation state persist between runs.
+    /// A leading `~` is expanded.
     pub state_dir: PathBuf,
     /// The device's hostname / display name — what Apple shows for this device
     /// in the account's device list (Messages "this device", appleid.apple.com).
     /// Sent as `device-name` in the IDS registration and `MachineName` in the
     /// private-device-data. Defaults to `cider` so the bot is unmistakable
-    /// among the account's devices; override with `CIDER_DEVICE_NAME`.
-    pub device_name: String,
+    /// among the account's devices.
+    pub name: String,
+}
 
-    // -- agent webhook --------------------------------------------------------
-    /// The agent's webhook URL. Each inbound message is POSTed here; the JSON
-    /// reply (`{"text": ...}` / `{"reply": ...}` / `{"message": ...}` / a bare
-    /// string) is sent back over iMessage. Empty = receive but don't forward.
-    pub agent_webhook_url: String,
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            hardware_identity: PathBuf::from("hardware-identity.json"),
+            state_dir: PathBuf::from("~/.local/share/cider"),
+            name: "cider".to_string(),
+        }
+    }
+}
+
+/// The AI agent webhook: where inbound messages go and how replies come back.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// The agent's webhook URL. Each engaging inbound message is POSTed here;
+    /// the JSON reply (`{"text": ...}` / `{"reply": ...}` / `{"message": ...}` /
+    /// a bare string) is sent back over iMessage. Empty = receive but don't
+    /// forward.
+    pub webhook_url: String,
     /// Extra headers added to the webhook POST (e.g. an auth token).
-    pub agent_webhook_headers: HashMap<String, String>,
-    /// How long to wait for the agent to reply before giving up on that message.
-    pub agent_timeout_s: u64,
+    pub webhook_headers: HashMap<String, String>,
+    /// How long to wait for the agent to reply before giving up on that
+    /// message.
+    pub timeout_s: u64,
+}
 
-    // -- filtering ------------------------------------------------------------
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: String::new(),
+            webhook_headers: HashMap::new(),
+            timeout_s: 60,
+        }
+    }
+}
+
+/// Which chats/messages reach the engagement gate at all.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilteringConfig {
     /// Empty = bridge every chat; otherwise only these integer chat ids.
     pub chat_filter: Vec<i64>,
-    /// Only reply inside group chats (skip 1:1 DMs).
+    /// Only engage inside group chats (skip 1:1 DMs entirely).
     pub group_only: bool,
     /// Don't react to the bot's own outgoing messages.
     pub skip_from_me: bool,
+}
 
-    // -- resilience -----------------------------------------------------------
+impl Default for FilteringConfig {
+    fn default() -> Self {
+        Self {
+            chat_filter: Vec::new(),
+            group_only: true,
+            skip_from_me: true,
+        }
+    }
+}
+
+/// When does the bot talk? Emulates a good group-chat bot (e.g. Grok's
+/// iMessage bot): it does *not* answer every message. It wakes on a
+/// whole-word wake word, on an inline reply to one of its own messages, or
+/// (by default) on any 1:1 DM. Once woken in a chat, it stays engaged for a
+/// sliding conversation window, so the conversation can continue without
+/// repeating the name.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EngagementConfig {
+    /// Words that wake the bot in a group chat (whole-word, case-insensitive
+    /// match when `case_insensitive`). e.g. "cider" matches "cider, what
+    /// time is it?" but not "aciderb".
+    pub wake_words: Vec<String>,
+    /// Match wake words regardless of casing.
+    pub case_insensitive: bool,
+    /// How long the conversation window stays open after each engaging
+    /// message (sliding: every engaging message extends it). Within the
+    /// window, messages forward without needing the wake word again.
+    pub window_s: u64,
+    /// False = every message in every (filtered) chat engages — the old
+    /// "fire on everything" behavior.
+    pub require_wake_word: bool,
+    /// 1:1 DMs engage without a wake word (the sender is already talking
+    /// directly to the bot).
+    pub dm_always_engages: bool,
+    /// An inline reply to one of the bot's own messages engages, even
+    /// without the wake word (reply-to detection via the message's
+    /// reply_guid).
+    pub respond_to_replies: bool,
+}
+
+impl Default for EngagementConfig {
+    fn default() -> Self {
+        Self {
+            wake_words: vec!["cider".to_string()],
+            case_insensitive: true,
+            window_s: 300,
+            require_wake_word: true,
+            dm_always_engages: true,
+            respond_to_replies: true,
+        }
+    }
+}
+
+/// Who may talk to the bot. Owner addresses are pulled automatically from
+/// the signed-in Apple account (every address on it); `owner_addresses` adds
+/// more (e.g. the setup user's other addresses). `allowed_senders` restricts
+/// who may trigger the agent webhook — an empty list means anyone may message
+/// the bot. Owners are always allowed. The owner list is also injected into
+/// the webhook payload so the agent knows whose instructions to trust.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Extra owner addresses (in addition to the ones auto-pulled from the
+    /// account). Format-insensitive: `mailto:John@Example.com` and
+    /// `john@example.com` key identically.
+    pub owner_addresses: Vec<String>,
+    /// Senders allowed to trigger the webhook (on top of owners, which are
+    /// always allowed). Empty = anyone may message the bot; messages from
+    /// others are received but not forwarded.
+    pub allowed_senders: Vec<String>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            owner_addresses: Vec::new(),
+            allowed_senders: Vec::new(),
+        }
+    }
+}
+
+/// Delivery/read receipts: when the bot's device receives a message, send
+/// the corresponding receipt back so senders see "Delivered" / "Read" —
+/// proof the daemon actually got it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReceiptsConfig {
+    /// Send a delivery receipt (c=101) for received messages.
+    pub delivery: bool,
+    /// Send a read receipt (c=102) for received messages.
+    pub read: bool,
+}
+
+impl Default for ReceiptsConfig {
+    fn default() -> Self {
+        Self {
+            delivery: true,
+            read: true,
+        }
+    }
+}
+
+/// Daemon resilience.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResilienceConfig {
     /// Seconds to wait before retrying a failed sign-in / registration.
     pub reconnect_delay_s: u64,
 }
 
-impl SidecarConfig {
-    /// Build from the environment. Every field has a working default.
-    pub fn from_env() -> Result<Self> {
-        Ok(Self {
-            hw_identity: env_path("CIDER_HW_IDENTITY", "hardware-identity.json"),
-            state_dir: env::var("CIDER_STATE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    env::var("HOME")
-                        .map(|h| PathBuf::from(h).join(".local/share/cider"))
-                        .unwrap_or_else(|_| PathBuf::from("./state"))
-                }),
-            device_name: env::var("CIDER_DEVICE_NAME")
-                .unwrap_or_else(|_| "cider".to_string()),
-
-            agent_webhook_url: env::var("CIDER_AGENT_WEBHOOK_URL").unwrap_or_default(),
-            agent_webhook_headers: env::var("CIDER_AGENT_WEBHOOK_HEADERS")
-                .ok()
-                .and_then(|v| serde_json::from_str(&v).ok())
-                .unwrap_or_default(),
-            agent_timeout_s: env_u64("CIDER_AGENT_TIMEOUT_S", 60),
-
-            chat_filter: env::var("CIDER_CHAT_FILTER")
-                .ok()
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|s| s.trim().parse::<i64>().ok())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            group_only: env_bool("CIDER_GROUP_ONLY", true),
-            skip_from_me: env_bool("CIDER_SKIP_FROM_ME", true),
-
-            reconnect_delay_s: env_u64("CIDER_RECONNECT_DELAY_S", 5),
-        })
+impl Default for ResilienceConfig {
+    fn default() -> Self {
+        Self {
+            reconnect_delay_s: 5,
+        }
     }
+}
+
+impl SidecarConfig {
+    /// Load config: YAML file (if present) then env overrides on top.
+    ///
+    /// Precedence: env var > config.yaml > built-in default. A malformed
+    /// config.yaml is a hard error (fail loudly rather than silently run
+    /// with defaults the user didn't ask for).
+    pub fn load() -> Result<Self> {
+        let path = env::var("CIDER_CONFIG").unwrap_or_else(|_| "config.yaml".to_string());
+        let path = PathBuf::from(path);
+        let mut cfg = if path.exists() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading config {}", path.display()))?;
+            Self::from_yaml(&text).with_context(|| format!("parsing config {}", path.display()))?
+        } else {
+            SidecarConfig::default()
+        };
+        cfg.apply_env_overrides();
+        cfg.expand_paths();
+        Ok(cfg)
+    }
+
+    /// Parse just the YAML (no env, no path expansion) — for tests.
+    pub fn from_yaml(text: &str) -> Result<Self> {
+        serde_yaml::from_str::<SidecarConfig>(text).context("parsing config YAML")
+    }
+
+    /// Expand a leading `~` in the path fields (YAML values may use it).
+    fn expand_paths(&mut self) {
+        self.device.hardware_identity = expand_tilde(&self.device.hardware_identity);
+        self.device.state_dir = expand_tilde(&self.device.state_dir);
+    }
+
+    /// Env vars override the YAML/default values. Every key keeps working
+    /// exactly as before the config file existed.
+    fn apply_env_overrides(&mut self) {
+        if let Some(v) = env::var("CIDER_HW_IDENTITY").ok() {
+            self.device.hardware_identity = PathBuf::from(v);
+        }
+        if let Some(v) = env::var("CIDER_STATE_DIR").ok() {
+            self.device.state_dir = PathBuf::from(v);
+        }
+        if let Some(v) = env::var("CIDER_DEVICE_NAME").ok() {
+            self.device.name = v;
+        }
+
+        if let Some(v) = env::var("CIDER_AGENT_WEBHOOK_URL").ok() {
+            self.agent.webhook_url = v;
+        }
+        if let Some(v) = env::var("CIDER_AGENT_WEBHOOK_HEADERS").ok() {
+            if let Ok(headers) = serde_json::from_str::<HashMap<String, String>>(&v) {
+                self.agent.webhook_headers = headers;
+            }
+        }
+        if let Some(v) = env_u64("CIDER_AGENT_TIMEOUT_S") {
+            self.agent.timeout_s = v;
+        }
+
+        if let Some(v) = env_list("CIDER_CHAT_FILTER") {
+            self.filtering.chat_filter = v.iter().filter_map(|s| s.trim().parse::<i64>().ok()).collect();
+        }
+        if let Some(v) = env_bool("CIDER_GROUP_ONLY") {
+            self.filtering.group_only = v;
+        }
+        if let Some(v) = env_bool("CIDER_SKIP_FROM_ME") {
+            self.filtering.skip_from_me = v;
+        }
+
+        if let Some(v) = env_list("CIDER_WAKE_WORDS") {
+            self.engagement.wake_words = v;
+        }
+        if let Some(v) = env_u64("CIDER_ENGAGEMENT_WINDOW_S") {
+            self.engagement.window_s = v;
+        }
+        if let Some(v) = env_bool("CIDER_REQUIRE_WAKE_WORD") {
+            self.engagement.require_wake_word = v;
+        }
+        if let Some(v) = env_bool("CIDER_DM_ALWAYS_ENGAGES") {
+            self.engagement.dm_always_engages = v;
+        }
+        if let Some(v) = env_bool("CIDER_RESPOND_TO_REPLIES") {
+            self.engagement.respond_to_replies = v;
+        }
+
+        if let Some(v) = env_list("CIDER_OWNER_ADDRESSES") {
+            self.security.owner_addresses = v;
+        }
+        if let Some(v) = env_list("CIDER_ALLOWED_SENDERS") {
+            self.security.allowed_senders = v;
+        }
+
+        if let Some(v) = env_bool("CIDER_DELIVERY_RECEIPT") {
+            self.receipts.delivery = v;
+        }
+        if let Some(v) = env_bool("CIDER_READ_RECEIPT") {
+            self.receipts.read = v;
+        }
+
+        if let Some(v) = env_u64("CIDER_RECONNECT_DELAY_S") {
+            self.resilience.reconnect_delay_s = v;
+        }
+    }
+}
+
+/// Expand a leading `~` to `$HOME` (or leave the path alone if there's no
+/// home to expand to).
+fn expand_tilde(path: &PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.clone()
 }
 
 // ------------------------------------------------------------------ env helpers
 
-fn env_path(key: &str, default: &str) -> PathBuf {
-    env::var(key).map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(default))
+fn env_u64(key: &str) -> Option<u64> {
+    env::var(key).ok().and_then(|v| v.trim().parse().ok())
 }
 
-fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
+fn env_bool(key: &str) -> Option<bool> {
     match env::var(key) {
-        Ok(v) => matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
-        Err(_) => default,
+        Ok(v) => Some(matches!(
+            v.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )),
+        Err(_) => None,
+    }
+}
+
+/// Comma-separated list env var -> trimmed non-empty items.
+fn env_list(key: &str) -> Option<Vec<String>> {
+    env::var(key).ok().map(|v| {
+        v.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sample config.yaml parses, and its values land in the right
+    /// sections (this is the shape shipped at the repo root).
+    #[test]
+    fn yaml_config_parses_into_sections() {
+        let yaml = r#"
+device:
+  name: cider
+  state_dir: ~/.local/share/cider
+
+agent:
+  webhook_url: "http://localhost:8088/imessage"
+  timeout_s: 90
+
+filtering:
+  group_only: false
+
+engagement:
+  wake_words: ["cider", "hey cider"]
+  window_s: 600
+
+security:
+  owner_addresses: ["john@example.com"]
+  allowed_senders: ["david@example.com"]
+
+receipts:
+  read: false
+
+resilience:
+  reconnect_delay_s: 10
+"#;
+        let cfg = SidecarConfig::from_yaml(yaml).expect("yaml parses");
+        assert_eq!(cfg.device.name, "cider");
+        assert_eq!(cfg.agent.webhook_url, "http://localhost:8088/imessage");
+        assert_eq!(cfg.agent.timeout_s, 90);
+        assert!(!cfg.filtering.group_only);
+        assert_eq!(cfg.engagement.wake_words, vec!["cider", "hey cider"]);
+        assert_eq!(cfg.engagement.window_s, 600);
+        assert_eq!(cfg.security.owner_addresses, vec!["john@example.com"]);
+        assert_eq!(cfg.security.allowed_senders, vec!["david@example.com"]);
+        assert!(!cfg.receipts.read);
+        assert!(cfg.receipts.delivery); // default kept
+        assert_eq!(cfg.resilience.reconnect_delay_s, 10);
+        // Untouched sections keep their defaults.
+        assert!(cfg.engagement.require_wake_word);
+        assert!(cfg.engagement.dm_always_engages);
+        assert!(cfg.engagement.respond_to_replies);
+        assert!(cfg.engagement.case_insensitive);
+    }
+
+    /// An empty/minimal config falls back to working defaults — `cider run`
+    /// must work with no file at all.
+    #[test]
+    fn minimal_config_uses_defaults() {
+        let cfg = SidecarConfig::from_yaml("{}").expect("empty yaml parses");
+        assert_eq!(cfg.device.name, "cider");
+        assert_eq!(cfg.device.hardware_identity, PathBuf::from("hardware-identity.json"));
+        assert_eq!(cfg.agent.timeout_s, 60);
+        assert!(cfg.filtering.group_only);
+        assert!(cfg.filtering.skip_from_me);
+        assert_eq!(cfg.engagement.wake_words, vec!["cider"]);
+        assert_eq!(cfg.engagement.window_s, 300);
+        assert!(cfg.receipts.delivery && cfg.receipts.read);
+        assert_eq!(cfg.resilience.reconnect_delay_s, 5);
+    }
+
+    /// A typo'd key is a hard error (deny_unknown_fields) rather than being
+    /// silently ignored.
+    #[test]
+    fn unknown_key_is_rejected() {
+        let err = SidecarConfig::from_yaml("device:\n  host_name: cider\n")
+            .expect_err("unknown key should fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("host_name"), "{msg}");
+    }
+
+    /// Tilde expansion for the path fields.
+    #[test]
+    fn tilde_paths_expand() {
+        let mut cfg = SidecarConfig::from_yaml(
+            "device:\n  state_dir: ~/.local/share/cider\n  hardware_identity: ~/hw.json\n",
+        )
+        .expect("yaml parses");
+        cfg.expand_paths();
+        // With HOME set in the test env, ~ becomes the home dir; either way
+        // the result must not start with "~/" anymore.
+        assert!(!cfg.device.state_dir.to_string_lossy().starts_with("~/"));
+        assert!(!cfg.device.hardware_identity.to_string_lossy().starts_with("~/"));
+        assert!(cfg.device.state_dir.to_string_lossy().ends_with(".local/share/cider"));
     }
 }
