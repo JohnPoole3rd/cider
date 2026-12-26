@@ -15,6 +15,12 @@
 //! Messages that don't engage are silently dropped — no webhook call, no
 //! reply — but the bot's device still acknowledges them (receipts, see
 //! `transport.rs`).
+//!
+//! On (re)start, Apple re-delivers recent chat history as a replay burst.
+//! The gate's **replay guard** drops any message *sent before this run
+//! started* — it's history the pump has already folded into the chat's
+//! context window, not new activity to reply to — so a restart doesn't
+//! turn into a flood of replies to the whole backlog.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -66,6 +72,10 @@ pub struct EngagementGate {
     dm_always_engages: bool,
     respond_to_replies: bool,
     max_age_s: u64,
+    /// This run's start time — the replay high-water mark. A message sent
+    /// before this is registration-replay history, not new activity (see
+    /// `decide_at` step 0).
+    started_at: SystemTime,
     /// Per-chat: when the conversation window closes.
     engaged_until: HashMap<i64, Instant>,
     /// Per-chat: recent bot message guids (lowercased), for inline-reply
@@ -101,6 +111,7 @@ impl EngagementGate {
             dm_always_engages: cfg.dm_always_engages,
             respond_to_replies: cfg.respond_to_replies,
             max_age_s: cfg.max_age_s,
+            started_at: SystemTime::now(),
             engaged_until: HashMap::new(),
             recent_bot_guids: HashMap::new(),
         }
@@ -114,7 +125,23 @@ impl EngagementGate {
     /// Decide whether to forward at a caller-supplied instant — lets tests
     /// drive the conversation-window clock without sleeping.
     pub fn decide_at(&mut self, m: &InboundMessage, now: Instant) -> Engagement {
-        // 0. Backlog first: the registration replay carries original send
+        // 0. Replay guard: a message sent *before this run started* is
+        //    registration-replay history, not new activity — the pump has
+        //    already recorded it in the chat's context window, so it must
+        //    not engage (or open a conversation window), however recent it
+        //    looks. This is what stops the "replies to the whole backlog"
+        //    flood on restart: max_age_s alone misses replays sent within
+        //    the last few minutes (e.g. while the daemon was restarting),
+        //    and DMs would otherwise always engage.
+        if let Some(ts_ms) = m.timestamp {
+            if let Some(sent) = UNIX_EPOCH.checked_add(Duration::from_millis(ts_ms)) {
+                if sent < self.started_at {
+                    return Engagement::Skip;
+                }
+            }
+        }
+
+        // 1. Backlog: the registration replay carries original send
         //    times, so anything older than max_age_s is context, not a new
         //    message to reply to — and must not open a conversation window.
         if is_backlog(m, SystemTime::now(), self.max_age_s) {
@@ -125,7 +152,7 @@ impl EngagementGate {
         // forward) unless the whole wake-word requirement is off.
         let has_text = m.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
 
-        // 1. Conversation window already open for this chat? Keep it open
+        // 2. Conversation window already open for this chat? Keep it open
         //    (sliding) and engage — no wake word needed.
         if let Some(until) = self.engaged_until.get(&m.chat_id) {
             if *until > now {
@@ -134,7 +161,7 @@ impl EngagementGate {
             }
         }
 
-        // 2. No wake-word requirement: everything engages (the old
+        // 3. No wake-word requirement: everything engages (the old
         //    "fire on every message" behavior).
         if !self.require_wake_word && has_text {
             self.open_window(m.chat_id, now);
@@ -147,13 +174,13 @@ impl EngagementGate {
         }
         let text = m.text.as_deref().unwrap();
 
-        // 3. 1:1 DMs engage without a wake word.
+        // 4. 1:1 DMs engage without a wake word.
         if !m.is_group && self.dm_always_engages {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;
         }
 
-        // 4. Inline reply to one of the bot's own recent messages.
+        // 5. Inline reply to one of the bot's own recent messages.
         if self.respond_to_replies {
             if let Some(rg) = &m.reply_guid {
                 let engaged = self
@@ -167,7 +194,7 @@ impl EngagementGate {
             }
         }
 
-        // 5. Wake word (whole-word, case-insensitive when configured).
+        // 6. Wake word (whole-word, case-insensitive when configured).
         if self.wake_patterns.iter().any(|re| re.is_match(text)) {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;
@@ -380,9 +407,13 @@ mod tests {
             Engagement::Skip
         );
 
-        // A fresh message (seconds old) engages normally.
+        // A message sent after this run started engages normally. The +1s
+        // margin keeps it clearly past the gate's start-time high-water mark
+        // even though message timestamps are ms-truncated while started_at is
+        // full-precision (a message sent exactly at startup could otherwise
+        // truncate to a hair below it).
         let mut fresh = msg(2, true, "cider, hello");
-        fresh.timestamp = Some(ms_ago(5));
+        fresh.timestamp = Some(wall.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 1_000);
         assert_eq!(g.decide_at(&fresh, t0), Engagement::Engage);
 
         // No timestamp = can't age it = treat as new.
@@ -411,5 +442,38 @@ mod tests {
         assert!(!is_backlog(&m(Some(future_ms)), wall, 900));
         // max_age_s = 0 disables the filter entirely.
         assert!(!is_backlog(&m(Some(ts(999_999))), wall, 0));
+    }
+
+    /// The replay guard: a message sent *before this run started* is
+    /// registration-replay history — it must not engage, even a DM (which
+    /// would otherwise always engage). Messages sent after startup (or with
+    /// no timestamp to judge) engage as usual.
+    #[test]
+    fn messages_from_before_this_run_do_not_engage() {
+        let mut gate = gate(&["cider"]);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let dm_at = |ts: u64| InboundMessage {
+            timestamp: Some(ts),
+            ..msg(1, false, "hey there") // DM -> would always engage
+        };
+        // Sent an hour before this run started -> replay history -> skip.
+        assert_eq!(
+            gate.decide_at(&dm_at(now_ms - 3_600_000), Instant::now()),
+            Engagement::Skip,
+            "pre-startup replays must not engage"
+        );
+        // Sent after startup -> new activity -> engage (DM rule).
+        assert_eq!(
+            gate.decide_at(&dm_at(now_ms + 60_000), Instant::now()),
+            Engagement::Engage
+        );
+        // No timestamp -> can't judge age -> engage as before.
+        assert_eq!(
+            gate.decide_at(&msg(2, false, "hi"), Instant::now()),
+            Engagement::Engage
+        );
     }
 }
