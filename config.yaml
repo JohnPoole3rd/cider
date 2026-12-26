@@ -25,6 +25,23 @@ agent:
   # the JSON reply ({"text": ...} / {"reply": ...} / {"message": ...} / a bare
   # string) is sent back over iMessage. Empty = receive but don't forward.
   webhook_url: ""
+  #  OpenAI-compatible endpoint, e.g.:
+  #  webhook_url: "http://john-pc.local:8000/v1/chat/completions"
+
+  # Wire format for the webhook POST/reply:
+  #   generic — the bridge's own shape: {"chat_id": ..., "from": ..., "text": ...}
+  #             in, {"text": ...} out (the default; any custom webhook).
+  #   openai  — OpenAI chat completions: {"messages": [...]} in (the message is
+  #             rendered as "[iMessage] DM/group from … (owner/not owner): …"),
+  #             choices[0].message.content out. Point webhook_url at any
+  #             OpenAI-compatible server (/v1/chat/completions).
+  provider: generic
+  #  provider: openai
+
+  # Model name for the openai provider. Empty = omit (endpoint uses its
+  # default). Ignored by the generic provider.
+  model: ""
+  #  model: qwen4-ab
 
   # Extra headers added to the webhook POST (e.g. an auth token).
   webhook_headers: {}
@@ -33,6 +50,8 @@ agent:
 
   # How long to wait for the agent to reply before giving up on that message.
   timeout_s: 60
+  #  Reasoning models can be slow — 180 is a safe ceiling:
+  #  timeout_s: 180
 
 filtering:
   # Which chats reach the bot at all. Empty = every chat; otherwise only

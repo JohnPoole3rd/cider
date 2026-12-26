@@ -161,6 +161,8 @@ async fn cmd_run() -> Result<()> {
         cfg.agent.webhook_url.clone(),
         cfg.agent.webhook_headers.clone(),
         cfg.agent.timeout_s,
+        cfg.agent.provider.clone(),
+        cfg.agent.model.clone(),
     ));
 
     if !agent.enabled() {

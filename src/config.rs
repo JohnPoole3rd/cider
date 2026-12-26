@@ -73,6 +73,17 @@ pub struct AgentConfig {
     /// How long to wait for the agent to reply before giving up on that
     /// message.
     pub timeout_s: u64,
+    /// Wire format for the webhook POST/reply. `generic` (default): the
+    /// bridge's own shape (`{"chat_id": ..., "text": ...}` in,
+    /// `{"text": ...}` out). `openai`: OpenAI-compatible chat completions
+    /// (`{"messages": [...]}` in, `choices[0].message.content` out), for
+    /// pointing the bridge straight at an OpenAI-style endpoint.
+    #[serde(default)]
+    pub provider: String,
+    /// Model name for the `openai` provider. Empty = omit (the endpoint
+    /// uses its default).
+    #[serde(default)]
+    pub model: String,
 }
 
 impl Default for AgentConfig {
@@ -81,6 +92,8 @@ impl Default for AgentConfig {
             webhook_url: String::new(),
             webhook_headers: HashMap::new(),
             timeout_s: 60,
+            provider: "generic".to_string(),
+            model: String::new(),
         }
     }
 }
@@ -286,6 +299,13 @@ impl SidecarConfig {
         }
         if let Some(v) = env_u64("CIDER_AGENT_TIMEOUT_S") {
             self.agent.timeout_s = v;
+        }
+
+        if let Some(v) = env::var("CIDER_AGENT_PROVIDER").ok() {
+            self.agent.provider = v;
+        }
+        if let Some(v) = env::var("CIDER_AGENT_MODEL").ok() {
+            self.agent.model = v;
         }
 
         if let Some(v) = env_list("CIDER_CHAT_FILTER") {
