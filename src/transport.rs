@@ -341,8 +341,9 @@ fn is_retryable_signin(msg: &str) -> bool {
 /// PET authenticating the delegate step), as opposed to a transient
 /// network/identity problem. These are the `PushError` shapes the delegate
 /// endpoint returns when the PET is stale or refused:
-///   * `UnauthorizedAccountError` — "You need to add a trusted phone number…"
-///     (Apple's generic catch-all for "can't authenticate this session");
+///   * `UnauthorizedAccountError` — "Apple rejected the iMessage session at the
+///     delegate step (UNAUTHORIZED)…" (Apple's generic catch-all for "can't
+///     authenticate this session" — a stale or refused PET);
 ///   * `MobileMeError` — "Failed to authenticate. Try logging in to
 ///     account.apple.com…";
 ///   * `AuthError` — "Authentication error error: …" (non-zero status, no
@@ -350,28 +351,31 @@ fn is_retryable_signin(msg: &str) -> bool {
 /// Retrying the same session fails identically, so the remedy is a full
 /// re-authentication (fresh PET), not another retry of the same sequence.
 fn is_auth_failure(msg: &str) -> bool {
-    msg.contains("You need to add a trusted phone number")
+    msg.contains("Apple rejected the iMessage session")
         || msg.contains("Failed to authenticate")
         || msg.contains("Authentication error")
 }
 
-/// How stale the persisted PET may be and still let a restart resume without
-/// 2FA. Its nominal TTL is ~5 min, and Apple's idmsa edge accepts
-/// recently-issued PETs somewhat past that — but not indefinitely: a PET that
-/// has aged well beyond its usable life 401s at the delegate step, which
-/// forces a full re-sign-in anyway (plus a possible 2FA re-prompt). A ~30-min
-/// window keeps the common restart-and-reuse case on the resume fast path
-/// while steering clearly-stale PETs to the full flow, which mints a fresh
-/// PET the delegate actually accepts.
+/// How idle a persisted session may get and still *resume* (rather than fall to
+/// the full GSA SRP + 2FA flow). This is a resume-vs-full-flow heuristic, not
+/// the PET-freshness mechanism: the resume path calls `AppleAccount::refresh_pet`
+/// before post-login, which keeps a still-valid PET and mints a fresh one (from
+/// the stored credentials, no prompt) when it has expired — so the delegate step
+/// never sees a stale PET even within this window. The ~30-min bound only decides
+/// how long a session can sit idle before a full re-sign-in is preferable to
+/// resuming it.
 const RESUME_PET_GRACE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// The resume gate: a persisted session is reusable *without* 2FA when it
-/// belongs to the account being signed in (matching username, non-empty ADSID,
-/// non-zero DSID) **and** still holds a valid (unexpired) PET. The PET-validity
-/// check itself lives on the account ([`rustpush::AppleAccount::has_valid_pet`]);
-/// this pure predicate is the rest of the decision, factored out so it is
-/// trivially unit-testable. When it returns false the caller falls back to a
-/// full GSA SRP + 2FA sign-in.
+/// The resume gate: a persisted session is reusable *without* re-entering
+/// credentials when it belongs to the account being signed in (matching
+/// username, non-empty ADSID, non-zero DSID) **and** its PET is still resumable
+/// (unexpired, or expired within the grace window). The PET-resumability check
+/// lives on the account ([`rustpush::AppleAccount::has_resumable_pet`]); this
+/// pure predicate is the rest of the decision, factored out so it is trivially
+/// unit-testable. When it returns false the caller falls back to a full GSA SRP
+/// + 2FA sign-in. A session that passes the gate still gets its PET refreshed
+/// (via [`rustpush::AppleAccount::refresh_pet`]) before the delegate step, so the
+/// idmsa edge never sees a stale PET.
 fn persisted_session_resumable(
     persisted_username: &str,
     apple_id: &str,
@@ -422,29 +426,45 @@ async fn signin_attempt<T: AnisetteProvider>(
     )?;
 
     // Resume fast-path: reuse a persisted session (matching username, ADSID and
-    // DSID) whose PET is still usable. Apple's idmsa edge accepts the stored
-    // PET without a new 2FA challenge — the PET proves 2FA was already
-    // completed and the anisette machine identity is consistent — so skip the
-    // GSA SRP + 2FA flow entirely and hand the account straight to post-login
-    // (delegates, IDS, APNs). The post-login steps only need the PET +
-    // persisted context + anisette (provisioned lazily), none of which
-    // `login_email_pass` uniquely provides, so this is safe. The PET window is
-    // generous (`RESUME_PET_GRACE`) because Apple accepts recently-issued PETs
-    // well past their nominal ~5-min TTL; once it ages past the grace window we
-    // fall through to the full flow below — which reuses the stored username +
-    // hashed password, so only a 2FA code is re-entered, not the full
-    // credentials. This is what keeps a restart from re-prompting for 2FA on
-    // every test.
+    // DSID) instead of re-running the credential flow. The branch below skips the
+    // GSA SRP + 2FA flow and hands the account straight to post-login (delegates,
+    // IDS, APNs) — but first runs it through `refresh_pet`, which keeps a
+    // still-valid PET and mints a fresh one from the stored credentials when the
+    // old one has expired, so the idmsa edge never 401s on a stale PET. That is
+    // safe because post-login only needs the PET + persisted context + anisette
+    // (provisioned lazily), none of which `login_email_pass` uniquely provides.
+    // The resume gate decides resume-vs-full-flow: `RESUME_PET_GRACE` bounds how
+    // idle a session can get before a full re-sign-in is preferable, and the full
+    // flow reuses the stored username + hashed password, so only a 2FA code is
+    // re-entered, not the full credentials. This is what keeps a restart from
+    // re-prompting for 2FA on every test.
     let pet_resumable = account.has_resumable_pet(RESUME_PET_GRACE);
     let resumable = !force_full
         && account.persisted.as_ref().map_or(false, |p| {
             persisted_session_resumable(&p.username, apple_id, &p.adsid, p.dsid, pet_resumable)
         });
     if resumable {
-        log::info!(
-            "resuming persisted session for {apple_id} (fresh PET) — skipping GSA + 2FA"
-        );
-        return Ok(account);
+        // A stored PET ages past its ~5-min TTL and 401s at the idmsa delegate
+        // step, so make sure the PET we hand to post-login is fresh before
+        // resuming. `refresh_pet` keeps a still-valid PET as-is and only mints a
+        // new one (from the stored credentials, no prompt) when it has expired —
+        // so a restart stays on the no-prompt fast path no matter how long the
+        // session was idle. If the refresh itself needs a challenge we can't
+        // satisfy silently, fall through to the full sign-in below.
+        match account.refresh_pet().await {
+            Ok(_) => {
+                log::info!(
+                    "resuming persisted session for {apple_id} (PET fresh, no 2FA prompt) — \
+                     skipping GSA + 2FA"
+                );
+                return Ok(account);
+            }
+            Err(e) => {
+                log::warn!(
+                    "PET refresh failed ({e:#}); falling back to full sign-in for {apple_id}"
+                );
+            }
+        }
     }
 
     let mut response = account.login_email_pass(apple_id, &password_hash).await?;

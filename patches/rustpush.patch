@@ -289,6 +289,19 @@ index 3d5e7d9..dfab4b6 100644
          registration: HashMap::new(),
          user_type: IDSUserType::Phone,
          protocol_version: os_config.get_protocol_version(),
+diff --git a/src/error.rs b/src/error.rs
+index abd217d..1fac074 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -64,7 +64,7 @@ pub enum PushError {
+     MMCSGetFailed(Option<String>),
+     #[error("Failed to authenticate. Try logging in to account.apple.com to fix your Apple Account or create a new one: {1:?} {0}")]
+     MobileMeError(String, Option<String>),
+-    #[error("You need to add a trusted phone number to your Apple Account at account.apple.com. You may be unable to add your phone number. You can also create a new account at account.apple.com. If you get 'Your account cannot be created at this time,' you need to contact Apple Support. Do not mention OpenBubbles. For assistance, join our Discord from our website.")]
++    #[error("Apple rejected the iMessage session at the delegate step (UNAUTHORIZED): the PET is stale or was refused. Re-authenticate to mint a fresh PET.")]
+     UnauthorizedAccountError,
+     #[error("Bad auth cert {0}")]
+     AuthInvalid(IDSError),
 diff --git a/src/ids/identity_manager.rs b/src/ids/identity_manager.rs
 index 02392e1..6d52704 100644
 --- a/src/ids/identity_manager.rs

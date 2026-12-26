@@ -34,7 +34,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/icloud-auth/src/client.rs b/icloud-auth/src/client.rs
-index 34591f0..f9f01ff 100644
+index 34591f0..9271460 100644
 --- a/icloud-auth/src/client.rs
 +++ b/icloud-auth/src/client.rs
 @@ -104,7 +104,7 @@ where
@@ -183,7 +183,7 @@ index 34591f0..f9f01ff 100644
                  }
                  LoginState::NeedsSMS2FAVerification(body) => {
                      response = _self.verify_sms_2fa(tfa_closure(), body).await?
-@@ -370,6 +449,32 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -370,6 +449,57 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          self.persisted.as_ref()?.tokens.get("com.apple.gs.idms.pet").map(|t| &t.token).cloned()
      }
  
@@ -213,10 +213,35 @@ index 34591f0..f9f01ff 100644
 +        }
 +    }
 +
++    /// Ensure a valid PET for the delegate step, refreshing it if stale.
++    ///
++    /// The PET is short-lived (~5 min nominal TTL); presenting an aged one to
++    /// the idmsa edge 401s at the delegate step. If the stored PET is still
++    /// unexpired we keep it (no round trip); otherwise we mint a fresh one from
++    /// the persisted session via [`Self::get_token`], which reuses the stored
++    /// username + hashed password — so there is no password prompt, and 2FA is
++    /// only re-triggered if Apple challenges it. This is what keeps a restart on
++    /// the no-prompt resume fast path regardless of how long the session was
++    /// idle, instead of handing the delegate a stale PET and eating a 401.
++    pub async fn refresh_pet(&mut self) -> Result<String, Error> {
++        // Fast path: the stored PET hasn't expired, so there is nothing to mint.
++        if let Some(p) = self.persisted.as_ref() {
++            if let Some(t) = p.tokens.get("com.apple.gs.idms.pet") {
++                if t.expiration.duration_since(SystemTime::now()).is_ok() {
++                    return Ok(t.token.clone());
++                }
++            }
++        }
++        // Stale (or absent): mint a fresh PET from the persisted session.
++        self.get_token("com.apple.gs.idms.pet")
++            .await
++            .ok_or(Error::AuthSrp)
++    }
++
      pub fn get_name(&self) -> (String, String) {
          (
              self.persisted.as_ref().unwrap().first_name.clone().unwrap(),
-@@ -698,6 +803,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -698,6 +828,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
          gsa_headers.extend(valid_anisette.get_gsservice_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
  
@@ -239,7 +264,7 @@ index 34591f0..f9f01ff 100644
          let request_id = Uuid::new_v4().to_string().to_uppercase();
  
          let header = RequestHeader {
-@@ -720,8 +841,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -720,8 +866,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -255,7 +280,7 @@ index 34591f0..f9f01ff 100644
  
          let res = self
              .client
-@@ -784,14 +910,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -784,14 +935,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -301,7 +326,7 @@ index 34591f0..f9f01ff 100644
          let err_check = Self::check_error(&res);
          if err_check.is_err() {
              return Err(err_check.err().unwrap());
-@@ -846,6 +996,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -846,6 +1021,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              }
          }
  
@@ -323,7 +348,7 @@ index 34591f0..f9f01ff 100644
          Ok(LoginState::LoggedIn)
      }
  
-@@ -870,28 +1035,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -870,28 +1060,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      pub async fn send_2fa_to_devices(&self) -> Result<LoginState, crate::Error> {
@@ -398,7 +423,7 @@ index 34591f0..f9f01ff 100644
          let body = VerifyBody {
              phone_number: PhoneNumber {
                  id: phone_id
-@@ -900,19 +1093,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -900,19 +1118,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              security_code: None
          };
  
@@ -458,7 +483,7 @@ index 34591f0..f9f01ff 100644
      }
  
      pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
-@@ -932,13 +1157,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -932,13 +1182,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          let resp = req.bytes().await?;
          info!("Got gsa auth extras {:?}", str::from_utf8(&resp).unwrap());
          let mut new_state: AuthenticationExtras = serde_json::from_slice(&resp)?;
@@ -474,7 +499,7 @@ index 34591f0..f9f01ff 100644
                  },
                  mode: "sms".to_string(),
                  security_code: None
-@@ -1110,6 +1335,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -1110,6 +1360,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
