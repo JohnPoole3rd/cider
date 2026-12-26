@@ -76,6 +76,12 @@ pub struct InboundMessage {
     /// drives the engagement gate's reply-to-bot detection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_guid: Option<String>,
+    /// The message's original send time, ms since the Unix epoch (the IDS
+    /// envelope's `"e"` field). Lets the engagement gate tell a genuinely
+    /// new message from the conversation backlog Apple re-delivers when a
+    /// device registers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<u64>,
     /// Whether the sender is one of the bot's owner addresses (set by the
     /// forwarder before webhook delivery, so the agent can weigh whose
     /// instructions to trust).
@@ -1318,6 +1324,10 @@ fn to_inbound(
         guid: Some(inst.id.clone()),
         is_from_me,
         reply_guid,
+        // Original send time (ms since epoch) from the IDS envelope — lets
+        // the engagement gate skip the registration backlog. 0 means
+        // "unknown" (e.g. synthetic events), so treat it as absent.
+        timestamp: (inst.sent_timestamp > 0).then_some(inst.sent_timestamp),
         // Owner context is filled in by the forwarder (main.rs) once the
         // access policy is resolved; the transport doesn't know it yet.
         is_owner: false,

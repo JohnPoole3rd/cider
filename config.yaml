@@ -76,6 +76,13 @@ engagement:
   # the wake word.
   respond_to_replies: true
 
+  # Messages older than this many seconds are treated as conversation
+  # backlog: when the device registers, Apple re-delivers recent chat
+  # history, and the bot shouldn't reply to the whole replay — only to
+  # genuinely new messages. Compared against each message's original send
+  # time. 0 disables the filter.
+  max_age_s: 900
+
 security:
   # Who may talk to the bot.
   #
