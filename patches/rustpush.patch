@@ -401,6 +401,65 @@ index 817a504..149d726 100644
      }
  
      let identity_key = identity.legacy.encode()?;
+diff --git a/src/imessage/messages.rs b/src/imessage/messages.rs
+index cf9420b..7edf9a4 100644
+--- a/src/imessage/messages.rs
++++ b/src/imessage/messages.rs
+@@ -1056,6 +1056,21 @@ impl ReactMessage {
+     }
+ }
+ 
++/// Recover the reacted-to message's text from a reaction's notification text.
++/// Apple's clients build that text as `<verb> "<target text>"` (e.g.
++/// `Loved "See you then"`, `Removed a laugh from "See you then"`), so the
++/// target sits between the first and last double quote (curly or straight);
++/// anything else (no quotes at all) recovers to the empty string.
++fn react_target_text(notification: &str) -> String {
++    let chars: Vec<char> = notification.chars().collect();
++    let open = chars.iter().position(|c| *c == '\u{201c}' || *c == '"');
++    let close = chars.iter().rposition(|c| *c == '\u{201d}' || *c == '"' || *c == '"');
++    match (open, close) {
++        (Some(o), Some(c)) if c > o => chars[o + 1..c].iter().collect(),
++        _ => String::new()
++    }
++}
++
+ #[repr(C)]
+ #[derive(Clone, Serialize, Deserialize)]
+ pub struct UnsendMessage {
+@@ -2758,7 +2773,7 @@ impl MessageInst {
+             }), Message::React(ReactMessage {
+                 to_uuid,
+                 to_part,
+-                to_text: "".to_string(),
++                to_text: react_target_text(&loaded.text),
+                 reaction: msg,
+                 embedded_profile: shared_profile,
+             }))
+@@ -2947,3 +2962,23 @@ impl fmt::Display for MessageInst {
+         write!(f, "[{}] '{}'", self.sender.clone().unwrap_or("unknown".to_string()), self.message)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn react_target_text_recovers_the_quoted_target() {
++        // Add reactions: `<verb> "<target>"`.
++        assert_eq!(react_target_text("Loved \u{201c}See you then\u{201d}"), "See you then");
++        assert_eq!(react_target_text("Reacted \u{1f525} to \u{201c}hi\u{201d}"), "hi");
++        // Remove reactions: `Removed a<suffix> from "<target>"`.
++        assert_eq!(react_target_text("Removed a laugh from \u{201c}hi\u{201d}"), "hi");
++        // Straight quotes work too.
++        assert_eq!(react_target_text("Liked \"text\""), "text");
++        // Quotes inside the target survive (first..last span).
++        assert_eq!(react_target_text("Loved \u{201c}she said \u{201c}hi\u{201d}\u{201d}"), "she said \u{201c}hi\u{201d}");
++        // No quotes at all -> nothing recoverable.
++        assert_eq!(react_target_text("no quotes here"), "");
++    }
++}
 diff --git a/src/lib.rs b/src/lib.rs
 index 0b64545..0f216da 100644
 --- a/src/lib.rs

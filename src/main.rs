@@ -278,8 +278,10 @@ async fn cmd_run() -> Result<()> {
 }
 
 /// The bridge's basic filtering policy: skip the bot's own
-/// echo, honor group_only + chat_filter, and ignore non-text messages.
-/// (Security + engagement gating happens after this, in the forwarder.)
+/// echo, honor group_only + chat_filter, and require *some* content — text,
+/// attachments, or a tapback reaction (an image-only or reaction-only
+/// message is still a message). (Security + engagement gating happens after
+/// this, in the forwarder.)
 fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
     if cfg.filtering.skip_from_me && m.is_from_me {
         return false;
@@ -290,8 +292,72 @@ fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
     if !cfg.filtering.chat_filter.is_empty() && !cfg.filtering.chat_filter.contains(&m.chat_id) {
         return false;
     }
-    match &m.text {
-        Some(t) => !t.trim().is_empty(),
-        None => false,
+    let has_text = m.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
+    has_text || !m.attachments.is_empty() || m.reaction.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{AttachmentInfo, ReactionInfo};
+
+    fn msg(text: Option<&str>) -> InboundMessage {
+        InboundMessage {
+            chat_id: 1,
+            chat_name: Some("Test Chat".into()),
+            chat_identifier: None,
+            is_group: true,
+            sender: Some("tel:+16143183638".into()),
+            text: text.map(str::to_string),
+            participants: None,
+            guid: None,
+            is_from_me: false,
+            reply_guid: None,
+            timestamp: None,
+            attachments: Vec::new(),
+            reaction: None,
+            is_owner: false,
+            owner_addresses: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    /// The basic filter passes anything with *content*: text, attachments, or
+    /// a tapback reaction — an image-only or reaction-only message must reach
+    /// the security + engagement gates like a written one would.
+    #[test]
+    fn should_forward_accepts_text_attachments_and_reactions() {
+        let mut cfg = SidecarConfig::default();
+        // Plain text.
+        assert!(should_forward(&cfg, &msg(Some("hey bot"))));
+        // Attachment-only (no text): a picture is still a message.
+        let mut pic = msg(None);
+        pic.attachments = vec![AttachmentInfo {
+            mime: "image/jpeg".into(),
+            uti: "public.jpeg".into(),
+            name: Some("photo.jpg".into()),
+            size: 240_000,
+            data_base64: None,
+        }];
+        assert!(should_forward(&cfg, &pic), "image-only message must pass");
+        // Reaction-only (no text): a tapback is still an event.
+        let mut rx = msg(None);
+        rx.reaction = Some(ReactionInfo {
+            reaction: "love".into(),
+            added: true,
+            target_guid: "TARGET".into(),
+            target_text: None,
+        });
+        assert!(should_forward(&cfg, &rx), "reaction-only message must pass");
+        // Nothing at all: drop.
+        assert!(!should_forward(&cfg, &msg(None)), "contentless message must drop");
+        // Blank text only: drop.
+        assert!(!should_forward(&cfg, &msg(Some("   "))), "blank text must drop");
+        // The bot's own echo: drop (skip_from_me defaults false in Default,
+        // so flip it on for this check).
+        let mut echo = msg(Some("bot words"));
+        echo.is_from_me = true;
+        cfg.filtering.skip_from_me = true;
+        assert!(!should_forward(&cfg, &echo), "bot echo must drop");
     }
 }

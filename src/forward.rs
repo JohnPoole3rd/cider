@@ -132,12 +132,7 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                         "inbound [{}] {}: {}",
                         chat,
                         m.sender.as_deref().unwrap_or("?"),
-                        m.text
-                            .as_deref()
-                            .unwrap_or("")
-                            .chars()
-                            .take(80)
-                            .collect::<String>()
+                        inbound_summary(&m)
                     );
 
                     // Typing indicator on while we wait on the agent, then
@@ -270,6 +265,30 @@ fn flatten_actions(action: Option<AgentAction>) -> Vec<AgentAction> {
             })
             .collect(),
         Some(a) => vec![a],
+    }
+}
+
+/// A one-line description of an inbound message for the log: its text, or
+/// what it reacted, or what it attached — so reaction-only and
+/// attachment-only messages don't log as blank.
+fn inbound_summary(m: &InboundMessage) -> String {
+    if let Some(r) = &m.reaction {
+        let verb = if r.added { "reacted" } else { "removed reaction" };
+        match r.target_text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{verb} {} to \"{t}\"", r.reaction),
+            None => format!("{verb} {} to a message", r.reaction),
+        }
+    } else if let Some(t) = m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        t.chars().take(80).collect()
+    } else if !m.attachments.is_empty() {
+        let names: Vec<&str> = m.attachments.iter().filter_map(|a| a.name.as_deref()).collect();
+        if names.is_empty() {
+            format!("{} attachment(s)", m.attachments.len())
+        } else {
+            format!("attachment(s): {}", names.join(", "))
+        }
+    } else {
+        "(no content)".to_string()
     }
 }
 

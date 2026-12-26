@@ -205,17 +205,22 @@ fn openai_system() -> &'static str {
      Respond with EITHER plain text (sent as a normal message) OR JSON. \
      One action is a single JSON object; several actions in one turn are a JSON \
      ARRAY of those objects (e.g. react to a message AND reply to it):\n\
-     {\"action\":\"send\",\"text\":\"...\"} — send a message\n\
+     {\"action\":\"send\",\"text\":\"...\"} — send a plain message (the default — prefer this)\n\
      {\"action\":\"none\"} — deliberately stay silent (no reply)\n\
-     {\"action\":\"react\",\"reaction\":\"love|like|dislike|laugh|emphasize|question\"} \
-     — tapback-react to a message\n\
-     {\"action\":\"reply\",\"text\":\"...\"} — a quoted reply to a message\n\
+     {\"action\":\"react\",\"reaction\":\"...\"} — tapback-react to a message: one of \
+     love|like|dislike|laugh|emphasize|question, or any emoji (e.g. 👍, 🔥, ❤️)\n\
+     {\"action\":\"reply\",\"text\":\"...\"} — a QUOTED reply; use it only when quoting \
+     the target adds clarity (answering one specific message in a busy group, or the \
+     sender asked for a quote) — in a 1:1 chat a plain send is almost always better\n\
      {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll\n\
      For react and reply you may add \"target_guid\":\"...\" to act on a specific \
      message: the prompt lists the recent conversation with each message's guid, \
      so you can target any of them; omit target_guid to act on the message you \
      are replying to.\n\
-     The triggering message may also be a tapback reaction (someone reacting to a message instead of writing one) — the prompt says what was reacted to, and messages may carry attachments (images/audio/files) described by name, type, and size.\n\
+     The triggering message may also be a tapback reaction (someone reacting to a \
+     message instead of writing one) — the prompt says what was reacted to; you may \
+     react back, reply to that message, or stay silent. Messages may carry \
+     attachments (images/audio/files) described by name, type, and size.\n\
      Keep replies concise — this is a chat, not an essay."
 }
 
