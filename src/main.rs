@@ -227,6 +227,7 @@ async fn cmd_run() -> Result<()> {
                     &cfg.security.owner_addresses,
                     &transport.account_addresses(),
                     &cfg.security.allowed_senders,
+                    cfg.security.require_allowed_senders,
                 );
                 if !policy.allows_sender(m.sender.as_deref()) {
                     log::debug!(

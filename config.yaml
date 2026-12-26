@@ -96,10 +96,17 @@ security:
   #  - you@example.com
 
   # Senders allowed to trigger the webhook (on top of owners, which are
-  # always allowed). Empty = anyone may message the bot; with a list, others'
-  # messages are received (and acknowledged with receipts) but not forwarded.
+  # always allowed). The restriction is ON by default: only these senders
+  # (plus owners) get forwarded to the agent; everyone else's messages are
+  # still received (and acknowledged with Delivered/Read receipts) but not
+  # forwarded, so they get no reply. Add your group here.
   allowed_senders: []
   #  - david@example.com
+
+  # Enforce allowed_senders (true, the default) — only listed senders and
+  # owners trigger the bot. Set false to let anyone message it regardless of
+  # the list above.
+  require_allowed_senders: true
 
 receipts:
   # When the bot's device receives a message, send the corresponding receipt

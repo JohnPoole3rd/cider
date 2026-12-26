@@ -160,10 +160,12 @@ impl Default for EngagementConfig {
 
 /// Who may talk to the bot. Owner addresses are pulled automatically from
 /// the signed-in Apple account (every address on it); `owner_addresses` adds
-/// more (e.g. the setup user's other addresses). `allowed_senders` restricts
-/// who may trigger the agent webhook — an empty list means anyone may message
-/// the bot. Owners are always allowed. The owner list is also injected into
-/// the webhook payload so the agent knows whose instructions to trust.
+/// more (e.g. the setup user's other addresses). Owners are always allowed.
+/// `allowed_senders` lists who may trigger the agent webhook; by default
+/// (`require_allowed_senders: true`) only those senders — plus owners — are
+/// forwarded, and setting `require_allowed_senders: false` opens the bot to
+/// anyone. The owner list is also injected into the webhook payload so the
+/// agent knows whose instructions to trust.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
@@ -172,9 +174,14 @@ pub struct SecurityConfig {
     /// `john@example.com` key identically.
     pub owner_addresses: Vec<String>,
     /// Senders allowed to trigger the webhook (on top of owners, which are
-    /// always allowed). Empty = anyone may message the bot; messages from
-    /// others are received but not forwarded.
+    /// always allowed). Only consulted when `require_allowed_senders` is
+    /// true; with the restriction on, messages from senders not on this list
+    /// are received (and acknowledged with receipts) but not forwarded.
     pub allowed_senders: Vec<String>,
+    /// Enforce `allowed_senders` (true, the default): only listed senders and
+    /// owners trigger the agent webhook. Set false to let anyone message the
+    /// bot regardless of the list.
+    pub require_allowed_senders: bool,
 }
 
 impl Default for SecurityConfig {
@@ -182,6 +189,7 @@ impl Default for SecurityConfig {
         Self {
             owner_addresses: Vec::new(),
             allowed_senders: Vec::new(),
+            require_allowed_senders: true,
         }
     }
 }
@@ -314,6 +322,9 @@ impl SidecarConfig {
         }
         if let Some(v) = env_list("CIDER_ALLOWED_SENDERS") {
             self.security.allowed_senders = v;
+        }
+        if let Some(v) = env_bool("CIDER_REQUIRE_ALLOWED_SENDERS") {
+            self.security.require_allowed_senders = v;
         }
 
         if let Some(v) = env_bool("CIDER_DELIVERY_RECEIPT") {
