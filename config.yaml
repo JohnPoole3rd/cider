@@ -24,7 +24,7 @@ agent:
   # The AI agent's webhook URL. Each engaging inbound message is POSTed here;
   # the JSON reply ({"text": ...} / {"reply": ...} / {"message": ...} / a bare
   # string) is sent back over iMessage. Empty = receive but don't forward.
-  webhook_url: ""
+  webhook_url: "http://john-pc.local:8000/v1/chat/completions"
   #  OpenAI-compatible endpoint, e.g.:
   #  webhook_url: "http://john-pc.local:8000/v1/chat/completions"
 
@@ -35,12 +35,12 @@ agent:
   #             rendered as "[iMessage] DM/group from … (owner/not owner): …"),
   #             choices[0].message.content out. Point webhook_url at any
   #             OpenAI-compatible server (/v1/chat/completions).
-  provider: generic
+  provider: openai
   #  provider: openai
 
   # Model name for the openai provider. Empty = omit (endpoint uses its
   # default). Ignored by the generic provider.
-  model: ""
+  model: qwen4-ab
   #  model: qwen4-ab
 
   # Extra headers added to the webhook POST (e.g. an auth token).
@@ -49,7 +49,7 @@ agent:
   #    Authorization: "Bearer change-me"
 
   # How long to wait for the agent to reply before giving up on that message.
-  timeout_s: 60
+  timeout_s: 180
   #  Reasoning models can be slow — 180 is a safe ceiling:
   #  timeout_s: 180
 
@@ -59,7 +59,7 @@ filtering:
   chat_filter: []
 
   # Only engage inside group chats (skip 1:1 DMs entirely).
-  group_only: true
+  group_only: false
 
   # Don't react to the bot's own outgoing messages.
   skip_from_me: true
@@ -119,7 +119,8 @@ security:
   # (plus owners) get forwarded to the agent; everyone else's messages are
   # still received (and acknowledged with Delivered/Read receipts) but not
   # forwarded, so they get no reply. Add your group here.
-  allowed_senders: []
+  allowed_senders:
+    - tel:+16143183638
   #  - david@example.com
 
   # Enforce allowed_senders (true, the default) — only listed senders and
