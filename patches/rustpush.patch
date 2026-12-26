@@ -341,7 +341,7 @@ index 02392e1..6d52704 100644
                  err
              })
 diff --git a/src/ids/user.rs b/src/ids/user.rs
-index 817a504..0e479f2 100644
+index 817a504..149d726 100644
 --- a/src/ids/user.rs
 +++ b/src/ids/user.rs
 @@ -622,6 +622,10 @@ struct HandleResult {
@@ -355,15 +355,20 @@ index 817a504..0e479f2 100644
      #[serde(default)]
      pub registration: HashMap<String, IDSRegistration>,
      pub user_type: IDSUserType,
-@@ -1033,12 +1037,35 @@ impl IDSService {
+@@ -1033,12 +1037,44 @@ impl IDSService {
      }
  }
  
 +/// Normalize a handle for comparison: lowercase alphanumerics only, so email
 +/// casing and phone-formatting variants of the same address match.
 +fn normalize_handle(handle: &str) -> String {
-+    handle
-+        .chars()
++    // Drop any URI scheme (mailto:, sms:, …) so a bare address compares equal
++    // to its URI form, then keep only the alphanumeric characters, lowercased.
++    let bare = match handle.find(':') {
++        Some(i) => &handle[i + 1..],
++        None => handle,
++    };
++    bare.chars()
 +        .filter(|c| c.is_ascii_alphanumeric())
 +        .flat_map(|c| c.to_lowercase())
 +        .collect()
@@ -376,17 +381,21 @@ index 817a504..0e479f2 100644
      for user in users.iter() {
 -        possible_handles.insert(user.user_id.clone(), user.get_possible_handles(aps).await?);
 +        let mut handles = user.get_possible_handles(aps).await?;
-+        // With a preferred handle set, register only that address (the one the
-+        // bridge was set up with) rather than every address on the account.
++        // cider's identity is exactly one user-selected address: register only
++        // that handle, never every address on the account. If the reachable list
++        // didn't include the selection, still claim it as-is rather than falling
++        // back to all handles.
 +        if let Some(preferred) = user.preferred_handle.as_deref() {
 +            let kept: Vec<String> = handles
 +                .iter()
 +                .filter(|h| normalize_handle(h) == normalize_handle(preferred))
 +                .cloned()
 +                .collect();
-+            if !kept.is_empty() {
-+                handles = kept;
-+            }
++            handles = if kept.is_empty() {
++                vec![preferred.to_string()]
++            } else {
++                kept
++            };
 +        }
 +        possible_handles.insert(user.user_id.clone(), handles);
      }

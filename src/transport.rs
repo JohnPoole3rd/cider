@@ -270,6 +270,22 @@ fn pick_cider_handle(handles: &[String], primary: &str) -> Result<String> {
     Ok(entered.to_string())
 }
 
+/// Format-insensitive key for comparing iMessage addresses: drop any URI scheme
+/// (`mailto:`, `sms:`, …), then keep only the alphanumeric characters,
+/// lowercased. Mirrors the vendor's `normalize_handle` so a persisted choice
+/// matches the reachable-handle list regardless of scheme, dots, or casing —
+/// e.g. `mailto:A.B@x.com` and `a.b@x.com` both key to `abxcom`.
+fn handle_key(h: &str) -> String {
+    let bare = match h.find(':') {
+        Some(i) => &h[i + 1..],
+        None => h,
+    };
+    bare.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 // ------------------------------------------------------------------ anisette identity
 
 /// The client identity an anisette-v3 server declares at `/v3/client_info`.
@@ -883,11 +899,14 @@ impl ImessageTransport {
                     }
                     Err(e) => log::warn!("could not serialize APS state: {e}"),
                 }
-                // Let the user choose which of the account's addresses cider uses
-                // as its iMessage identity. The picker lists the account's
-                // reachable handles; a plain prompt is the fallback when the list
-                // can't be fetched. The choice is persisted so unattended restarts
-                // reuse it (no re-prompt).
+                // cider's iMessage identity is exactly one address the user
+                // selects — never every address on the account. The picker lists
+                // the account's reachable handles; a plain prompt is the fallback
+                // when the list can't be fetched. The choice is persisted, and an
+                // unattended restart reuses it only while it is still a reachable
+                // address; if the selection has gone stale (no longer reachable),
+                // we go back to the picker rather than silently running as all of
+                // them.
                 let handles = ids_user
                     .get_possible_handles(&aps_snapshot)
                     .await
@@ -898,11 +917,23 @@ impl ImessageTransport {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let handle = match persisted {
-                    Some(p) => {
+                    // Reuse the persisted choice only while it is still one of the
+                    // account's reachable addresses. If the list couldn't be
+                    // fetched we can't validate it, so keep it rather than forcing
+                    // a prompt on a transient lookup failure.
+                    Some(p)
+                        if handles.is_empty()
+                            || handles
+                                .iter()
+                                .any(|h| handle_key(h) == handle_key(&p)) =>
+                    {
                         log::info!("reusing previously chosen cider handle {p}");
                         p
                     }
-                    None => {
+                    // No persisted choice, or it is no longer reachable: prompt
+                    // (and persist the new selection) so cider always runs as
+                    // exactly one user-selected address.
+                    _ => {
                         let c = pick_cider_handle(&handles, &apple_id)?;
                         if let Err(e) = std::fs::write(&handle_path, c.as_bytes()) {
                             log::warn!("could not persist cider handle choice: {e}");
@@ -1196,6 +1227,22 @@ fn normal_message_text(nm: &NormalMessage) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The persisted-handle check reuses a choice only while it is still one of
+    /// the account's reachable addresses, so the comparison must ignore the
+    /// `mailto:` prefix, dots, and casing — the same address in any of these
+    /// forms has to match (otherwise cider would pointlessly re-prompt).
+    #[test]
+    fn handle_key_matches_across_address_formats() {
+        // mailto: prefix, bare form, and mixed casing all key identically.
+        assert_eq!(
+            handle_key("mailto:Jane.Doe@Example.COM"),
+            handle_key("jane.doe@example.com")
+        );
+        assert_eq!(handle_key("mailto:x@gmail.com"), "xgmailcom");
+        // Distinct addresses must NOT collide.
+        assert_ne!(handle_key("a@gmail.com"), handle_key("b@gmail.com"));
+    }
 
     /// Chat ids are part of the webhook contract: they must survive a restart,
     /// and a group *rename* must not move its id (the key is the participant
