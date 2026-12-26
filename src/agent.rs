@@ -1,7 +1,7 @@
 //! The agent side of the bridge: POST each inbound message to the agent's
-//! webhook and parse the reply text. This is the entire "policy" layer — the
-//! transport feeds [`InboundMessage`]s in, the agent's reply goes back out over
-//! iMessage.
+//! webhook and parse the response into an [`AgentAction`]. This is the entire
+//! "policy" layer — the transport feeds [`InboundMessage`]s in, the agent's
+//! action goes back out over iMessage.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -9,6 +9,37 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::transport::InboundMessage;
+
+/// What the agent wants to do in response to an inbound message. The webhook
+/// response maps to one of these; the forwarder then performs the matching
+/// transport action. `None` (the agent's "chose not to reply") is distinct
+/// from [`AgentAction::None`], which is an explicit "stay silent" decision.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentAction {
+    /// Send a normal message to the chat.
+    Send { text: String },
+    /// The agent considered the message and deliberately chose not to respond
+    /// (delivery/read receipts still go out from the pump — this only
+    /// suppresses the reply itself).
+    None,
+    /// Tapback reaction on a message. `target_guid: None` = react to the
+    /// inbound message that triggered this action.
+    React {
+        reaction: String,
+        target_guid: Option<String>,
+    },
+    /// Quoted / inline reply to a message. `target_guid: None` = reply to the
+    /// inbound message that triggered this action.
+    Reply {
+        text: String,
+        target_guid: Option<String>,
+    },
+    /// Create a poll in the chat.
+    Poll {
+        question: String,
+        options: Vec<String>,
+    },
+}
 
 /// A thin HTTP client for the agent webhook. `reqwest` is already in the dep
 /// graph (rustpush uses it), so this adds no new machinery.
@@ -44,10 +75,11 @@ impl AgentClient {
         !self.url.is_empty()
     }
 
-    /// POST the message to the webhook and return the agent's reply text.
-    /// Returns `None` when there's no webhook, the request fails, the reply is
-    /// unparseable, or the agent chose not to reply.
-    pub async fn reply(&self, m: &InboundMessage) -> Option<String> {
+    /// POST the message to the webhook and return the agent's action.
+    /// Returns `None` when there's no webhook, the request fails, or the
+    /// response is unparseable (an explicit [`AgentAction::None`] means the
+    /// agent chose to stay silent).
+    pub async fn action(&self, m: &InboundMessage) -> Option<AgentAction> {
         if !self.enabled() {
             log::warn!("no agent_webhook_url configured; message not forwarded");
             return None;
@@ -111,17 +143,36 @@ fn generic_payload(m: &InboundMessage) -> Value {
     })
 }
 
-/// OpenAI-compatible chat-completions shape: one user message carrying the
-/// iMessage context, so the bridge can point straight at an OpenAI-style
-/// endpoint (`/v1/chat/completions`) with no intermediary.
+/// OpenAI-compatible chat-completions shape: a system message carrying the
+/// action contract + one user message with the iMessage context, so the bridge
+/// can point straight at an OpenAI-style endpoint (`/v1/chat/completions`)
+/// with no intermediary.
 fn openai_payload(m: &InboundMessage, model: &str) -> Value {
     let mut payload = json!({
-        "messages": [{"role": "user", "content": openai_prompt(m)}],
+        "messages": [
+            {"role": "system", "content": openai_system()},
+            {"role": "user", "content": openai_prompt(m)},
+        ],
     });
     if !model.is_empty() {
         payload["model"] = json!(model);
     }
     payload
+}
+
+/// The action contract shown to an OpenAI-style model, so it knows the full
+/// set of things it can do beyond plain text.
+fn openai_system() -> &'static str {
+    "You are an AI assistant replying inside an iMessage chat through a bridge. \
+     Respond with EITHER plain text (sent as a normal message) OR a single JSON \
+     object choosing one action: \
+     {\"action\":\"send\",\"text\":\"...\"} — send a message; \
+     {\"action\":\"none\"} — deliberately stay silent (no reply); \
+     {\"action\":\"react\",\"reaction\":\"love|like|dislike|laugh|emphasize|question\"} \
+     — tapback-react to the message; \
+     {\"action\":\"reply\",\"text\":\"...\"} — a quoted reply to the message; \
+     {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll. \
+     Keep replies concise — this is a chat, not an essay."
 }
 
 /// Render an inbound message as a prompt line for an OpenAI-style endpoint.
@@ -147,38 +198,149 @@ fn openai_prompt(m: &InboundMessage) -> String {
     }
 }
 
-/// Accept the common generic reply shapes: {"text"|"reply"|"message": "..."}
-/// or a bare JSON string.
-fn parse_generic_reply(body: Value) -> Option<String> {
+/// Accept the generic webhook shapes: a bare string, or an object with an
+/// optional `action` key (falling back to the legacy `text`/`reply`/`message`
+/// keys = a plain send).
+fn parse_generic_reply(body: Value) -> Option<AgentAction> {
     match body {
-        Value::String(s) => Some(s),
-        Value::Object(_) => {
-            for key in ["text", "reply", "message"] {
-                if let Some(s) = body.get(key).and_then(|v| v.as_str()) {
-                    if !s.is_empty() {
-                        return Some(s.to_string());
-                    }
-                }
-            }
-            log::warn!("agent reply missing 'text': {body}");
-            None
-        }
+        Value::String(s) if !s.trim().is_empty() => Some(AgentAction::Send { text: s }),
+        Value::Object(_) => parse_action(body),
         _ => None,
     }
 }
 
-/// Accept an OpenAI chat-completions reply: `choices[0].message.content`.
-fn parse_openai_reply(body: Value) -> Option<String> {
-    body.get("choices")?
+/// Accept an OpenAI chat-completions reply: `choices[0].message.content`. The
+/// content may be plain text (sent as-is) or a JSON action object (sometimes
+/// wrapped in a ```json fence) — try JSON first, fall back to plain text.
+fn parse_openai_reply(body: Value) -> Option<AgentAction> {
+    let content = body
+        .get("choices")?
         .get(0)?
         .get("message")?
         .get("content")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            log::warn!("openai reply missing choices[0].message.content: {body}");
-            None
-        })
+        .as_str()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = trimmed
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+        if let Some(action) = parse_action(v) {
+            return Some(action);
+        }
+    }
+    Some(AgentAction::Send {
+        text: trimmed.to_string(),
+    })
+}
+
+/// Parse an action object: `{"action": "...", ...}`. Recognized actions:
+/// send / none / react / reply / poll (with common aliases). Unknown actions
+/// fall back to a plain send when text is present.
+fn parse_action(body: Value) -> Option<AgentAction> {
+    let obj = match body {
+        Value::Object(o) => o,
+        _ => return None,
+    };
+    // Text from any of the common keys.
+    let text = || {
+        ["text", "reply", "message", "content"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    // Optional reaction target from any of the common keys.
+    let target = || {
+        ["target_guid", "guid", "reply_to_guid", "to"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(String::from)
+    };
+    let action = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+
+    match action.as_str() {
+        "" | "send" | "message" | "say" | "text" => {
+            let text = text()?;
+            Some(AgentAction::Send { text })
+        }
+        "none" | "silence" | "skip" | "no_reply" | "noreply" => Some(AgentAction::None),
+        "react" | "reaction" | "tapback" => {
+            let reaction = obj
+                .get("reaction")
+                .or_else(|| obj.get("tapback"))
+                .or_else(|| obj.get("emoji"))
+                .and_then(|v| v.as_str())
+                .map(normalize_reaction)?;
+            Some(AgentAction::React {
+                reaction,
+                target_guid: target(),
+            })
+        }
+        "reply" | "quote" | "reply_to" | "quotereply" => {
+            let text = text()?;
+            Some(AgentAction::Reply {
+                text,
+                target_guid: target(),
+            })
+        }
+        "poll" | "create_poll" | "vote" | "polls" => {
+            let question = obj
+                .get("question")
+                .or_else(|| obj.get("title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)?;
+            let options: Vec<String> = obj
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if options.is_empty() {
+                log::warn!("poll action with no options: {obj:?}");
+                return None;
+            }
+            Some(AgentAction::Poll { question, options })
+        }
+        other => {
+            // Unknown action: fall back to a plain send when text is present,
+            // otherwise treat it as "stay silent".
+            log::warn!("unknown agent action '{other}'; falling back to send/none");
+            text().map(|text| AgentAction::Send { text })
+        }
+    }
+}
+
+/// Map reaction aliases (including emoji) to the six canonical iMessage
+/// tapbacks (Heart/Like/Dislike/Laugh/Emphasize/Question); anything
+/// unrecognized passes through for the transport to render as an emoji
+/// tapback. Note: Apple's "!!" tapback is `Emphasize`, and LOL is `Laugh`.
+fn normalize_reaction(s: &str) -> String {
+    match s.trim().to_lowercase().as_str() {
+        "love" | "heart" | "❤" | "❤️" => "love".to_string(),
+        "like" | "thumbsup" | "thumbs_up" | "👍" | "+1" => "like".to_string(),
+        "dislike" | "thumbsdown" | "thumbs_down" | "👎" | "-1" => "dislike".to_string(),
+        "laugh" | "lol" | "哈哈" | "😂" | "🤣" => "laugh".to_string(),
+        "emphasize" | "emphasise" | "exclaim" | "exclamation" | "!!" | "!" | "‼" | "‼️"
+        | "❗" => "emphasize".to_string(),
+        "question" | "?" | "❓" | "❔" => "question".to_string(),
+        other => other.to_string(),
+    }
 }

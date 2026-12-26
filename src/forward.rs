@@ -1,49 +1,90 @@
-//! Ordered message dispatch: the bridge's "receive -> ask the agent -> reply"
-//! pipeline, with one ordering guarantee that matters for a busy group chat:
-//! **a burst of messages is answered in the order it arrived.**
+//! Ordered message dispatch with agent actions: the bridge's "receive -> ask
+//! the agent -> act" pipeline, with one ordering guarantee that matters for a
+//! busy group chat: **a burst of messages is answered in the order it arrived.**
 //!
 //! The naive design (`tokio::spawn` per message) lets every message's webhook
-//! call run concurrently, so replies go out in whatever order the agent happens
-//! to finish them — a slow first message gets answered *after* the fast ones
-//! that followed it. [`Forwarder`] instead keeps a per-chat queue: a chat's
-//! messages are processed strictly one at a time (reply awaited + sent before
-//! the next is taken), while *different* chats run in parallel and never block
-//! each other.
+//! call run concurrently, so actions go out in whatever order the agent happens
+//! to finish them. [`Forwarder`] instead keeps a per-chat queue: a chat's
+//! messages are processed strictly one at a time (the agent's [`AgentAction`]
+//! awaited + performed before the next is taken), while *different* chats run
+//! in parallel and never block each other.
 //!
-//! The agent and the reply sink are traits so the ordering logic can be unit
-//! tested with mocks (varying "typing" latency) without a live Apple session.
+//! While a chat's worker waits on the agent it keeps that chat's typing
+//! indicator lit (re-emitting periodically, so a long generation doesn't leave
+//! the dots expired), then performs whichever action the agent chose: a plain
+//! send, a quoted reply, a tapback reaction, a poll, or silence.
+//!
+//! The agent and the reply sink are traits so the ordering + action logic can
+//! be unit tested with mocks (varying "typing" latency) without a live Apple
+//! session.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use crate::agent::AgentClient;
+use crate::agent::{AgentAction, AgentClient};
 use crate::engagement::EngagementGate;
 use crate::transport::{ImessageTransport, InboundMessage};
 
-/// The agent side of dispatch: hand it the inbound message, get back the reply
-/// text to send (`None` = the agent chose not to reply / the webhook failed).
+/// Re-emit the typing indicator this often while waiting on the agent, so a
+/// long (e.g. reasoning) generation doesn't leave the indicator expired
+/// mid-wait. Apple clears typing on its own after a few seconds.
+const TYPING_REEMIT: Duration = Duration::from_secs(10);
+
+/// The agent side of dispatch: hand it the inbound message, get back the
+/// [`AgentAction`] to perform (`None` = the agent chose not to reply / the
+/// webhook failed).
 #[async_trait]
 pub trait Agent: Send + Sync {
-    async fn reply(&self, m: &InboundMessage) -> Option<String>;
+    async fn action(&self, m: &InboundMessage) -> Option<AgentAction>;
 }
 
-/// The transport side of dispatch: send a reply and record that the bot talked.
+/// The transport side of dispatch: perform the agent's chosen action over
+/// iMessage and record that the bot talked.
 #[async_trait]
 pub trait ReplySink: Send + Sync {
-    /// Send `text` to the chat; returns the sent message's guid.
+    /// Send a plain text message to the chat; returns the sent message's guid.
     async fn send_reply(&self, chat_id: i64, text: String) -> Result<String>;
     /// Record that the bot sent a message to this chat. Keeps the engagement
     /// gate's conversation window open and enables inline-reply-to-bot
     /// detection on the next inbound message.
     fn note_bot_send(&self, chat_id: i64, guid: &str, when: Instant);
+    /// Send a quoted / inline reply to `target_guid`.
+    async fn send_quoted_reply(
+        &self,
+        chat_id: i64,
+        text: String,
+        target_guid: &str,
+    ) -> Result<String>;
+    /// Tapback-react to `target_guid` with `reaction` (one of the canonical
+    /// six, or an emoji). `target_text` is the reacted-to message's text, for
+    /// the "Loved …" notification other clients render.
+    async fn react(
+        &self,
+        chat_id: i64,
+        target_guid: &str,
+        reaction: &str,
+        target_text: &str,
+    ) -> Result<()>;
+    /// Create a poll (question + options) in the chat.
+    async fn create_poll(
+        &self,
+        chat_id: i64,
+        question: &str,
+        options: &[String],
+    ) -> Result<String>;
+    /// Light the typing indicator for `chat_id` ("started typing").
+    async fn start_typing(&self, chat_id: i64) -> Result<()>;
+    /// Clear the typing indicator for `chat_id` ("stopped typing").
+    async fn stop_typing(&self, chat_id: i64) -> Result<()>;
 }
 
-/// Dispatches already-gated inbound messages to the agent and sends the replies.
+/// Dispatches already-gated inbound messages to the agent and performs the
+/// returned actions.
 ///
 /// Each chat gets its own worker task fed by an unbounded queue, so that chat's
 /// messages are handled strictly in arrival order while other chats proceed in
@@ -69,9 +110,9 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
 
     /// Queue one (already-gated, already-enriched) message for dispatch. The
     /// first message for a chat spawns that chat's worker; every message is then
-    /// handled in arrival order — the worker awaits the agent's reply and sends
-    /// it before taking the next, so a burst is answered in the order it came in
-    /// even while the agent is still "typing".
+    /// handled in arrival order — the worker lights the typing indicator, awaits
+    /// the agent's action, performs it, then takes the next, so a burst is
+    /// answered in the order it came in even while the agent is still "typing".
     pub fn dispatch(&mut self, m: InboundMessage) {
         let chat_id = m.chat_id;
         if !self.chats.contains_key(&chat_id) {
@@ -95,15 +136,71 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                             .take(80)
                             .collect::<String>()
                     );
-                    if let Some(reply) = agent.reply(&m).await {
-                        match sink.send_reply(m.chat_id, reply).await {
-                            Ok(guid) => {
-                                log::info!("replied to {}", chat);
-                                sink.note_bot_send(m.chat_id, &guid, Instant::now());
+
+                    // Typing indicator on while we wait on the agent, then
+                    // perform whichever action the agent chose.
+                    let action = with_typing(&*sink, m.chat_id, agent.action(&m)).await;
+
+                    match action {
+                        Some(AgentAction::Send { text }) => {
+                            match sink.send_reply(m.chat_id, text).await {
+                                Ok(guid) => {
+                                    log::info!("replied to {}", chat);
+                                    sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                }
+                                Err(e) => log::error!("send failed: {e:#}"),
                             }
-                            Err(e) => log::error!("send failed: {e:#}"),
+                        }
+                        Some(AgentAction::Reply {
+                            text,
+                            target_guid,
+                        }) => {
+                            // Default the quote target to the triggering message.
+                            let target =
+                                target_guid.or_else(|| m.guid.clone()).unwrap_or_default();
+                            match sink.send_quoted_reply(m.chat_id, text, &target).await {
+                                Ok(guid) => {
+                                    log::info!("quoted reply to {}", chat);
+                                    sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                }
+                                Err(e) => log::error!("quoted reply failed: {e:#}"),
+                            }
+                        }
+                        Some(AgentAction::React {
+                            reaction,
+                            target_guid,
+                        }) => {
+                            // Default the reaction target to the triggering
+                            // message; a reaction isn't a "message", so it does
+                            // not open the conversation window.
+                            let target =
+                                target_guid.or_else(|| m.guid.clone()).unwrap_or_default();
+                            let target_text = m.text.clone().unwrap_or_default();
+                            if let Err(e) =
+                                sink.react(m.chat_id, &target, &reaction, &target_text).await
+                            {
+                                log::error!("reaction failed: {e:#}");
+                            }
+                        }
+                        Some(AgentAction::Poll { question, options }) => {
+                            match sink.create_poll(m.chat_id, &question, &options).await {
+                                Ok(guid) => {
+                                    log::info!("poll created in {}", chat);
+                                    sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                }
+                                Err(e) => log::error!("poll failed: {e:#}"),
+                            }
+                        }
+                        // AgentAction::None / None: the agent chose silence (or
+                        // didn't reply). Receipts still went out from the pump.
+                        Some(AgentAction::None) | None => {
+                            log::debug!("agent silent in [{}]", chat);
                         }
                     }
+
+                    // Clear the typing indicator once the action has been
+                    // performed (or deliberately skipped).
+                    let _ = sink.stop_typing(m.chat_id).await;
                 }
             });
             self.chats.insert(chat_id, tx);
@@ -117,28 +214,46 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
     }
 }
 
+/// Run the agent call while keeping the chat's typing indicator lit: start it
+/// and re-emit every [`TYPING_REEMIT`] so a long generation doesn't leave the
+/// dots expired. The caller owns stopping the indicator once the action has
+/// been performed, so the dots stay lit until the reply is actually out.
+async fn with_typing<S: ReplySink + ?Sized>(
+    sink: &S,
+    chat_id: i64,
+    fut: impl std::future::Future<Output = Option<AgentAction>>,
+) -> Option<AgentAction> {
+    let _ = sink.start_typing(chat_id).await;
+    let mut tick = tokio::time::interval(TYPING_REEMIT);
+    tick.tick().await; // the first tick is immediate; skip it
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => { let _ = sink.start_typing(chat_id).await; }
+            a = &mut fut => break a,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ real impls
 
 /// The production [`Agent`]: the webhook client, unchanged.
 #[async_trait]
 impl Agent for AgentClient {
-    async fn reply(&self, m: &InboundMessage) -> Option<String> {
-        AgentClient::reply(self, m).await
+    async fn action(&self, m: &InboundMessage) -> Option<AgentAction> {
+        AgentClient::action(self, m).await
     }
 }
 
-/// The production [`ReplySink`]: sends over iMessage via the transport and keeps
-/// the engagement gate's conversation window open.
+/// The production [`ReplySink`]: performs each action over iMessage via the
+/// transport and keeps the engagement gate's conversation window open.
 pub struct TransportSink {
     transport: Arc<ImessageTransport>,
     gate: Arc<std::sync::Mutex<EngagementGate>>,
 }
 
 impl TransportSink {
-    pub fn new(
-        transport: Arc<ImessageTransport>,
-        gate: Arc<std::sync::Mutex<EngagementGate>>,
-    ) -> Self {
+    pub fn new(transport: Arc<ImessageTransport>, gate: Arc<std::sync::Mutex<EngagementGate>>) -> Self {
         Self { transport, gate }
     }
 }
@@ -152,6 +267,39 @@ impl ReplySink for TransportSink {
     fn note_bot_send(&self, chat_id: i64, guid: &str, when: Instant) {
         self.gate.lock().unwrap().note_bot_send(chat_id, guid, when);
     }
+
+    async fn send_quoted_reply(
+        &self,
+        chat_id: i64,
+        text: String,
+        target_guid: &str,
+    ) -> Result<String> {
+        self.transport.send_quoted_reply(chat_id, text, target_guid).await
+    }
+
+    async fn react(
+        &self,
+        chat_id: i64,
+        target_guid: &str,
+        reaction: &str,
+        target_text: &str,
+    ) -> Result<()> {
+        self.transport
+            .send_reaction(chat_id, target_guid, reaction, target_text)
+            .await
+    }
+
+    async fn create_poll(&self, chat_id: i64, question: &str, options: &[String]) -> Result<String> {
+        self.transport.create_poll(chat_id, question, options).await
+    }
+
+    async fn start_typing(&self, chat_id: i64) -> Result<()> {
+        self.transport.send_typing(chat_id, true).await
+    }
+
+    async fn stop_typing(&self, chat_id: i64) -> Result<()> {
+        self.transport.send_typing(chat_id, false).await
+    }
 }
 
 // ---------------------------------------------------------------------- tests
@@ -159,17 +307,17 @@ impl ReplySink for TransportSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    /// Mock agent that replies to everything, but with *decreasing* latency as
-    /// messages arrive. An unordered dispatch would send the later (faster)
-    /// replies first — i.e. out of order — so this mock makes the ordering
-    /// guarantee actually testable rather than accidentally true.
+    /// Mock agent that replies to everything with a plain send, but with
+    /// *decreasing* latency as messages arrive. An unordered dispatch would
+    /// send the later (faster) replies first — i.e. out of order — so this mock
+    /// makes the ordering guarantee actually testable rather than accidentally
+    /// true.
     struct SlowThenFastAgent;
 
     #[async_trait]
     impl Agent for SlowThenFastAgent {
-        async fn reply(&self, m: &InboundMessage) -> Option<String> {
+        async fn action(&self, m: &InboundMessage) -> Option<AgentAction> {
             let text = m.text.clone().unwrap_or_default();
             let delay_ms = match text.as_str() {
                 "one" => 200,
@@ -178,25 +326,116 @@ mod tests {
                 _ => 50,
             };
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            Some(format!("re: {text}"))
+            Some(AgentAction::Send {
+                text: format!("re: {text}"),
+            })
         }
     }
 
-    /// Mock sink: forwards every (chat_id, text) to a channel in send order so
-    /// the test can assert the exact sequence deterministically (no sleeps).
+    /// Mock agent that returns a different action per message, so each dispatch
+    /// path (send / none / react / reply / poll) can be asserted.
+    struct ActionAgent;
+
+    #[async_trait]
+    impl Agent for ActionAgent {
+        async fn action(&self, m: &InboundMessage) -> Option<AgentAction> {
+            Some(match m.text.as_deref().unwrap_or("") {
+                "send me" => AgentAction::Send {
+                    text: "hello".into(),
+                },
+                "silence" => AgentAction::None,
+                "react" => AgentAction::React {
+                    reaction: "love".into(),
+                    target_guid: None,
+                },
+                "quote" => AgentAction::Reply {
+                    text: "quoted".into(),
+                    target_guid: None,
+                },
+                "poll" => AgentAction::Poll {
+                    question: "Q?".into(),
+                    options: vec!["a".into(), "b".into()],
+                },
+                _ => AgentAction::Send {
+                    text: m.text.clone().unwrap_or_default(),
+                },
+            })
+        }
+    }
+
+    /// Every sink call, recorded in order, so tests can assert the exact
+    /// dispatch sequence deterministically (no sleeps).
+    #[derive(Debug, Clone, PartialEq)]
+    enum SinkEvent {
+        Send(i64, String),
+        QuotedReply(i64, String, String),
+        React(i64, String, String),
+        Poll(i64, String, Vec<String>),
+        TypingStart(i64),
+        TypingStop(i64),
+    }
+
     struct RecordingSink {
-        tx: mpsc::UnboundedSender<(i64, String)>,
+        tx: mpsc::UnboundedSender<SinkEvent>,
     }
 
     #[async_trait]
     impl ReplySink for RecordingSink {
         async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
-            let guid = format!("guid-{}", text.len());
-            let _ = self.tx.send((chat_id, text));
+            let guid = format!("guid-send-{}-{}", chat_id, text.len());
+            let _ = self.tx.send(SinkEvent::Send(chat_id, text));
             Ok(guid)
         }
 
         fn note_bot_send(&self, _chat_id: i64, _guid: &str, _when: Instant) {}
+
+        async fn send_quoted_reply(
+            &self,
+            chat_id: i64,
+            text: String,
+            target_guid: &str,
+        ) -> Result<String> {
+            let guid = format!("guid-quoted-{}-{}", chat_id, text.len());
+            let _ = self
+                .tx
+                .send(SinkEvent::QuotedReply(chat_id, text, target_guid.to_string()));
+            Ok(guid)
+        }
+
+        async fn react(
+            &self,
+            chat_id: i64,
+            target_guid: &str,
+            reaction: &str,
+            _target_text: &str,
+        ) -> Result<()> {
+            let _ = self
+                .tx
+                .send(SinkEvent::React(chat_id, reaction.to_string(), target_guid.to_string()));
+            Ok(())
+        }
+
+        async fn create_poll(
+            &self,
+            chat_id: i64,
+            question: &str,
+            options: &[String],
+        ) -> Result<String> {
+            let _ = self
+                .tx
+                .send(SinkEvent::Poll(chat_id, question.to_string(), options.to_vec()));
+            Ok(format!("guid-poll-{}", chat_id))
+        }
+
+        async fn start_typing(&self, chat_id: i64) -> Result<()> {
+            let _ = self.tx.send(SinkEvent::TypingStart(chat_id));
+            Ok(())
+        }
+
+        async fn stop_typing(&self, chat_id: i64) -> Result<()> {
+            let _ = self.tx.send(SinkEvent::TypingStop(chat_id));
+            Ok(())
+        }
     }
 
     fn msg(chat_id: i64, text: &str) -> InboundMessage {
@@ -217,12 +456,32 @@ mod tests {
         }
     }
 
+    /// Drain the sink channel, collecting events until `want` non-typing events
+    /// arrive (typing start/stop are filtered out unless `count_typing`).
+    async fn drain(rx: &mut mpsc::UnboundedReceiver<SinkEvent>, want: usize) -> Vec<SinkEvent> {
+        let mut got = Vec::new();
+        while got.len() < want {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for events")
+                .expect("sink channel closed early");
+            match ev {
+                SinkEvent::TypingStart(_) | SinkEvent::TypingStop(_) => {}
+                other => got.push(other),
+            }
+        }
+        got
+    }
+
     /// The core guarantee: a burst of messages to one chat is answered in
     /// arrival order, even though the agent's "typing" time varies per message.
     #[tokio::test]
     async fn replies_are_sent_in_arrival_order_within_a_chat() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut fwd = Forwarder::new(Arc::new(SlowThenFastAgent), Arc::new(RecordingSink { tx }));
+        let mut fwd = Forwarder::new(
+            Arc::new(SlowThenFastAgent),
+            Arc::new(RecordingSink { tx }),
+        );
 
         // Four messages to the same chat, back-to-back. Lat decreasing:
         // one=200ms, two=150ms, three=100ms, four=50ms.
@@ -230,24 +489,22 @@ mod tests {
             fwd.dispatch(msg(42, text));
         }
 
-        // Collect exactly four sends in the order the sink received them.
-        let mut got = Vec::new();
-        for _ in 0..4 {
-            let (chat_id, text) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .expect("timed out waiting for replies")
-                .expect("sink channel closed early");
-            got.push((chat_id, text));
-        }
-
-        let texts: Vec<&str> = got.iter().map(|(_, t)| t.as_str()).collect();
+        let got = drain(&mut rx, 4).await;
+        let texts: Vec<String> = got
+            .iter()
+            .map(|e| match e {
+                SinkEvent::Send(_, t) => t.clone(),
+                _ => panic!("expected sends, got {e:?}"),
+            })
+            .collect();
         assert_eq!(
             texts,
             vec!["re: one", "re: two", "re: three", "re: four"],
             "replies must be sent in arrival order, not in whatever order the agent finishes typing"
         );
         assert!(
-            got.iter().all(|(c, _)| *c == 42),
+            got.iter()
+                .all(|e| matches!(e, SinkEvent::Send(42, _) )),
             "every reply must route back to the originating chat"
         );
     }
@@ -257,7 +514,10 @@ mod tests {
     #[tokio::test]
     async fn messages_to_different_chats_are_answered_independently() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut fwd = Forwarder::new(Arc::new(SlowThenFastAgent), Arc::new(RecordingSink { tx }));
+        let mut fwd = Forwarder::new(
+            Arc::new(SlowThenFastAgent),
+            Arc::new(RecordingSink { tx }),
+        );
 
         // Two chats, interleaved on arrival.
         fwd.dispatch(msg(1, "a1"));
@@ -265,20 +525,82 @@ mod tests {
         fwd.dispatch(msg(1, "a2"));
         fwd.dispatch(msg(2, "b2"));
 
-        let mut got = Vec::new();
-        for _ in 0..4 {
-            let (chat_id, text) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .expect("timed out waiting for replies")
-                .expect("sink channel closed early");
-            got.push((chat_id, text));
-        }
+        let got = drain(&mut rx, 4).await;
 
         // Within each chat, arrival order is preserved; across chats, order is
         // unconstrained (they run in parallel).
-        let chat1: Vec<&str> = got.iter().filter(|(c, _)| *c == 1).map(|(_, t)| t.as_str()).collect();
-        let chat2: Vec<&str> = got.iter().filter(|(c, _)| *c == 2).map(|(_, t)| t.as_str()).collect();
+        let chat1: Vec<String> = got
+            .iter()
+            .filter_map(|e| match e {
+                SinkEvent::Send(1, t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let chat2: Vec<String> = got
+            .iter()
+            .filter_map(|e| match e {
+                SinkEvent::Send(2, t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(chat1, vec!["re: a1", "re: a2"], "chat 1 keeps its arrival order");
         assert_eq!(chat2, vec!["re: b1", "re: b2"], "chat 2 keeps its arrival order");
+    }
+
+    /// Each action type is dispatched to the right sink method: send / none
+    /// (silent) / react / quoted reply / poll.
+    #[tokio::test]
+    async fn each_action_type_is_dispatched_to_the_right_sink_method() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut fwd = Forwarder::new(Arc::new(ActionAgent), Arc::new(RecordingSink { tx }));
+
+        for text in ["send me", "silence", "react", "quote", "poll"] {
+            fwd.dispatch(msg(7, text));
+        }
+
+        // "silence" produces no sink event, so exactly four actions arrive.
+        let got = drain(&mut rx, 4).await;
+        assert_eq!(
+            got,
+            vec![
+                SinkEvent::Send(7, "hello".into()),
+                SinkEvent::React(7, "love".into(), "guid-7-react".into()),
+                SinkEvent::QuotedReply(7, "quoted".into(), "guid-7-quote".into()),
+                SinkEvent::Poll(7, "Q?".into(), vec!["a".into(), "b".into()]),
+            ],
+            "each action must map to its sink method, targeting the triggering message"
+        );
+    }
+
+    /// The typing indicator brackets the agent call: started before, stopped
+    /// after, so the sender sees the bot "typing" while it works.
+    #[tokio::test]
+    async fn typing_indicator_brackets_the_agent_call() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut fwd = Forwarder::new(
+            Arc::new(SlowThenFastAgent),
+            Arc::new(RecordingSink { tx }),
+        );
+
+        fwd.dispatch(msg(3, "one"));
+
+        // Exactly three events for one message: start, send, stop.
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out")
+                .expect("closed");
+            seen.push(ev);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                SinkEvent::TypingStart(3),
+                SinkEvent::Send(3, "re: one".into()),
+                SinkEvent::TypingStop(3),
+            ],
+            "typing must start before and stop after the agent call"
+        );
     }
 }

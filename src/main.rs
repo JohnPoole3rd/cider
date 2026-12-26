@@ -194,9 +194,10 @@ async fn cmd_run() -> Result<()> {
     }
 
     // Forwarder: consume inbound messages, apply the filters + security +
-    // engagement gates, ask the agent, and send the reply. Each engaged
-    // message is handled in its own task so a slow agent can't block the
-    // stream.
+    // engagement gates, ask the agent, and perform the action it chose
+    // (send / quoted reply / react / poll / silence). Each chat is handled
+    // by its own worker task, so a slow agent in one chat can't block the
+    // stream or other chats.
     //
     // Dedup by message guid: APNs can redeliver the same push (e.g. after a
     // reconnect), and re-forwarding would double-post to the agent.

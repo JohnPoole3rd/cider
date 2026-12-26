@@ -41,7 +41,8 @@ use tokio::sync::mpsc;
 use rustpush::{
     authenticate_apple, request_update_account, APSState, ArcAnisetteClient, ConversationData,
     IDSNGMIdentity, IMClient, LoginClientInfo, LoginDelegate, LoginState, Message, MessageInst,
-    MessagePart, MessageType, NormalMessage, OSConfig, PersistAccountData, VerifyBody,
+    MessagePart, MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage,
+    ReactMessageType, Reaction, VerifyBody,
 };
 
 use crate::config::SidecarConfig;
@@ -1123,7 +1124,10 @@ impl ImessageTransport {
     /// Send a plain-text iMessage reply to a known chat. Returns the guid of
     /// the sent message (so the engagement gate can track it for
     /// inline-reply detection).
-    pub async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
+    /// Build the pieces every send needs: a fresh `ConversationData` for the
+    /// chat (from the registry) plus the connected client and the bot's sender
+    /// handle. All the agent-action send methods share this.
+    fn send_context(&self, chat_id: i64) -> Result<(Arc<IMClient>, ConversationData, String)> {
         let entry = self
             .registry
             .lock()
@@ -1144,15 +1148,19 @@ impl ImessageTransport {
             .first()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no sender handle — sign-in incomplete"))?;
-
         let conv = ConversationData {
             participants: entry.participants.clone(),
             cv_name: entry.chat_name.clone(),
-            // A fresh GUID per send, as rustpush's own send path does; threading
-            // fields stay None for a plain reply.
+            // A fresh GUID per send, as rustpush's own send path does.
             sender_guid: Some(uuid::Uuid::new_v4().to_string()),
             after_guid: None,
         };
+        Ok((client, conv, sender))
+    }
+
+    /// Send a plain text reply to a chat.
+    pub async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
         // Plain text iMessage: NormalMessage::new wraps the text in a single
         // MessagePart::Text; MessageType::IMessage routes it over iMessage.
         let mut inst = MessageInst::new(
@@ -1165,6 +1173,91 @@ impl ImessageTransport {
             .await
             .map_err(|e| anyhow::anyhow!("send: {e}"))?;
         Ok(inst.id.clone())
+    }
+
+    /// Send a typing indicator for a chat. `started` = true sends "started
+    /// typing" (the animated dots), false sends "stopped typing". Fire-and-
+    /// forget: rustpush marks typing as no-response, so no receipt is awaited.
+    pub async fn send_typing(&self, chat_id: i64, started: bool) -> Result<()> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+        let mut inst = MessageInst::new(conv, &sender, Message::Typing(started, None));
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("typing send: {e}"))?;
+        Ok(())
+    }
+
+    /// Tapback-react to a message. `reaction` is one of the canonical six
+    /// (love/like/dislike/laugh/emphasize/question) or an arbitrary emoji
+    /// string. `target_text` is the reacted-to message's text, embedded in the
+    /// "Loved …" notification other clients render (rustpush requires it).
+    pub async fn send_reaction(
+        &self,
+        chat_id: i64,
+        target_guid: &str,
+        reaction: &str,
+        target_text: &str,
+    ) -> Result<()> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+        let mut inst = MessageInst::new(
+            conv,
+            &sender,
+            Message::React(ReactMessage {
+                to_uuid: target_guid.to_string(),
+                to_part: None,
+                reaction: ReactMessageType::React {
+                    reaction: parse_reaction(reaction),
+                    enable: true,
+                },
+                to_text: target_text.to_string(),
+                embedded_profile: None,
+            }),
+        );
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("reaction send: {e}"))?;
+        Ok(())
+    }
+
+    /// Send a quoted / inline reply to `target_guid`. rustpush threads the
+    /// quote via `NormalMessage.reply_guid` + `reply_part` (the plist "tg"
+    /// field); `reply_part` MUST be set or `send` panics — "0" quotes the
+    /// whole message.
+    pub async fn send_quoted_reply(
+        &self,
+        chat_id: i64,
+        text: String,
+        target_guid: &str,
+    ) -> Result<String> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+        let mut nm = NormalMessage::new(text, MessageType::IMessage);
+        nm.reply_guid = Some(target_guid.to_string());
+        nm.reply_part = Some("0".to_string());
+        let mut inst = MessageInst::new(conv, &sender, Message::Message(nm));
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("quoted reply send: {e}"))?;
+        Ok(inst.id.clone())
+    }
+
+    /// Create a poll in the chat. rustpush has no first-class poll type, so
+    /// this emulates one with a formatted text message (question + numbered
+    /// options) through the normal send path; a native poll UI would need a
+    /// new `Message` variant + serialization (a vendor patch).
+    pub async fn create_poll(
+        &self,
+        chat_id: i64,
+        question: &str,
+        options: &[String],
+    ) -> Result<String> {
+        let mut text = format!("📊 {}\n", question.trim());
+        for (i, opt) in options.iter().enumerate() {
+            text.push_str(&format!("\n{}. {}", i + 1, opt.trim()));
+        }
+        self.send_reply(chat_id, text).await
     }
 
     /// Spawn the inbound pump: read APNs push, decode via `IMClient::handle`,
@@ -1234,6 +1327,21 @@ impl ImessageTransport {
 /// message. The receipt's envelope guid references the acked message, so
 /// senders see "Delivered"/"Read" on it — proof the daemon received it. Each
 /// receipt is sent in its own task so a slow receipt can't stall the pump.
+/// Map a reaction string to rustpush's `Reaction` enum. The six canonical
+/// tapbacks map directly; anything else becomes an emoji tapback. (Apple's
+/// "!!" tapback is `Emphasize`; LOL is `Laugh`.)
+fn parse_reaction(s: &str) -> Reaction {
+    match s.trim().to_lowercase().as_str() {
+        "love" | "heart" => Reaction::Heart,
+        "like" => Reaction::Like,
+        "dislike" => Reaction::Dislike,
+        "laugh" | "lol" => Reaction::Laugh,
+        "emphasize" | "emphasise" | "exclaim" => Reaction::Emphasize,
+        "question" => Reaction::Question,
+        other => Reaction::Emoji(other.to_string()),
+    }
+}
+
 fn spawn_receipts(
     client: Arc<IMClient>,
     conversation: ConversationData,
