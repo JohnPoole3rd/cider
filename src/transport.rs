@@ -799,22 +799,21 @@ impl ImessageTransport {
                                  re-provisioning a fresh anisette machine"
                             );
                         }
-                        // Two backoff classes:
+                        // Two backoff classes, both on tight ramps so a run of
+                        // refusals doesn't idle for tens of minutes:
                         //  - A 2FA-delivery rejection is usually account-level
                         //    rate limiting (from repeated sign-ins), not a bad
-                        //    identity, so back off harder and progressively before
-                        //    re-triggering delivery instead of hammering the
-                        //    throttled endpoint and keeping the throttle alive.
+                        //    identity, so space retries out progressively before
+                        //    re-triggering delivery and keeping the throttle alive.
                         //  - Other transient failures (identity refusals, HTML
                         //    error pages, provisioning 5xx) cluster in correlated
-                        //    degradation windows rather than being independent
-                        //    coin flips, so use a progressive backoff that rides
-                        //    the window out instead of hammering every few
-                        //    seconds and never getting ahead of it.
+                        //    degradation windows; each refusal re-provisions a
+                        //    fresh machine (cheap), so a short progressive ramp
+                        //    rides the window out without hammering or idling.
                         let delay = if msg.contains("2fa delivery failed") {
-                            (30 * attempt).min(180) as u64
+                            (10 * attempt).min(60) as u64
                         } else {
-                            (5 * attempt).min(60) as u64
+                            (2 * attempt).min(30) as u64
                         };
                         log::warn!(
                             "sign-in attempt {attempt} failed ({msg}); retrying in {delay}s"
@@ -1192,6 +1191,10 @@ impl ImessageTransport {
     /// (love/like/dislike/laugh/emphasize/question) or an arbitrary emoji
     /// string. `target_text` is the reacted-to message's text, embedded in the
     /// "Loved …" notification other clients render (rustpush requires it).
+    ///
+    /// The target is referenced as part 0 (the whole message), which is what
+    /// Apple's clients do: rustpush then serializes the reaction's `amk` key
+    /// as `p:0/{guid}` — a bare guid there is silently dropped by receivers.
     pub async fn send_reaction(
         &self,
         chat_id: i64,
@@ -1205,7 +1208,7 @@ impl ImessageTransport {
             &sender,
             Message::React(ReactMessage {
                 to_uuid: target_guid.to_string(),
-                to_part: None,
+                to_part: Some(0),
                 reaction: ReactMessageType::React {
                     reaction: parse_reaction(reaction),
                     enable: true,

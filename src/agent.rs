@@ -165,13 +165,15 @@ fn openai_payload(m: &InboundMessage, model: &str) -> Value {
 fn openai_system() -> &'static str {
     "You are an AI assistant replying inside an iMessage chat through a bridge. \
      Respond with EITHER plain text (sent as a normal message) OR a single JSON \
-     object choosing one action: \
-     {\"action\":\"send\",\"text\":\"...\"} — send a message; \
-     {\"action\":\"none\"} — deliberately stay silent (no reply); \
+     object — no prose around it — choosing one action:\n\
+     {\"action\":\"send\",\"text\":\"...\"} — send a message\n\
+     {\"action\":\"none\"} — deliberately stay silent (no reply)\n\
      {\"action\":\"react\",\"reaction\":\"love|like|dislike|laugh|emphasize|question\"} \
-     — tapback-react to the message; \
-     {\"action\":\"reply\",\"text\":\"...\"} — a quoted reply to the message; \
-     {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll. \
+     — tapback-react to a message\n\
+     {\"action\":\"reply\",\"text\":\"...\"} — a quoted reply to a message\n\
+     {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll\n\
+     For react and reply you may add \"target_guid\":\"...\" to act on a specific \
+     message; omit it to act on the message given in the user prompt. \
      Keep replies concise — this is a chat, not an essay."
 }
 
@@ -185,16 +187,22 @@ fn openai_prompt(m: &InboundMessage) -> String {
         .as_ref()
         .map(|p| p.join(", "))
         .unwrap_or_default();
+    // Expose the message guid so the model can reference it as a react/reply
+    // `target_guid` (omitting target_guid defaults to this message).
+    let guid = m.guid.as_deref().unwrap_or("");
     match (m.is_group, m.chat_name.as_deref()) {
         (true, Some(name)) => format!(
-            "[iMessage] group \"{}\" from {} ({}): {}\nParticipants: {}",
-            name, sender, owner, text, participants
+            "[iMessage] group \"{}\" from {} ({}): {}\nParticipants: {}\nMessage guid: {}",
+            name, sender, owner, text, participants, guid
         ),
         (true, None) => format!(
-            "[iMessage] group chat from {} ({}): {}\nParticipants: {}",
-            sender, owner, text, participants
+            "[iMessage] group chat from {} ({}): {}\nParticipants: {}\nMessage guid: {}",
+            sender, owner, text, participants, guid
         ),
-        _ => format!("[iMessage] DM from {} ({}): {}", sender, owner, text),
+        _ => format!(
+            "[iMessage] DM from {} ({}): {}\nMessage guid: {}",
+            sender, owner, text, guid
+        ),
     }
 }
 
@@ -342,5 +350,66 @@ fn normalize_reaction(s: &str) -> String {
         | "❗" => "emphasize".to_string(),
         "question" | "?" | "❓" | "❔" => "question".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inbound(guid: &str) -> InboundMessage {
+        InboundMessage {
+            chat_id: 1,
+            chat_name: Some("Test Chat".into()),
+            chat_identifier: None,
+            is_group: true,
+            sender: Some("alice@example.com".into()),
+            text: Some("hey bot".into()),
+            participants: Some(vec![
+                "alice@example.com".into(),
+                "bob@example.com".into(),
+            ]),
+            guid: Some(guid.into()),
+            is_from_me: false,
+            reply_guid: None,
+            timestamp: None,
+            is_owner: false,
+            owner_addresses: vec![],
+        }
+    }
+
+    /// The OpenAI prompt exposes the message guid, so the model can reference
+    /// it as a react/reply `target_guid` instead of guessing.
+    #[test]
+    fn openai_prompt_exposes_the_message_guid() {
+        let p = openai_prompt(&inbound("GUID-123"));
+        assert!(
+            p.contains("Message guid: GUID-123"),
+            "prompt must expose the guid: {p}"
+        );
+        assert!(p.contains("hey bot") && p.contains("alice@example.com"));
+    }
+
+    /// A fenced JSON react action (with target_guid) parses into the React
+    /// variant — the shape the openai provider tells the model to emit.
+    #[test]
+    fn parse_openai_reply_parses_fenced_react_action() {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "```json\n{\"action\":\"react\",\"reaction\":\"love\",\"target_guid\":\"G-1\"}\n```"
+                }
+            }]
+        });
+        match parse_openai_reply(body) {
+            Some(AgentAction::React {
+                reaction,
+                target_guid,
+            }) => {
+                assert_eq!(reaction, "love");
+                assert_eq!(target_guid.as_deref(), Some("G-1"));
+            }
+            other => panic!("expected a React action, got {other:?}"),
+        }
     }
 }
