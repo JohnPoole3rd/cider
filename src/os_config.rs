@@ -418,9 +418,12 @@ mod tests {
     /// `login_client_info()` must provision a valid anisette machine-id (ADI)
     /// against a live anisette-v3 server. Anisette provisioning needs no Apple
     /// credentials, so this runs without a TTY / without signing in. It asserts
-    /// (a) the identity we present claims a current Mac platform, and (b) the
-    /// provisioned headers carry the two fields Apple's environment/provenance
-    /// check keys on — the device-id and the machine-id (`X-Apple-I-MD-M`).
+    /// (a) the identity we present tells one coherent story — the
+    /// anisette-declared platform (the `Mac OS X;10.12.6` era the functional
+    /// sidestore/stikstore servers provision) together with the fabricated
+    /// Mac model — and (b) the provisioned headers carry the two fields
+    /// Apple's environment/provenance check keys on: the device-id and the
+    /// machine-id (`X-Apple-I-MD-M`).
     ///
     /// Run with: `cargo test mac_identity_provisions` (needs network).
     #[tokio::test]
@@ -430,20 +433,25 @@ mod tests {
         let config = MacBotConfig::new(identity, "Cider Test".to_string());
         let login_info = config.login_client_info();
 
-        // (a) The platform claim must be a current Mac (matches the anisette
-        //     servers' Mac environment), not a legacy `Mac OS X;10.x` string.
+        // (a) Every client-info field must tell one coherent story: the
+        //     platform the anisette-v3 servers declare at /v3/client_info
+        //     (built from the same OS constants as the activation record, so
+        //     GSA's provenance check — which cross-references the claim
+        //     against the ADI — accepts it) plus the fabricated Mac model.
+        let platform = MacBotConfig::platform_claim();
         for field in [
             &login_info.mme_client_info,
             &login_info.mme_client_info_akd,
             &login_info.update_account_bundle_id,
         ] {
             assert!(
-                field.contains("macOS;"),
-                "client-info should claim a modern macOS platform, got: {field}"
+                field.contains(&platform),
+                "client-info should claim the anisette-declared platform ({platform}), got: {field}"
             );
             assert!(
-                !field.contains("Mac OS X;10"),
-                "client-info should not use the legacy Mac OS X;10.x form, got: {field}"
+                field.contains(config.model()),
+                "client-info should claim the identity's Mac model ({}), got: {field}",
+                config.model()
             );
         }
 
