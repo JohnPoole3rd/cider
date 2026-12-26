@@ -39,16 +39,68 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use rustpush::{
-    authenticate_apple, request_update_account, APSState, ArcAnisetteClient, ConversationData,
-    IDSNGMIdentity, IMClient, LoginClientInfo, LoginDelegate, LoginState, Message, MessageInst,
-    MessagePart, MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage,
-    ReactMessageType, Reaction, VerifyBody,
+    authenticate_apple, request_update_account, APSConnection, APSState, ArcAnisetteClient,
+    ConversationData, IDSNGMIdentity, IMClient, LoginClientInfo, LoginDelegate, LoginState,
+    Message, MessageInst, MessagePart, MessageType, NormalMessage, OSConfig, PersistAccountData,
+    ReactMessage, ReactMessageType, Reaction, VerifyBody,
 };
 
 use crate::config::SidecarConfig;
 use crate::os_config::MacBotConfig;
 
 // ------------------------------------------------------------------ data types
+
+/// Attachments at or below this raw size get their bytes inlined as base64
+/// (images and audio only — see `attachment_wants_data`); larger ones are
+/// metadata-only so a giant photo can't bloat the webhook payload.
+const MAX_ATTACHMENT_DATA_BYTES: usize = 25 * 1024 * 1024;
+
+/// Whether an attachment's bytes are worth inlining into the webhook payload:
+/// images and audio are typically small and agent-actionable (a multimodal
+/// agent can see / transcribe them); video and other files stay metadata-only.
+fn attachment_wants_data(mime: &str) -> bool {
+    mime.starts_with("image/") || mime.starts_with("audio/")
+}
+
+/// One attachment on an inbound message (image, video, audio, file). Metadata
+/// is always present; `data_base64` carries the raw bytes (base64-encoded) for
+/// image/audio attachments under `MAX_ATTACHMENT_DATA_BYTES`, so an agent can
+/// actually see / process the picture rather than just learning it existed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    /// MIME type as reported by the sender's client (e.g. "image/jpeg").
+    pub mime: String,
+    /// Apple UTI type identifier (e.g. "public.jpeg").
+    pub uti: String,
+    /// File name, when the sender's client provided one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Size in bytes.
+    pub size: usize,
+    /// Base64-encoded raw bytes — only for image/audio attachments small
+    /// enough to inline; None otherwise (metadata-only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
+/// A tapback reaction as an inbound event: someone reacted to a message
+/// instead of writing one. Delivered to the agent like any other message, so
+/// it can choose to react / reply / stay silent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReactionInfo {
+    /// Canonical reaction name: one of love / like / dislike / laugh /
+    /// emphasize / question (the agent's own reaction vocabulary), or the raw
+    /// emoji for emoji tapbacks.
+    pub reaction: String,
+    /// False when the sender *removed* an existing reaction (un-tapback).
+    pub added: bool,
+    /// guid of the message that was reacted to.
+    pub target_guid: String,
+    /// Text of the reacted-to message, as reported by Apple (absent for
+    /// attachment-only targets).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_text: Option<String>,
+}
 
 /// One recent message in a chat's history — the conversation context the pump
 /// attaches to each inbound message when `context.enabled` (see `agent.rs` for
@@ -69,6 +121,14 @@ pub struct HistoryMessage {
     /// True when the bot itself sent this message (an echo of its own send).
     #[serde(default)]
     pub is_from_me: bool,
+    /// Attachments on this message — metadata only (base64 data stripped) so a
+    /// day of pictures can't bloat the context window; the triggering message
+    /// carries the full data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
+    /// Set when the history entry is a tapback reaction rather than a message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<ReactionInfo>,
 }
 
 /// An inbound iMessage, shaped for the agent webhook payload (see `agent.rs`).
@@ -104,6 +164,16 @@ pub struct InboundMessage {
     /// device registers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<u64>,
+    /// Attachments on this message (images, video, audio, files) — empty for
+    /// plain-text messages. Image/audio attachments carry their bytes as
+    /// `data_base64` (see [`AttachmentInfo`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentInfo>,
+    /// Set when this inbound is a tapback reaction (someone reacting to a
+    /// message) rather than a text message; `reply_guid` then carries the
+    /// reacted-to message's guid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<ReactionInfo>,
     /// Whether the sender is one of the bot's owner addresses (set by the
     /// forwarder before webhook delivery, so the agent can weigh whose
     /// instructions to trust).
@@ -1379,14 +1449,17 @@ impl ImessageTransport {
         let ctx_max = self.cfg.context.max_messages;
         tokio::spawn(async move {
             let mut history: HashMap<i64, VecDeque<HistoryMessage>> = HashMap::new();
-            // Every push frame goes into IMClient::handle; only real messages
-            // (Message::Message) become InboundMessages (see to_inbound).
+            // Every push frame goes into IMClient::handle; real messages
+            // (Message::Message) and tapback reactions (Message::React) become
+            // InboundMessages (see to_inbound).
             let mut push = conn.subscribe().await;
             loop {
                 match push.recv().await {
                     Ok(aps_msg) => {
                         if let Ok(Some(inst)) = client.handle(aps_msg).await {
-                            if let Some(mut inbound) = to_inbound(&inst, &registry, &my_handles) {
+                            if let Some(mut inbound) =
+                                to_inbound(&inst, &registry, &my_handles, &conn).await
+                            {
                                 if ctx_enabled {
                                     let now_ms = std::time::SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
@@ -1527,6 +1600,18 @@ fn push_history(
                 guid: guid.clone(),
                 timestamp: m.timestamp,
                 is_from_me: m.is_from_me,
+                // Context entries keep attachment *metadata* (base64 data
+                // stripped) so a day of pictures can't bloat the window; the
+                // triggering message carries the full data.
+                attachments: m
+                    .attachments
+                    .iter()
+                    .map(|a| AttachmentInfo {
+                        data_base64: None,
+                        ..a.clone()
+                    })
+                    .collect(),
+                reaction: m.reaction.clone(),
             });
         }
     }
@@ -1543,23 +1628,42 @@ fn push_history(
 }
 
 /// Convert a rustpush `MessageInst` into an `InboundMessage`. Returns `None` for
-/// non-message events (typing, delivered/read receipts, errors).
-fn to_inbound(
+/// non-message events (typing, delivered/read receipts, errors). Text messages
+/// arrive as `Message::Message(NormalMessage)` (with their attachments extracted
+/// and image/audio bytes inlined); tapback reactions arrive as
+/// `Message::React(ReactMessage)` and become reaction events.
+async fn to_inbound(
     inst: &MessageInst,
     registry: &Arc<Mutex<ChatRegistry>>,
     my_handles: &[String],
+    conn: &APSConnection,
 ) -> Option<InboundMessage> {
-    // Text messages arrive as Message::Message(NormalMessage); receipts/typing/
-    // errors are skipped.
-    let (text, participants, cv_name, reply_guid) = match &inst.message {
+    let (text, reaction, attachments, participants, cv_name, reply_guid) = match &inst.message {
         Message::Message(nm) => {
             let text = normal_message_text(nm);
+            let attachments = extract_attachments(nm, conn).await;
             let conv = inst.conversation.as_ref()?;
             (
                 text,
+                None,
+                attachments,
                 conv.participants.clone(),
                 conv.cv_name.clone(),
                 nm.reply_guid.clone(),
+            )
+        }
+        Message::React(rm) => {
+            let conv = inst.conversation.as_ref()?;
+            // A reaction's "reply target" is the message it reacted to — the
+            // gate's inline-reply rule then engages when someone taps back on
+            // one of the bot's own messages.
+            (
+                None,
+                Some(reaction_info(rm)),
+                Vec::new(),
+                conv.participants.clone(),
+                conv.cv_name.clone(),
+                Some(rm.to_uuid.clone()),
             )
         }
         _ => return None, // skip typing / receipts / errors
@@ -1595,6 +1699,8 @@ fn to_inbound(
         // the engagement gate skip the registration backlog. 0 means
         // "unknown" (e.g. synthetic events), so treat it as absent.
         timestamp: (inst.sent_timestamp > 0).then_some(inst.sent_timestamp),
+        attachments,
+        reaction,
         // Owner context is filled in by the forwarder (main.rs) once the
         // access policy is resolved; the transport doesn't know it yet.
         is_owner: false,
@@ -1614,13 +1720,100 @@ fn normal_message_text(nm: &NormalMessage) -> Option<String> {
         .iter()
         .filter_map(|indexed| match &indexed.part {
             MessagePart::Text(t, _format) => Some(t.clone()),
-            _ => None, // attachments etc. — we forward text only
+            _ => None, // attachments etc. — carried separately as AttachmentInfo
         })
         .collect();
     if texts.is_empty() {
         None
     } else {
         Some(texts.join(""))
+    }
+}
+
+/// Extract the attachment metadata of a `NormalMessage`'s parts, in message
+/// order. Image/audio attachments small enough to inline (`attachment_wants_
+/// data`) also get their raw bytes base64-encoded into `data_base64` — MMCS
+/// attachments are downloaded here so the agent receives the actual picture;
+/// a failed download degrades gracefully to metadata-only.
+async fn extract_attachments(nm: &NormalMessage, conn: &APSConnection) -> Vec<AttachmentInfo> {
+    let mut out = Vec::new();
+    for indexed in &nm.parts.0 {
+        let a = match &indexed.part {
+            MessagePart::Attachment(a) => a,
+            _ => continue,
+        };
+        let mut info = AttachmentInfo {
+            mime: a.mime.clone(),
+            uti: a.uti_type.clone(),
+            name: (!a.name.is_empty()).then(|| a.name.clone()),
+            size: a.get_size(),
+            data_base64: None,
+        };
+        if attachment_wants_data(&info.mime) && info.size <= MAX_ATTACHMENT_DATA_BYTES {
+            // `get_attachment` writes the bytes for both variants (inline data
+            // directly; the biggest MMCS file for hosted ones).
+            let mut bytes: Vec<u8> = Vec::new();
+            match a
+                .get_attachment(&conn.resource, &mut bytes, |done, total| {
+                    log::debug!("attachment download {done}/{total} bytes");
+                })
+                .await
+            {
+                Ok(()) => info.data_base64 = Some(base64_encode(&bytes)),
+                Err(e) => log::warn!("attachment download failed ({}): {e}", info.mime),
+            }
+        }
+        out.push(info);
+    }
+    out
+}
+
+/// Base64-encode attachment bytes for the webhook payload (standard alphabet,
+/// with padding — the same encoding `data:` URLs and OpenAI-style endpoints
+/// expect).
+fn base64_encode(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// Map a rustpush `ReactMessage` to the agent-facing `ReactionInfo`. The six
+/// canonical tapbacks keep the agent's own reaction vocabulary; emoji tapbacks
+/// pass the emoji through. `enable: false` means the reaction was *removed*
+/// (un-tapback), which the agent may still want to know about.
+fn reaction_info(rm: &ReactMessage) -> ReactionInfo {
+    let (reaction, added) = match &rm.reaction {
+        ReactMessageType::React { reaction, enable } => (
+            match reaction {
+                Reaction::Heart => "love",
+                Reaction::Like => "like",
+                Reaction::Dislike => "dislike",
+                Reaction::Laugh => "laugh",
+                Reaction::Emphasize => "emphasize",
+                Reaction::Question => "question",
+                Reaction::Emoji(e) => e.as_str(),
+                Reaction::Sticker { .. } => "sticker",
+            }
+            .to_string(),
+            *enable,
+        ),
+        // App-driven reactions (e.g. from a Messages extension): use the
+        // extension's text payload as the reaction name when it has one.
+        ReactMessageType::Extension { body, .. } => (
+            body.0
+                .iter()
+                .find_map(|i| match &i.part {
+                    MessagePart::Text(t, _) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "extension".to_string()),
+            true,
+        ),
+    };
+    ReactionInfo {
+        reaction,
+        added,
+        target_guid: rm.to_uuid.clone(),
+        target_text: (!rm.to_text.is_empty()).then(|| rm.to_text.clone()),
     }
 }
 
@@ -1828,6 +2021,8 @@ mod tests {
             is_from_me: false,
             reply_guid: None,
             timestamp: Some(now - age_s * 1000),
+            attachments: Vec::new(),
+            reaction: None,
             is_owner: false,
             owner_addresses: vec![],
             history: vec![],
@@ -1863,5 +2058,53 @@ mod tests {
             vec!["G7", "G8", "G9"],
             "cap must keep the newest messages"
         );
+    }
+
+    /// Tapback reactions map to the agent's reaction vocabulary; the reacted-
+    /// to message's guid/text ride along so the agent can target or quote it.
+    #[test]
+    fn reaction_info_maps_tapbacks_to_agent_vocabulary() {
+        let rm = |reaction: Reaction, enable: bool| ReactMessage {
+            to_uuid: "TARGET-GUID".into(),
+            to_part: None,
+            reaction: ReactMessageType::React { reaction, enable },
+            to_text: "the message".into(),
+            embedded_profile: None,
+        };
+        // The six canonical tapbacks keep their agent names.
+        for (reaction, name) in [
+            (Reaction::Heart, "love"),
+            (Reaction::Like, "like"),
+            (Reaction::Dislike, "dislike"),
+            (Reaction::Laugh, "laugh"),
+            (Reaction::Emphasize, "emphasize"),
+            (Reaction::Question, "question"),
+        ] {
+            let info = reaction_info(&rm(reaction, true));
+            assert_eq!(info.reaction, name);
+            assert!(info.added);
+            assert_eq!(info.target_guid, "TARGET-GUID");
+            assert_eq!(info.target_text.as_deref(), Some("the message"));
+        }
+        // Emoji tapbacks pass the emoji through.
+        let info = reaction_info(&rm(Reaction::Emoji("🔥".into()), true));
+        assert_eq!(info.reaction, "🔥");
+        // An un-tapback is still an event the agent may want to know about.
+        let info = reaction_info(&rm(Reaction::Heart, false));
+        assert!(!info.added, "enable=false means the reaction was removed");
+    }
+
+    /// Images and audio get their bytes inlined (base64) for the agent; video
+    /// and other files stay metadata-only so big attachments can't bloat the
+    /// webhook payload.
+    #[test]
+    fn attachment_data_rule_covers_images_and_audio_only() {
+        assert!(attachment_wants_data("image/jpeg"));
+        assert!(attachment_wants_data("image/heif"));
+        assert!(attachment_wants_data("audio/mp4"));
+        assert!(attachment_wants_data("audio/mpeg"));
+        assert!(!attachment_wants_data("video/quicktime"));
+        assert!(!attachment_wants_data("application/pdf"));
+        assert!(!attachment_wants_data(""));
     }
 }

@@ -4,13 +4,19 @@
 //! it does *not* answer every message. It wakes on:
 //!
 //!   1. a whole-word **wake word** ("cider, what time is it?"),
-//!   2. an **inline reply** to one of the bot's own messages,
+//!   2. an **inline reply** to one of the bot's own messages — including a
+//!      **tapback reaction** on one (a reaction carries the reacted-to
+//!      message's guid as its reply target),
 //!   3. any **1:1 DM** (the sender is already talking directly to it),
 //!
 //! and once woken in a chat, it stays engaged for a **sliding conversation
 //! window**: subsequent messages in that chat forward without needing the
 //! wake word again, so a conversation can continue naturally ("what about
 //! tomorrow?" needs no name). Every engaging message extends the window.
+//!
+//! Text, attachments (images/files), and reactions all count as message
+//! content — an image-only or reaction-only message engages like a written
+//! one would.
 //!
 //! Messages that don't engage are silently dropped — no webhook call, no
 //! reply — but the bot's device still acknowledges them (receipts, see
@@ -118,9 +124,11 @@ impl EngagementGate {
             }
         }
 
-        // A message with no text has nothing to wake on (and nothing to
-        // forward) unless the whole wake-word requirement is off.
+        // A message has *content* if it carries text, attachments, or is a
+        // tapback reaction — an image-only or reaction-only message still
+        // engages (a photo is a message; so is a ❤️ on one of the bot's).
         let has_text = m.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
+        let has_content = has_text || !m.attachments.is_empty() || m.reaction.is_some();
 
         // 1. Conversation window already open for this chat? Keep it open
         //    (sliding) and engage — no wake word needed.
@@ -133,16 +141,16 @@ impl EngagementGate {
 
         // 2. No wake-word requirement: everything engages (the old
         //    "fire on every message" behavior).
-        if !self.require_wake_word && has_text {
+        if !self.require_wake_word && has_content {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;
         }
 
-        // Without text there's nothing to wake on or reply to.
-        if !has_text {
+        // With neither text nor attachments nor a reaction there's nothing
+        // to wake on or reply to.
+        if !has_content {
             return Engagement::Skip;
         }
-        let text = m.text.as_deref().unwrap();
 
         // 3. 1:1 DMs engage without a wake word.
         if !m.is_group && self.dm_always_engages {
@@ -150,7 +158,9 @@ impl EngagementGate {
             return Engagement::Engage;
         }
 
-        // 4. Inline reply to one of the bot's own recent messages.
+        // 4. Inline reply to one of the bot's own recent messages. (A
+        //    reaction carries the reacted-to message's guid as its reply
+        //    target, so tapping back on one of the bot's messages engages.)
         if self.respond_to_replies {
             if let Some(rg) = &m.reply_guid {
                 let engaged = self
@@ -164,10 +174,13 @@ impl EngagementGate {
             }
         }
 
-        // 5. Wake word (whole-word, case-insensitive when configured).
-        if self.wake_patterns.iter().any(|re| re.is_match(text)) {
-            self.open_window(m.chat_id, now);
-            return Engagement::Engage;
+        // 5. Wake word (whole-word, case-insensitive when configured) — only
+        //    messages with text can carry one.
+        if let Some(text) = m.text.as_deref() {
+            if self.wake_patterns.iter().any(|re| re.is_match(text)) {
+                self.open_window(m.chat_id, now);
+                return Engagement::Engage;
+            }
         }
 
         Engagement::Skip
@@ -207,6 +220,8 @@ mod tests {
             is_from_me: false,
             reply_guid: None,
             timestamp: None,
+            attachments: Vec::new(),
+            reaction: None,
             is_owner: false,
             owner_addresses: Vec::new(),
             history: Vec::new(),
@@ -422,6 +437,84 @@ mod tests {
         assert_eq!(
             gate.decide_at(&msg(2, false, "hi"), Instant::now()),
             Engagement::Engage
+        );
+    }
+
+    /// Attachments and reactions count as message *content*: an image-only
+    /// message engages like a written one would (DM rule, or an open
+    /// window), and a tapback on one of the bot's messages engages via the
+    /// inline-reply rule (a reaction carries the reacted-to guid as its
+    /// reply target).
+    #[test]
+    fn attachments_and_reactions_count_as_content() {
+        let t0 = Instant::now();
+        // Image-only DM (no text): the DM rule still engages it.
+        let mut g = gate(&["cider"]);
+        let mut pic = msg(1, false, "");
+        pic.text = None;
+        pic.attachments = vec![crate::transport::AttachmentInfo {
+            mime: "image/jpeg".into(),
+            uti: "public.jpeg".into(),
+            name: Some("photo.jpg".into()),
+            size: 240_000,
+            data_base64: None,
+        }];
+        assert_eq!(
+            g.decide_at(&pic, t0),
+            Engagement::Engage,
+            "image-only DM must engage"
+        );
+
+        // Image-only *group* message with no window/target: nothing to wake
+        // on (no text for a wake word), so it stays quiet until the window
+        // opens or someone replies to the bot.
+        let mut g = gate(&["cider"]);
+        let mut pic = msg(2, true, "");
+        pic.text = None;
+        pic.attachments = vec![crate::transport::AttachmentInfo {
+            mime: "image/jpeg".into(),
+            uti: "public.jpeg".into(),
+            name: None,
+            size: 240_000,
+            data_base64: None,
+        }];
+        assert_eq!(
+            g.decide_at(&pic, t0),
+            Engagement::Skip,
+            "image-only group message must not wake the bot"
+        );
+        // ... but once the conversation window is open, it engages.
+        g.note_bot_send(2, "BOT-GUID", t0); // opens the window for chat 2
+        assert_eq!(
+            g.decide_at(&pic, t0),
+            Engagement::Engage,
+            "image-only message engages inside an open window"
+        );
+
+        // Reaction-only message (no text): engages when it targets one of
+        // the bot's own messages (reply-to rule), stays quiet otherwise.
+        let mut g = gate(&["cider"]);
+        let mut rx = msg(3, true, "");
+        rx.text = None;
+        rx.reaction = Some(crate::transport::ReactionInfo {
+            reaction: "love".into(),
+            added: true,
+            target_guid: "BOT-MSG".into(),
+            target_text: Some("bot's message".into()),
+        });
+        rx.reply_guid = Some("BOT-MSG".into()); // transport sets this for reactions
+        // Bot has not sent anything in this chat yet -> no engagement.
+        assert_eq!(
+            g.decide_at(&rx, t0),
+            Engagement::Skip,
+            "reaction to a non-bot message must not engage"
+        );
+        // Bot sends a message; the same reaction now targets it -> engage.
+        g.note_bot_send(3, "BOT-MSG", t0);
+        assert_eq!(
+            g.decide_at(&rx, t0),
+            Engagement::Engage,
+            "reaction to a bot message must engage"
         );
     }
 }

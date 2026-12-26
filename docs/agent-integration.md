@@ -21,13 +21,25 @@ bridge**.
   "guid": "8DF...",
   "is_owner": true,
   "owner_addresses": ["+14155551234"],
+  "reaction": null,
+  "attachments": [
+    {
+      "mime": "image/jpeg",
+      "uti": "public.jpeg",
+      "name": "photo.jpg",
+      "size": 245760,
+      "data_base64": "/9j/4AAQ..."
+    }
+  ],
   "context": [
     {
       "sender": "+14155551235",
       "text": "I'm hungry",
       "timestamp": 1735189000,
       "guid": "1AA...",
-      "is_from_me": false
+      "is_from_me": false,
+      "reaction": null,
+      "attachments": []
     }
   ]
 }
@@ -36,7 +48,27 @@ bridge**.
 `context` is the chat's recent messages (oldest first, unix-seconds timestamps),
 present when the `context:` config section is enabled — each entry carries its
 `guid` so the agent can react to or quote-reply to a *specific past message*.
-It's empty when the feature is off.
+It's empty when the feature is off. Context entries can also be attachment-only
+messages or tapback reactions (`reaction` set, `text` null); their attachment
+metadata is included but the base64 bytes ride only on the triggering message.
+
+### Reactions and attachments
+
+- **`reaction`** — set when the trigger is a *tapback* (someone reacting to a
+  message instead of writing one); `text` is then null. Fields: `reaction`
+  (one of `love`/`like`/`dislike`/`laugh`/`emphasize`/`question`, or the raw
+  emoji), `added` (false = the sender *removed* their reaction), `target_guid`
+  (the reacted-to message — the natural `target_guid` for a reply/react-back),
+  and `target_text` (the reacted-to message's text, when known). Reactions
+  engage the bot like any message: a tapback on one of the bot's messages (or
+  inside an open conversation window / DM) is forwarded, and the agent decides
+  whether to say something again or stay silent (`none`).
+- **`attachments`** — the message's images/video/audio/files (empty array for
+  plain text). Each carries `mime`, `uti`, `name` (when the sender's client
+  provided one), and `size` in bytes. Image and audio attachments (up to 25 MB
+  each) also carry `data_base64` — the raw bytes, base64-encoded — so a
+  multimodal agent can actually see/listen to the picture; larger or non-media
+  attachments are metadata-only.
 
 **Agent → bridge** (HTTP response):
 

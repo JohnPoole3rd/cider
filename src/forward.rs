@@ -273,17 +273,29 @@ fn flatten_actions(action: Option<AgentAction>) -> Vec<AgentAction> {
     }
 }
 
-/// Resolve a react/reply target: no `target_guid` (or the triggering
-/// message's own guid) targets the triggering message; any other guid is
-/// looked up in the message's recent-context history, so the action carries
-/// the *target's* text (for the quote preview / tapback summary). A guid that
-/// matches no history entry still targets that guid, falling back to the
-/// triggering message's text.
+/// Resolve a react/reply target: no `target_guid` (or a guid matching the
+/// default target) targets the triggering message — or, when the trigger is
+/// a tapback reaction, the message it reacted to (replying to / reacting back
+/// on the reaction event itself is rarely what the agent wants). Any other
+/// guid is looked up in the message's recent-context history, so the action
+/// carries the *target's* text (for the quote preview / tapback summary). A
+/// guid that matches no history entry still targets that guid, falling back
+/// to the triggering message's text.
 fn resolve_target(m: &InboundMessage, target_guid: Option<String>) -> (String, String) {
-    let trig = m.guid.clone().unwrap_or_default();
-    let fallback_text = m.text.clone().unwrap_or_default();
+    let default_target = m
+        .reaction
+        .as_ref()
+        .map(|r| r.target_guid.clone())
+        .or_else(|| m.guid.clone())
+        .unwrap_or_default();
+    let fallback_text = m
+        .reaction
+        .as_ref()
+        .and_then(|r| r.target_text.clone())
+        .or_else(|| m.text.clone())
+        .unwrap_or_default();
     match target_guid.filter(|g| !g.trim().is_empty()) {
-        Some(g) if !g.eq_ignore_ascii_case(&trig) => {
+        Some(g) if !g.eq_ignore_ascii_case(&default_target) => {
             let text = m
                 .history
                 .iter()
@@ -292,7 +304,7 @@ fn resolve_target(m: &InboundMessage, target_guid: Option<String>) -> (String, S
                 .unwrap_or_else(|| fallback_text.clone());
             (g, text)
         }
-        _ => (trig, fallback_text),
+        _ => (default_target, fallback_text),
     }
 }
 
@@ -533,6 +545,8 @@ mod tests {
             is_from_me: false,
             reply_guid: None,
             timestamp: None,
+            attachments: Vec::new(),
+            reaction: None,
             is_owner: false,
             owner_addresses: vec![],
             history: vec![],
@@ -690,6 +704,8 @@ mod tests {
                 guid: "HIST-1".into(),
                 timestamp: None,
                 is_from_me: false,
+                attachments: vec![],
+                reaction: None,
             },
             crate::transport::HistoryMessage {
                 sender: None,
@@ -697,6 +713,8 @@ mod tests {
                 guid: "HIST-2".into(),
                 timestamp: None,
                 is_from_me: true,
+                attachments: vec![],
+                reaction: None,
             },
         ];
 
@@ -729,6 +747,46 @@ mod tests {
         assert_eq!(
             resolve_target(&m, Some("  ".into())),
             ("guid-9-triggering message".into(), "triggering message".into())
+        );
+    }
+
+    /// A reaction trigger's default target is the message it reacted to (not
+    /// the reaction event itself), carrying the reacted-to message's text —
+    /// so "reply" / "react back" without an explicit target acts on the right
+    /// message.
+    #[test]
+    fn resolve_target_on_a_reaction_targets_the_reacted_message() {
+        let mut m = msg(9, "");
+        m.text = None;
+        m.reaction = Some(crate::transport::ReactionInfo {
+            reaction: "love".into(),
+            added: true,
+            target_guid: "REACTED-TO".into(),
+            target_text: Some("the reacted message".into()),
+        });
+        // No target -> the reacted-to message and its text.
+        assert_eq!(
+            resolve_target(&m, None),
+            ("REACTED-TO".into(), "the reacted message".into())
+        );
+        // The reacted-to guid explicitly -> same.
+        assert_eq!(
+            resolve_target(&m, Some("REACTED-TO".into())),
+            ("REACTED-TO".into(), "the reacted message".into())
+        );
+        // A history guid -> that message and its text.
+        m.history = vec![crate::transport::HistoryMessage {
+            sender: Some("alice@example.com".into()),
+            text: Some("earlier message".into()),
+            guid: "HIST-1".into(),
+            timestamp: None,
+            is_from_me: false,
+            attachments: vec![],
+            reaction: None,
+        }];
+        assert_eq!(
+            resolve_target(&m, Some("HIST-1".into())),
+            ("HIST-1".into(), "earlier message".into())
         );
     }
 

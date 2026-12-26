@@ -38,6 +38,29 @@ PROMPT_TEMPLATE = os.environ.get(
 )
 
 
+def describe(msg):
+    """What the sender did: wrote text, reacted with a tapback, or sent an
+    attachment (or some mix). Reactions carry `reaction` (text is null);
+    attachments carry `attachments` (image/audio ones include base64 bytes)."""
+    r = msg.get("reaction")
+    if r:
+        verb = "reacted" if r.get("added", True) else "removed a reaction"
+        target = (r.get("target_text") or "a message").strip()
+        return f'{verb} {r.get("reaction", "?")} to "{target}"'
+    text = (msg.get("text") or "").strip()
+    atts = msg.get("attachments") or []
+    names = ", ".join(
+        a.get("name") or a.get("mime") or "attachment" for a in atts
+    )
+    if text and atts:
+        return f"{text} [attachments: {names}]"
+    if text:
+        return text
+    if atts:
+        return f"sent attachment(s): {names}"
+    return "(no text)"
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
@@ -49,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         prompt = PROMPT_TEMPLATE.format(
             chat_name=msg.get("chat_name") or "group chat",
             sender=msg.get("from") or "someone",
-            text=(msg.get("text") or "").strip(),
+            text=describe(msg),
         )
 
         reply = ""

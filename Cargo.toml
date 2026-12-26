@@ -45,6 +45,9 @@ serde_yaml = "0.9"
 chrono = "0.4"
 # Whole-word wake-word matching in the engagement gate.
 regex = "1"
+# Base64-encode attachment bytes (images/audio) for the agent webhook payload.
+# Same major version rustpush uses, so the crate version unifies.
+base64 = "0.21"
 plist = "1.7"
 uuid = { version = "1", features = ["v4"] }
 log = "0.4"

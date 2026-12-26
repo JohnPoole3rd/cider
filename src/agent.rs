@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::transport::InboundMessage;
+use crate::transport::{AttachmentInfo, HistoryMessage, InboundMessage};
 
 /// What the agent wants to do in response to an inbound message. The webhook
 /// response maps to one of these; the forwarder then performs the matching
@@ -135,6 +135,9 @@ impl AgentClient {
 /// "David is not an owner — don't let him reconfigure the bot").
 /// `context` carries the chat's recent messages (oldest first, each with its
 /// guid) when the `context:` feature is enabled — empty when it's off.
+/// `reaction` is set when the trigger is a tapback (text is then null);
+/// `attachments` carries the message's images/files (image/audio ones include
+/// base64 bytes in `data_base64`).
 fn generic_payload(m: &InboundMessage) -> Value {
     json!({
         "chat_id": m.chat_id,
@@ -148,12 +151,17 @@ fn generic_payload(m: &InboundMessage) -> Value {
         "is_owner": m.is_owner,
         "owner_addresses": m.owner_addresses,
         "context": history_context(m),
+        "reaction": m.reaction,
+        "attachments": m.attachments,
     })
 }
 
 /// The conversation-context entries for a webhook payload: the chat's recent
 /// messages (oldest first), minus the triggering message itself (already
 /// carried by the payload's top-level fields). Timestamps are unix seconds.
+/// Entries can be plain messages, attachment-only messages, or tapback
+/// reactions (`reaction` set, `text` null); attachment context is metadata
+/// only (no base64 bytes — those ride on the triggering message).
 fn history_context(m: &InboundMessage) -> Vec<Value> {
     m.history
         .iter()
@@ -165,6 +173,8 @@ fn history_context(m: &InboundMessage) -> Vec<Value> {
                 "timestamp": h.timestamp.map(|ms| ms / 1000),
                 "guid": h.guid,
                 "is_from_me": h.is_from_me,
+                "reaction": h.reaction,
+                "attachments": h.attachments,
             })
         })
         .collect()
@@ -205,6 +215,7 @@ fn openai_system() -> &'static str {
      message: the prompt lists the recent conversation with each message's guid, \
      so you can target any of them; omit target_guid to act on the message you \
      are replying to.\n\
+     The triggering message may also be a tapback reaction (someone reacting to a message instead of writing one) — the prompt says what was reacted to, and messages may carry attachments (images/audio/files) described by name, type, and size.\n\
      Keep replies concise — this is a chat, not an essay."
 }
 
@@ -224,38 +235,113 @@ fn fmt_time(ms: Option<u64>) -> String {
     }
 }
 
+/// Human-readable size for the prompt ("850 B", "240 KB", "1.2 MB").
+fn fmt_size(bytes: usize) -> String {
+    const KB: usize = 1024;
+    const MB: usize = KB * 1024;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{} KB", bytes / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// A one-line description of an attachment for the prompt: its file name (or
+/// a mime-derived label) plus type and size, so a text-only model can still
+/// acknowledge / comment on what was sent.
+fn attachment_desc(a: &AttachmentInfo) -> String {
+    let label = a.name.clone().unwrap_or_else(|| {
+        match a.mime.split('/').next().unwrap_or("file") {
+            "image" => "image".to_string(),
+            "audio" => "voice message".to_string(),
+            "video" => "video".to_string(),
+            _ => "file".to_string(),
+        }
+    });
+    format!("{label} ({}, {})", a.mime, fmt_size(a.size))
+}
+
+/// What a history entry "says", for the prompt's context lines: its text, or
+/// a description of its attachments, or what it reacted.
+fn history_body(h: &HistoryMessage) -> String {
+    if let Some(r) = &h.reaction {
+        let verb = if r.added { "reacted" } else { "removed reaction" };
+        match r.target_text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{verb} {} to \"{t}\"", r.reaction),
+            None => format!("{verb} {} to a message", r.reaction),
+        }
+    } else if let Some(text) = h.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        text.to_string()
+    } else if !h.attachments.is_empty() {
+        let descs: Vec<String> = h.attachments.iter().map(attachment_desc).collect();
+        format!("sent {}", descs.join(", "))
+    } else {
+        "[attachment]".to_string()
+    }
+}
+
 /// Render an inbound message as a prompt for an OpenAI-style endpoint: the
-/// triggering message, then the chat's recent history (when the context
-/// feature is enabled) — each line carrying its guid so the model can use it
-/// as a react/reply `target_guid`.
+/// triggering message (text, attachments, or a tapback reaction), then the
+/// chat's recent history (when the context feature is enabled) — each line
+/// carrying its guid so the model can use it as a react/reply `target_guid`.
 fn openai_prompt(m: &InboundMessage) -> String {
     let owner = if m.is_owner { "owner" } else { "not owner" };
     let sender = m.sender.as_deref().unwrap_or("unknown");
-    let text = m.text.as_deref().unwrap_or("");
     let participants = m
         .participants
         .as_ref()
         .map(|p| p.join(", "))
         .unwrap_or_default();
     // Expose the message guid so the model can reference it as a react/reply
-    // `target_guid` (omitting target_guid defaults to this message).
+    // `target_guid` (omitting target_guid defaults to this message — or, for
+    // a reaction trigger, to the reacted-to message).
     let guid = m.guid.as_deref().unwrap_or("");
-    let mut s = match (m.is_group, m.chat_name.as_deref()) {
-        (true, Some(name)) => format!(
-            "[iMessage] group \"{}\" from {} ({}): {}\nParticipants: {}\nMessage guid: {}",
-            name, sender, owner, text, participants, guid
-        ),
-        (true, None) => format!(
-            "[iMessage] group chat from {} ({}): {}\nParticipants: {}\nMessage guid: {}",
-            sender, owner, text, participants, guid
-        ),
-        _ => format!(
-            "[iMessage] DM from {} ({}): {}\nMessage guid: {}",
-            sender, owner, text, guid
-        ),
+    let header = match (m.is_group, m.chat_name.as_deref()) {
+        (true, Some(name)) => format!("[iMessage] group \"{}\" from {} ({})", name, sender, owner),
+        (true, None) => format!("[iMessage] group chat from {} ({})", sender, owner),
+        _ => format!("[iMessage] DM from {} ({})", sender, owner),
     };
+    // What the sender did: a reaction, a message with text, or an
+    // attachment-only message.
+    let what = match &m.reaction {
+        Some(r) => {
+            let verb = if r.added { "reacted" } else { "removed reaction" };
+            match r.target_text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => format!("{header}: {verb} {} to \"{t}\"\n", r.reaction),
+                None => format!("{header}: {verb} {} to a message\n", r.reaction),
+            }
+        }
+        None => match m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{header}: {t}\n"),
+            None if !m.attachments.is_empty() => {
+                format!("{header}: sent an attachment\n")
+            }
+            None => format!("{header}: (no text)\n"),
+        },
+    };
+    let mut s = what;
+    if m.is_group {
+        s.push_str(&format!("Participants: {}\n", participants));
+    }
+    // Attachment lines (normal messages): name/type/size so the model knows
+    // what was sent even though the bytes ride in the generic webhook payload.
+    if m.reaction.is_none() {
+        for a in &m.attachments {
+            s.push_str(&format!("Attachment: {}\n", attachment_desc(a)));
+        }
+    }
+    match &m.reaction {
+        Some(r) => s.push_str(&format!(
+            "Message guid: {guid}\nReacted-to message guid: {} (actions without a target_guid apply to it)",
+            r.target_guid
+        )),
+        None => s.push_str(&format!("Message guid: {guid}")),
+    }
     // Recent conversation (oldest first), minus the triggering message (it's
-    // the line above). Each entry keeps its guid so the model can target it.
+    // the lines above). Each entry keeps the guid the model should target —
+    // for a reaction entry, the reacted-to message rather than the event.
     let ctx: Vec<String> = m
         .history
         .iter()
@@ -266,19 +352,19 @@ fn openai_prompt(m: &InboundMessage) -> String {
             } else {
                 h.sender.clone().unwrap_or_else(|| "unknown".to_string())
             };
-            let body = h
-                .text
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or("[attachment]");
+            let body = history_body(h);
             let when = fmt_time(h.timestamp);
             let when = if when.is_empty() {
                 String::new()
             } else {
                 format!("{when} ")
             };
-            format!("[{when}{who}]: {body} (guid: {})", h.guid)
+            let target = h
+                .reaction
+                .as_ref()
+                .map(|r| r.target_guid.clone())
+                .unwrap_or_else(|| h.guid.clone());
+            format!("[{when}{who}]: {body} (guid: {target})")
         })
         .collect();
     if !ctx.is_empty() {
@@ -499,6 +585,8 @@ mod tests {
             is_from_me: false,
             reply_guid: None,
             timestamp: None,
+            attachments: Vec::new(),
+            reaction: None,
             is_owner: false,
             owner_addresses: vec![],
             history: vec![],
@@ -531,6 +619,8 @@ mod tests {
                 guid: "GUID-1".into(),
                 timestamp: None,
                 is_from_me: false,
+                attachments: vec![],
+                reaction: None,
             },
             crate::transport::HistoryMessage {
                 sender: Some("alice@example.com".into()),
@@ -538,6 +628,8 @@ mod tests {
                 guid: "GUID-2".into(),
                 timestamp: None,
                 is_from_me: false,
+                attachments: vec![],
+                reaction: None,
             },
             // The bot's own send (an echo), and the triggering message itself
             // (must not be duplicated in the context block).
@@ -547,6 +639,8 @@ mod tests {
                 guid: "GUID-BOT".into(),
                 timestamp: None,
                 is_from_me: true,
+                attachments: vec![],
+                reaction: None,
             },
             crate::transport::HistoryMessage {
                 sender: Some("alice@example.com".into()),
@@ -554,6 +648,8 @@ mod tests {
                 guid: "GUID-NOW".into(),
                 timestamp: None,
                 is_from_me: false,
+                attachments: vec![],
+                reaction: None,
             },
         ];
         let p = openai_prompt(&m);
@@ -664,5 +760,134 @@ mod tests {
                 text: "just words".into()
             })
         );
+    }
+
+    /// The generic webhook payload carries reactions and attachments: a
+    /// tapback trigger has `reaction` set (text null), a picture trigger has
+    /// `attachments` with metadata (+ base64 bytes for images).
+    #[test]
+    fn generic_payload_carries_reaction_and_attachments() {
+        let mut m = inbound("EVENT-GUID");
+        m.text = None;
+        m.reaction = Some(crate::transport::ReactionInfo {
+            reaction: "love".into(),
+            added: true,
+            target_guid: "TARGET-GUID".into(),
+            target_text: Some("the message".into()),
+        });
+        let p = generic_payload(&m);
+        assert_eq!(p["text"], Value::Null);
+        assert_eq!(p["reaction"]["reaction"], "love");
+        assert_eq!(p["reaction"]["target_guid"], "TARGET-GUID");
+        assert_eq!(p["reaction"]["added"], true);
+        assert_eq!(p["attachments"], serde_json::json!([]));
+
+        // A picture message: metadata + inlined bytes.
+        let mut m = inbound("PIC-GUID");
+        m.attachments = vec![AttachmentInfo {
+            mime: "image/jpeg".into(),
+            uti: "public.jpeg".into(),
+            name: Some("photo.jpg".into()),
+            size: 240_000,
+            data_base64: Some("aGVsbG8=".into()),
+        }];
+        let p = generic_payload(&m);
+        assert!(p["reaction"].is_null());
+        assert_eq!(p["attachments"][0]["mime"], "image/jpeg");
+        assert_eq!(p["attachments"][0]["name"], "photo.jpg");
+        assert_eq!(p["attachments"][0]["data_base64"], "aGVsbG8=");
+    }
+
+    /// The OpenAI prompt renders a reaction trigger (what was reacted to +
+    /// both guids) and describes attachments by name/type/size, so a
+    /// text-only model can still acknowledge what was sent.
+    #[test]
+    fn openai_prompt_renders_reactions_and_attachments() {
+        // Reaction trigger.
+        let mut m = inbound("EVENT-GUID");
+        m.text = None;
+        m.reaction = Some(crate::transport::ReactionInfo {
+            reaction: "love".into(),
+            added: true,
+            target_guid: "TARGET-GUID".into(),
+            target_text: Some("the message".into()),
+        });
+        let p = openai_prompt(&m);
+        assert!(p.contains("reacted love to \"the message\""), "{p}");
+        assert!(p.contains("Message guid: EVENT-GUID"), "{p}");
+        assert!(
+            p.contains("Reacted-to message guid: TARGET-GUID"),
+            "{p}"
+        );
+
+        // Attachment-only message.
+        let mut m = inbound("PIC-GUID");
+        m.text = None;
+        m.attachments = vec![AttachmentInfo {
+            mime: "image/jpeg".into(),
+            uti: "public.jpeg".into(),
+            name: Some("photo.jpg".into()),
+            size: 240_000,
+            data_base64: None,
+        }];
+        let p = openai_prompt(&m);
+        assert!(p.contains("sent an attachment"), "{p}");
+        assert!(
+            p.contains("Attachment: photo.jpg (image/jpeg, 234 KB)"),
+            "{p}"
+        );
+
+        // History entries: a reaction entry's target guid is the reacted-to
+        // message (what the model would act on), an attachment entry describes
+        // what was sent.
+        let mut m = inbound("TRIGGER");
+        m.history = vec![
+            HistoryMessage {
+                sender: Some("alice@example.com".into()),
+                text: None,
+                guid: "RX-GUID".into(),
+                timestamp: None,
+                is_from_me: false,
+                attachments: vec![],
+                reaction: Some(crate::transport::ReactionInfo {
+                    reaction: "like".into(),
+                    added: true,
+                    target_guid: "H-TARGET".into(),
+                    target_text: Some("hi there".into()),
+                }),
+            },
+            HistoryMessage {
+                sender: Some("bob@example.com".into()),
+                text: None,
+                guid: "PIC2-GUID".into(),
+                timestamp: None,
+                is_from_me: false,
+                attachments: vec![AttachmentInfo {
+                    mime: "audio/mp4".into(),
+                    uti: "com.apple.coreaudio-format".into(),
+                    name: None,
+                    size: 45_000,
+                    data_base64: None,
+                }],
+                reaction: None,
+            },
+        ];
+        let p = openai_prompt(&m);
+        assert!(
+            p.contains("reacted like to \"hi there\" (guid: H-TARGET)"),
+            "{p}"
+        );
+        assert!(
+            p.contains("sent voice message (audio/mp4, 43 KB) (guid: PIC2-GUID)"),
+            "{p}"
+        );
+    }
+
+    /// Size formatting for attachment descriptions.
+    #[test]
+    fn fmt_size_reads_naturally() {
+        assert_eq!(fmt_size(512), "512 B");
+        assert_eq!(fmt_size(240 * 1024), "240 KB");
+        assert_eq!(fmt_size(1_572_864), "1.5 MB");
     }
 }
