@@ -21,7 +21,11 @@ pub struct SidecarConfig {
     pub hw_identity: PathBuf,
     /// Where tokens / IDS identity / activation state are persisted between runs.
     pub state_dir: PathBuf,
-    /// Display name Apple shows for this device (Messages "this device").
+    /// The device's hostname / display name — what Apple shows for this device
+    /// in the account's device list (Messages "this device", appleid.apple.com).
+    /// Sent as `device-name` in the IDS registration and `MachineName` in the
+    /// private-device-data. Defaults to `cider` so the bot is unmistakable
+    /// among the account's devices; override with `CIDER_DEVICE_NAME`.
     pub device_name: String,
 
     // -- agent webhook --------------------------------------------------------
