@@ -53,12 +53,15 @@ pub trait ReplySink: Send + Sync {
     /// gate's conversation window open and enables inline-reply-to-bot
     /// detection on the next inbound message.
     fn note_bot_send(&self, chat_id: i64, guid: &str, when: Instant);
-    /// Send a quoted / inline reply to `target_guid`.
+    /// Send a quoted / inline reply to `target_guid`. `target_text` is the
+    /// quoted message's text — its length goes into the quote's wire format
+    /// so Apple's clients render the quote preview.
     async fn send_quoted_reply(
         &self,
         chat_id: i64,
         text: String,
         target_guid: &str,
+        target_text: &str,
     ) -> Result<String>;
     /// Tapback-react to `target_guid` with `reaction` (one of the canonical
     /// six, or an emoji). `target_text` is the reacted-to message's text, for
@@ -138,63 +141,79 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                     );
 
                     // Typing indicator on while we wait on the agent, then
-                    // perform whichever action the agent chose.
+                    // perform whichever action(s) the agent chose — several
+                    // in one turn run in order (e.g. react AND reply).
                     let action = with_typing(&*sink, m.chat_id, agent.action(&m)).await;
 
-                    match action {
-                        Some(AgentAction::Send { text }) => {
-                            match sink.send_reply(m.chat_id, text).await {
-                                Ok(guid) => {
-                                    log::info!("replied to {}", chat);
-                                    sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                    for action in flatten_actions(action) {
+                        match action {
+                            AgentAction::Send { text } => {
+                                match sink.send_reply(m.chat_id, text).await {
+                                    Ok(guid) => {
+                                        log::info!("replied to {}", chat);
+                                        sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                    }
+                                    Err(e) => log::error!("send failed: {e:#}"),
                                 }
-                                Err(e) => log::error!("send failed: {e:#}"),
                             }
-                        }
-                        Some(AgentAction::Reply {
-                            text,
-                            target_guid,
-                        }) => {
-                            // Default the quote target to the triggering message.
-                            let target =
-                                target_guid.or_else(|| m.guid.clone()).unwrap_or_default();
-                            match sink.send_quoted_reply(m.chat_id, text, &target).await {
-                                Ok(guid) => {
-                                    log::info!("quoted reply to {}", chat);
-                                    sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                            AgentAction::Reply {
+                                text,
+                                target_guid,
+                            } => {
+                                // Default the quote target to the triggering
+                                // message; an explicit target is looked up in
+                                // the message's recent-context history so the
+                                // quote carries the right target text.
+                                let (target, target_text) =
+                                    resolve_target(&m, target_guid);
+                                match sink
+                                    .send_quoted_reply(m.chat_id, text, &target, &target_text)
+                                    .await
+                                {
+                                    Ok(guid) => {
+                                        log::info!("quoted reply to {}", chat);
+                                        sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                    }
+                                    Err(e) => log::error!("quoted reply failed: {e:#}"),
                                 }
-                                Err(e) => log::error!("quoted reply failed: {e:#}"),
                             }
-                        }
-                        Some(AgentAction::React {
-                            reaction,
-                            target_guid,
-                        }) => {
-                            // Default the reaction target to the triggering
-                            // message; a reaction isn't a "message", so it does
-                            // not open the conversation window.
-                            let target =
-                                target_guid.or_else(|| m.guid.clone()).unwrap_or_default();
-                            let target_text = m.text.clone().unwrap_or_default();
-                            if let Err(e) =
-                                sink.react(m.chat_id, &target, &reaction, &target_text).await
-                            {
-                                log::error!("reaction failed: {e:#}");
-                            }
-                        }
-                        Some(AgentAction::Poll { question, options }) => {
-                            match sink.create_poll(m.chat_id, &question, &options).await {
-                                Ok(guid) => {
-                                    log::info!("poll created in {}", chat);
-                                    sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                            AgentAction::React {
+                                reaction,
+                                target_guid,
+                            } => {
+                                // Default the reaction target to the triggering
+                                // message; a reaction isn't a "message", so it
+                                // does not open the conversation window.
+                                let (target, target_text) =
+                                    resolve_target(&m, target_guid);
+                                if let Err(e) =
+                                    sink.react(m.chat_id, &target, &reaction, &target_text).await
+                                {
+                                    log::error!("reaction failed: {e:#}");
                                 }
-                                Err(e) => log::error!("poll failed: {e:#}"),
                             }
-                        }
-                        // AgentAction::None / None: the agent chose silence (or
-                        // didn't reply). Receipts still went out from the pump.
-                        Some(AgentAction::None) | None => {
-                            log::debug!("agent silent in [{}]", chat);
+                            AgentAction::Poll { question, options } => {
+                                match sink.create_poll(m.chat_id, &question, &options).await {
+                                    Ok(guid) => {
+                                        log::info!("poll created in {}", chat);
+                                        sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                    }
+                                    Err(e) => log::error!("poll failed: {e:#}"),
+                                }
+                            }
+                            // The agent chose silence (or didn't reply).
+                            // Receipts still went out from the pump.
+                            AgentAction::None => {
+                                log::debug!("agent silent in [{}]", chat);
+                            }
+                            // flatten_actions already removed nested Multis.
+                            AgentAction::Multi(actions) => {
+                                log::debug!(
+                                    "nested multi-action ({} actions) in [{}]",
+                                    actions.len(),
+                                    chat
+                                );
+                            }
                         }
                     }
 
@@ -237,6 +256,46 @@ async fn with_typing<S: ReplySink + ?Sized>(
 
 // ------------------------------------------------------------------ real impls
 
+/// Flatten the agent's chosen action(s) into the ordered list to perform:
+/// `None` (no reply) → empty, a single action → one element, a `Multi` → its
+/// items (nested `Multi`s flattened recursively, defensively).
+fn flatten_actions(action: Option<AgentAction>) -> Vec<AgentAction> {
+    match action {
+        None => Vec::new(),
+        Some(AgentAction::Multi(actions)) => actions
+            .into_iter()
+            .flat_map(|a| match a {
+                AgentAction::Multi(inner) => flatten_actions(Some(AgentAction::Multi(inner))),
+                other => vec![other],
+            })
+            .collect(),
+        Some(a) => vec![a],
+    }
+}
+
+/// Resolve a react/reply target: no `target_guid` (or the triggering
+/// message's own guid) targets the triggering message; any other guid is
+/// looked up in the message's recent-context history, so the action carries
+/// the *target's* text (for the quote preview / tapback summary). A guid that
+/// matches no history entry still targets that guid, falling back to the
+/// triggering message's text.
+fn resolve_target(m: &InboundMessage, target_guid: Option<String>) -> (String, String) {
+    let trig = m.guid.clone().unwrap_or_default();
+    let fallback_text = m.text.clone().unwrap_or_default();
+    match target_guid.filter(|g| !g.trim().is_empty()) {
+        Some(g) if !g.eq_ignore_ascii_case(&trig) => {
+            let text = m
+                .history
+                .iter()
+                .find(|h| h.guid.eq_ignore_ascii_case(&g))
+                .and_then(|h| h.text.clone())
+                .unwrap_or_else(|| fallback_text.clone());
+            (g, text)
+        }
+        _ => (trig, fallback_text),
+    }
+}
+
 /// The production [`Agent`]: the webhook client, unchanged.
 #[async_trait]
 impl Agent for AgentClient {
@@ -273,8 +332,11 @@ impl ReplySink for TransportSink {
         chat_id: i64,
         text: String,
         target_guid: &str,
+        target_text: &str,
     ) -> Result<String> {
-        self.transport.send_quoted_reply(chat_id, text, target_guid).await
+        self.transport
+            .send_quoted_reply(chat_id, text, target_guid, target_text)
+            .await
     }
 
     async fn react(
@@ -333,7 +395,7 @@ mod tests {
     }
 
     /// Mock agent that returns a different action per message, so each dispatch
-    /// path (send / none / react / reply / poll) can be asserted.
+    /// path (send / none / react / reply / poll / multi) can be asserted.
     struct ActionAgent;
 
     #[async_trait]
@@ -356,6 +418,19 @@ mod tests {
                     question: "Q?".into(),
                     options: vec!["a".into(), "b".into()],
                 },
+                "multi" => AgentAction::Multi(vec![
+                    AgentAction::React {
+                        reaction: "like".into(),
+                        target_guid: None,
+                    },
+                    AgentAction::Send {
+                        text: "and a message".into(),
+                    },
+                    AgentAction::Poll {
+                        question: "P?".into(),
+                        options: vec!["x".into()],
+                    },
+                ]),
                 _ => AgentAction::Send {
                     text: m.text.clone().unwrap_or_default(),
                 },
@@ -368,8 +443,8 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum SinkEvent {
         Send(i64, String),
-        QuotedReply(i64, String, String),
-        React(i64, String, String),
+        QuotedReply(i64, String, String, String),
+        React(i64, String, String, String),
         Poll(i64, String, Vec<String>),
         TypingStart(i64),
         TypingStop(i64),
@@ -394,11 +469,15 @@ mod tests {
             chat_id: i64,
             text: String,
             target_guid: &str,
+            target_text: &str,
         ) -> Result<String> {
             let guid = format!("guid-quoted-{}-{}", chat_id, text.len());
-            let _ = self
-                .tx
-                .send(SinkEvent::QuotedReply(chat_id, text, target_guid.to_string()));
+            let _ = self.tx.send(SinkEvent::QuotedReply(
+                chat_id,
+                text,
+                target_guid.to_string(),
+                target_text.to_string(),
+            ));
             Ok(guid)
         }
 
@@ -407,11 +486,14 @@ mod tests {
             chat_id: i64,
             target_guid: &str,
             reaction: &str,
-            _target_text: &str,
+            target_text: &str,
         ) -> Result<()> {
-            let _ = self
-                .tx
-                .send(SinkEvent::React(chat_id, reaction.to_string(), target_guid.to_string()));
+            let _ = self.tx.send(SinkEvent::React(
+                chat_id,
+                reaction.to_string(),
+                target_guid.to_string(),
+                target_text.to_string(),
+            ));
             Ok(())
         }
 
@@ -453,6 +535,7 @@ mod tests {
             timestamp: None,
             is_owner: false,
             owner_addresses: vec![],
+            history: vec![],
         }
     }
 
@@ -564,11 +647,88 @@ mod tests {
             got,
             vec![
                 SinkEvent::Send(7, "hello".into()),
-                SinkEvent::React(7, "love".into(), "guid-7-react".into()),
-                SinkEvent::QuotedReply(7, "quoted".into(), "guid-7-quote".into()),
+                SinkEvent::React(7, "love".into(), "guid-7-react".into(), "react".into()),
+                SinkEvent::QuotedReply(7, "quoted".into(), "guid-7-quote".into(), "quote".into()),
                 SinkEvent::Poll(7, "Q?".into(), vec!["a".into(), "b".into()]),
             ],
             "each action must map to its sink method, targeting the triggering message"
+        );
+    }
+
+    /// A Multi action performs every sub-action, in order, in one turn (the
+    /// typing indicator still brackets the whole thing): react + send + poll.
+    #[tokio::test]
+    async fn multi_action_performs_every_sub_action_in_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut fwd = Forwarder::new(Arc::new(ActionAgent), Arc::new(RecordingSink { tx }));
+
+        fwd.dispatch(msg(8, "multi"));
+
+        let got = drain(&mut rx, 3).await;
+        assert_eq!(
+            got,
+            vec![
+                SinkEvent::React(8, "like".into(), "guid-8-multi".into(), "multi".into()),
+                SinkEvent::Send(8, "and a message".into()),
+                SinkEvent::Poll(8, "P?".into(), vec!["x".into()]),
+            ],
+            "a Multi action must perform each sub-action in order, defaulting targets to the triggering message"
+        );
+    }
+
+    /// A react/reply that names a *different* message (via target_guid, from
+    /// the conversation context) targets that message and carries its text —
+    /// while an unknown guid still targets itself, falling back to the
+    /// triggering message's text.
+    #[test]
+    fn resolve_target_picks_the_named_message_and_its_text() {
+        let mut m = msg(9, "triggering message");
+        m.history = vec![
+            crate::transport::HistoryMessage {
+                sender: Some("alice@example.com".into()),
+                text: Some("earlier message".into()),
+                guid: "HIST-1".into(),
+                timestamp: None,
+                is_from_me: false,
+            },
+            crate::transport::HistoryMessage {
+                sender: None,
+                text: None,
+                guid: "HIST-2".into(),
+                timestamp: None,
+                is_from_me: true,
+            },
+        ];
+
+        // No target -> the triggering message and its text.
+        assert_eq!(
+            resolve_target(&m, None),
+            ("guid-9-triggering message".into(), "triggering message".into())
+        );
+        // The triggering message's own guid -> same.
+        assert_eq!(
+            resolve_target(&m, Some("guid-9-triggering message".into())),
+            ("guid-9-triggering message".into(), "triggering message".into())
+        );
+        // A history guid -> that message and its text.
+        assert_eq!(
+            resolve_target(&m, Some("HIST-1".into())),
+            ("HIST-1".into(), "earlier message".into())
+        );
+        // A history entry with no text -> falls back to the triggering text.
+        assert_eq!(
+            resolve_target(&m, Some("HIST-2".into())),
+            ("HIST-2".into(), "triggering message".into())
+        );
+        // An unknown guid -> targets it, with the triggering text as fallback.
+        assert_eq!(
+            resolve_target(&m, Some("MADE-UP".into())),
+            ("MADE-UP".into(), "triggering message".into())
+        );
+        // An empty/whitespace target -> the triggering message.
+        assert_eq!(
+            resolve_target(&m, Some("  ".into())),
+            ("guid-9-triggering message".into(), "triggering message".into())
         );
     }
 

@@ -18,9 +18,25 @@ bridge**.
   "from": "+14155551234",
   "text": "what's the plan for tonight?",
   "participants": ["+14155551234", "+14155551235"],
-  "guid": "8DF..."
+  "guid": "8DF...",
+  "is_owner": true,
+  "owner_addresses": ["+14155551234"],
+  "context": [
+    {
+      "sender": "+14155551235",
+      "text": "I'm hungry",
+      "timestamp": 1735189000,
+      "guid": "1AA...",
+      "is_from_me": false
+    }
+  ]
 }
 ```
+
+`context` is the chat's recent messages (oldest first, unix-seconds timestamps),
+present when the `context:` config section is enabled — each entry carries its
+`guid` so the agent can react to or quote-reply to a *specific past message*.
+It's empty when the feature is off.
 
 **Agent → bridge** (HTTP response):
 
@@ -28,9 +44,28 @@ bridge**.
 { "text": "Pizza or sushi? Vote by 7." }
 ```
 
-The bridge also accepts `reply` or `message` as the key — or a bare JSON string. It sends **one
-reply per inbound message** back over iMessage (to the same `chat_id`). Extra headers (e.g. an
-auth token) can be set via `CIDER_AGENT_WEBHOOK_HEADERS` (a JSON object).
+The bridge also accepts `reply` or `message` as the key — or a bare JSON string.
+For richer behavior, answer with an **action object** instead:
+
+```json
+{ "action": "react", "reaction": "love", "target_guid": "1AA..." }
+```
+
+Recognized actions: `send` (the default — plain text), `none` (deliberately
+stay silent), `react` (tapback: `love`/`like`/`dislike`/`laugh`/`emphasize`/
+`question` or an emoji), `reply` (quoted reply), and `poll`
+(`question` + `options`). `react`/`reply` accept an optional `target_guid` —
+any guid from `context`, or omit it to act on the message that triggered this
+call. **Several actions in one turn**: return a JSON array of action objects
+(or `{"actions": [...]}`) and they're performed in order — e.g. react to a
+message *and* reply to it.
+
+The bridge sends the resulting action(s) back over iMessage (to the same
+`chat_id`), and keeps the chat's typing indicator lit while the agent works.
+Extra headers (e.g. an auth token) can be set via `CIDER_AGENT_WEBHOOK_HEADERS`
+(a JSON object). With `agent.provider: openai`, the bridge speaks the
+OpenAI chat-completions shape instead (system prompt carries the action
+contract; the user prompt carries the message + recent context).
 
 ## Connect OpenCode
 

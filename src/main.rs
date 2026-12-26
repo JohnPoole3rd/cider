@@ -15,6 +15,8 @@
 //!   agent.rs     — the webhook client (POST inbound -> agent, reply -> iMessage)
 //!   engagement.rs — when to talk: wake word / reply / DM + conversation window
 //!   security.rs  — who may talk: owner + allowed-sender resolution
+//!   dedup.rs     — cross-restart seen-guid memory, so registration replays
+//!                  don't make the bot re-reply to the whole backlog
 //!   forward.rs   — ordered dispatch: per-chat queues keep a burst answered in arrival order
 //!
 //! The first `run` is interactive (Apple ID + password + 2FA at /dev/tty); later
@@ -23,6 +25,7 @@
 
 mod agent;
 mod config;
+mod dedup;
 mod engagement;
 mod forward;
 mod identity;
@@ -199,9 +202,11 @@ async fn cmd_run() -> Result<()> {
     // by its own worker task, so a slow agent in one chat can't block the
     // stream or other chats.
     //
-    // Dedup by message guid: APNs can redeliver the same push (e.g. after a
-    // reconnect), and re-forwarding would double-post to the agent.
-    let mut seen_guids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Dedup by message guid, persisted across restarts (state dir): APNs can
+    // redeliver the same push (e.g. after a reconnect), and re-registration
+    // re-delivers chat history — without memory the bot would re-reply to the
+    // whole backlog on every restart.
+    let mut seen = dedup::SeenStore::persistent(cfg.device.state_dir.join("seen-guids.json"));
     // The engagement gate decides WHEN the bot talks (wake word / reply /
     // DM + conversation window). Shared with the reply tasks so the bot's
     // own sends keep the conversation window open.
@@ -214,21 +219,17 @@ async fn cmd_run() -> Result<()> {
     loop {
         match rx.recv().await {
             Some(m) => {
-                if !should_forward(&cfg, &m) {
-                    continue;
-                }
+                // Dedup first: every message with a guid is recorded (even
+                // ones the filters will drop), so a redelivery or a
+                // registration replay of it never reaches the agent twice.
                 if let Some(guid) = &m.guid {
-                    if !seen_guids.insert(guid.clone()) {
+                    if !seen.mark(guid) {
                         log::debug!("duplicate message (guid {guid}); skipping");
                         continue;
                     }
-                    // Keep the dedup set bounded: a ~20-person group does at
-                    // most a few hundred messages a day, so 10k is ~a month of
-                    // headroom; past that, start over (a stale redelivery that
-                    // old would be a rare edge case).
-                    if seen_guids.len() > 10_000 {
-                        seen_guids.clear();
-                    }
+                }
+                if !should_forward(&cfg, &m) {
+                    continue;
                 }
                 // Security gate: owners are auto-pulled from the signed-in
                 // account (transport.account_addresses) + configured extras;

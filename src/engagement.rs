@@ -212,6 +212,7 @@ mod tests {
             timestamp: None,
             is_owner: false,
             owner_addresses: Vec::new(),
+            history: Vec::new(),
         }
     }
 

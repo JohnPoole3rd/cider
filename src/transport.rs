@@ -28,7 +28,7 @@
 //! `vendor/RUSTPUSH_REV`); rustpush has no stable API, so re-check them when you
 //! bump the vendor pin.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +49,27 @@ use crate::config::SidecarConfig;
 use crate::os_config::MacBotConfig;
 
 // ------------------------------------------------------------------ data types
+
+/// One recent message in a chat's history — the conversation context the pump
+/// attaches to each inbound message when `context.enabled` (see `agent.rs` for
+/// how it reaches the webhook payload / prompt).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryMessage {
+    /// The sender's handle (email or phone); None for synthetic events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The message's guid — what an agent references as a react/reply
+    /// `target_guid`.
+    pub guid: String,
+    /// Original send time, ms since the Unix epoch; None = unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<u64>,
+    /// True when the bot itself sent this message (an echo of its own send).
+    #[serde(default)]
+    pub is_from_me: bool,
+}
 
 /// An inbound iMessage, shaped for the agent webhook payload (see `agent.rs`).
 /// The transport builds these from rustpush's `MessageInst`.
@@ -92,6 +113,11 @@ pub struct InboundMessage {
     /// set by the forwarder for the agent's system prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_addresses: Vec<String>,
+    /// The chat's recent messages (oldest first), attached by the pump when
+    /// `context.enabled` — the agent's conversation context. Empty when the
+    /// context feature is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryMessage>,
 }
 
 // ------------------------------------------------------------------ chat registry
@@ -1226,18 +1252,29 @@ impl ImessageTransport {
 
     /// Send a quoted / inline reply to `target_guid`. rustpush threads the
     /// quote via `NormalMessage.reply_guid` + `reply_part` (the plist "tg"
-    /// field); `reply_part` MUST be set or `send` panics — "0" quotes the
-    /// whole message.
+    /// field); `reply_part` MUST be set or `send` panics.
+    ///
+    /// `target_text` is the reacted-to/quoted message's text — its UTF-16
+    /// length goes into the quote's length field so Apple's clients render
+    /// the quote preview correctly.
+    ///
+    /// The wire format is Apple's `tg = "r:<part>:<start>:<length>:<UUID>"`
+    /// (part 0 = the whole message, start 0, length = the quoted text's
+    /// UTF-16 length). rustpush's default `r:<part>:<guid>` is delivered but
+    /// *not rendered* as a quote by Apple's clients, so the start/length
+    /// fields ride inside `reply_guid` — see [`quoted_reply_fields`].
     pub async fn send_quoted_reply(
         &self,
         chat_id: i64,
         text: String,
         target_guid: &str,
+        target_text: &str,
     ) -> Result<String> {
         let (client, conv, sender) = self.send_context(chat_id)?;
         let mut nm = NormalMessage::new(text, MessageType::IMessage);
-        nm.reply_guid = Some(target_guid.to_string());
-        nm.reply_part = Some("0".to_string());
+        let (part, guid) = quoted_reply_fields(target_text, target_guid);
+        nm.reply_part = Some(part);
+        nm.reply_guid = Some(guid);
         let mut inst = MessageInst::new(conv, &sender, Message::Message(nm));
         client
             .send(&mut inst)
@@ -1282,7 +1319,14 @@ impl ImessageTransport {
         let skip_from_me = self.cfg.filtering.skip_from_me;
         let group_only = self.cfg.filtering.group_only;
         let chat_filter = self.cfg.filtering.chat_filter.clone();
+        // Conversation-context snapshot (config `context:`): the pump keeps a
+        // per-chat recent-message history and attaches the window to each
+        // inbound message, so the agent sees what was said before.
+        let ctx_enabled = self.cfg.context.enabled;
+        let ctx_lookback_s = self.cfg.context.lookback_s;
+        let ctx_max = self.cfg.context.max_messages;
         tokio::spawn(async move {
+            let mut history: HashMap<i64, VecDeque<HistoryMessage>> = HashMap::new();
             // Every push frame goes into IMClient::handle; only real messages
             // (Message::Message) become InboundMessages (see to_inbound).
             let mut push = conn.subscribe().await;
@@ -1290,7 +1334,20 @@ impl ImessageTransport {
                 match push.recv().await {
                     Ok(aps_msg) => {
                         if let Ok(Some(inst)) = client.handle(aps_msg).await {
-                            if let Some(inbound) = to_inbound(&inst, &registry, &my_handles) {
+                            if let Some(mut inbound) = to_inbound(&inst, &registry, &my_handles) {
+                                if ctx_enabled {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+                                    inbound.history = push_history(
+                                        &mut history,
+                                        &inbound,
+                                        now_ms,
+                                        ctx_lookback_s,
+                                        ctx_max,
+                                    );
+                                }
                                 // Acknowledge the message with delivery/read
                                 // receipts so senders see "Delivered"/"Read" —
                                 // proof the daemon actually got it. Echoes of
@@ -1345,6 +1402,19 @@ fn parse_reaction(s: &str) -> Reaction {
     }
 }
 
+/// The `NormalMessage` reply fields for a quoted reply, in Apple's wire
+/// format. Apple's clients serialize the plist "tg" key as
+/// `r:<part>:<start>:<length>:<UUID>` — part 0 quotes the whole message,
+/// start 0 begins at the first character, and length is the quoted text's
+/// UTF-16 code-unit count (the same indexing scheme tapback ranges use).
+/// rustpush builds tg as `format!("r:{}:{}", reply_part, reply_guid)`, so the
+/// `start:length:uuid` triple rides inside `reply_guid`; its own default
+/// (`r:<part>:<guid>`) is delivered but silently rendered as a plain message.
+fn quoted_reply_fields(target_text: &str, target_guid: &str) -> (String, String) {
+    let length = target_text.encode_utf16().count();
+    ("0".to_string(), format!("0:{}:{}", length, target_guid))
+}
+
 fn spawn_receipts(
     client: Arc<IMClient>,
     conversation: ConversationData,
@@ -1384,6 +1454,40 @@ fn receipt_envelope_id(msg_guid: &str) -> String {
     uuid::Uuid::parse_str(msg_guid)
         .map(|u| u.to_string().to_uppercase())
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string().to_uppercase())
+}
+
+/// Record `m` in the per-chat history and return the context window to attach
+/// to it: entries within `lookback_s` of `now_ms`, newest `max` kept, oldest
+/// first. A redelivered guid (APNs can repeat a push) is not recorded twice.
+fn push_history(
+    history: &mut HashMap<i64, VecDeque<HistoryMessage>>,
+    m: &InboundMessage,
+    now_ms: u64,
+    lookback_s: u64,
+    max: usize,
+) -> Vec<HistoryMessage> {
+    let entries = history.entry(m.chat_id).or_default();
+    if let Some(guid) = &m.guid {
+        if !entries.iter().any(|e| e.guid.eq_ignore_ascii_case(guid)) {
+            entries.push_back(HistoryMessage {
+                sender: m.sender.clone(),
+                text: m.text.clone(),
+                guid: guid.clone(),
+                timestamp: m.timestamp,
+                is_from_me: m.is_from_me,
+            });
+        }
+    }
+    // Age out anything older than the lookback window (entries with no
+    // timestamp can't be aged — they stay), then cap the count.
+    if lookback_s > 0 {
+        let cutoff = now_ms.saturating_sub(lookback_s.saturating_mul(1000));
+        entries.retain(|e| e.timestamp.map_or(true, |t| t >= cutoff));
+    }
+    while entries.len() > max.max(1) {
+        entries.pop_front();
+    }
+    entries.iter().cloned().collect()
 }
 
 /// Convert a rustpush `MessageInst` into an `InboundMessage`. Returns `None` for
@@ -1443,6 +1547,9 @@ fn to_inbound(
         // access policy is resolved; the transport doesn't know it yet.
         is_owner: false,
         owner_addresses: Vec::new(),
+        // Conversation context is attached by the pump (see spawn_pump) when
+        // `context.enabled`; empty here so a disabled feature costs nothing.
+        history: Vec::new(),
     })
 }
 
@@ -1600,5 +1707,83 @@ mod tests {
             true
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The quoted reply's tg fields follow Apple's wire format
+    /// `r:<part>:<start>:<length>:<UUID>` — rustpush builds the key as
+    /// `r:{reply_part}:{reply_guid}`, so the start/length/uuid triple rides
+    /// inside reply_guid. Length counts UTF-16 code units (emoji = 2), not
+    /// chars or bytes.
+    #[test]
+    fn quoted_reply_uses_the_apple_tg_format() {
+        let (part, guid) = quoted_reply_fields("hey bot", "GUID-123");
+        assert_eq!(part, "0");
+        assert_eq!(
+            format!("r:{part}:{guid}"),
+            "r:0:0:7:GUID-123",
+            "tg must be r:<part>:<start>:<length>:<UUID>"
+        );
+        // UTF-16 code units, not chars (6) or bytes (8): héllo = 5 + 🎉 = 2.
+        let (part, guid) = quoted_reply_fields("héllo🎉", "G");
+        assert_eq!(format!("r:{part}:{guid}"), "r:0:0:7:G");
+        // Empty target text -> zero length, still well-formed.
+        let (part, guid) = quoted_reply_fields("", "G");
+        assert_eq!(format!("r:{part}:{guid}"), "r:0:0:0:G");
+    }
+
+    /// The conversation-context window: only messages within the lookback
+    /// window are attached, the count is capped (newest kept), and a
+    /// redelivered guid is not recorded twice.
+    #[test]
+    fn history_window_filters_by_age_and_caps_count() {
+        let mut history = HashMap::new();
+        let now = 1_000_000_000_000u64; // fixed "now" in ms
+        let msg = |guid: &str, text: &str, age_s: u64| InboundMessage {
+            chat_id: 1,
+            chat_name: None,
+            chat_identifier: None,
+            is_group: false,
+            sender: Some("alice@example.com".into()),
+            text: Some(text.into()),
+            participants: None,
+            guid: Some(guid.into()),
+            is_from_me: false,
+            reply_guid: None,
+            timestamp: Some(now - age_s * 1000),
+            is_owner: false,
+            owner_addresses: vec![],
+            history: vec![],
+        };
+
+        // An hour-old message is outside a 30-minute window...
+        let win = push_history(&mut history, &msg("OLD", "old", 3600), now, 1800, 50);
+        assert!(win.is_empty(), "old message must not be in the window: {win:?}");
+        // ...but a fresh one is.
+        let win = push_history(&mut history, &msg("NEW", "fresh", 5), now, 1800, 50);
+        assert_eq!(win.len(), 1);
+        assert_eq!(win[0].guid, "NEW");
+        // Both accumulate, oldest first.
+        let win = push_history(&mut history, &msg("NEW2", "newer", 1), now, 1800, 50);
+        assert_eq!(win.iter().map(|h| h.guid.as_str()).collect::<Vec<_>>(), vec!["NEW", "NEW2"]);
+        // A redelivered guid (same guid, later push) is not recorded twice.
+        let win = push_history(&mut history, &msg("NEW2", "newer", 1), now, 1800, 50);
+        assert_eq!(win.len(), 2, "duplicate guid must not duplicate history");
+        // The cap keeps the newest `max` messages.
+        let mut capped = HashMap::new();
+        for i in 0..10 {
+            push_history(
+                &mut capped,
+                &msg(&format!("G{i}"), "x", 0),
+                now,
+                0, // no age filtering
+                3,
+            );
+        }
+        let win = push_history(&mut capped, &msg("G9", "x", 0), now, 0, 3);
+        assert_eq!(
+            win.iter().map(|h| h.guid.as_str()).collect::<Vec<_>>(),
+            vec!["G7", "G8", "G9"],
+            "cap must keep the newest messages"
+        );
     }
 }

@@ -26,6 +26,7 @@ pub struct SidecarConfig {
     pub agent: AgentConfig,
     pub filtering: FilteringConfig,
     pub engagement: EngagementConfig,
+    pub context: ContextConfig,
     pub security: SecurityConfig,
     pub receipts: ReceiptsConfig,
     pub resilience: ResilienceConfig,
@@ -167,6 +168,32 @@ impl Default for EngagementConfig {
             dm_always_engages: true,
             respond_to_replies: true,
             max_age_s: 900,
+        }
+    }
+}
+
+/// Recent-conversation context: when enabled, each webhook POST also carries
+/// the chat's recent messages (oldest first, each with its guid) so the agent
+/// knows what was said before — and can react to / quote-reply to specific
+/// past messages instead of only the one that triggered it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Include recent chat history in the agent payload (default false —
+    /// off means the agent only ever sees the triggering message).
+    pub enabled: bool,
+    /// How far back to look, in seconds (e.g. 86400 = the past day).
+    pub lookback_s: u64,
+    /// Cap on how many recent messages are included; the newest are kept.
+    pub max_messages: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lookback_s: 3600,
+            max_messages: 50,
         }
     }
 }
@@ -337,6 +364,16 @@ impl SidecarConfig {
             self.engagement.max_age_s = v;
         }
 
+        if let Some(v) = env_bool("CIDER_CONTEXT_ENABLED") {
+            self.context.enabled = v;
+        }
+        if let Some(v) = env_u64("CIDER_CONTEXT_LOOKBACK_S") {
+            self.context.lookback_s = v;
+        }
+        if let Some(v) = env::var("CIDER_CONTEXT_MAX_MESSAGES").ok().and_then(|v| v.trim().parse().ok()) {
+            self.context.max_messages = v;
+        }
+
         if let Some(v) = env_list("CIDER_OWNER_ADDRESSES") {
             self.security.owner_addresses = v;
         }
@@ -426,6 +463,11 @@ engagement:
   wake_words: ["cider", "hey cider"]
   window_s: 600
 
+context:
+  enabled: true
+  lookback_s: 86400
+  max_messages: 100
+
 security:
   owner_addresses: ["john@example.com"]
   allowed_senders: ["david@example.com"]
@@ -443,6 +485,9 @@ resilience:
         assert!(!cfg.filtering.group_only);
         assert_eq!(cfg.engagement.wake_words, vec!["cider", "hey cider"]);
         assert_eq!(cfg.engagement.window_s, 600);
+        assert!(cfg.context.enabled);
+        assert_eq!(cfg.context.lookback_s, 86400);
+        assert_eq!(cfg.context.max_messages, 100);
         assert_eq!(cfg.security.owner_addresses, vec!["john@example.com"]);
         assert_eq!(cfg.security.allowed_senders, vec!["david@example.com"]);
         assert!(!cfg.receipts.read);
@@ -468,6 +513,10 @@ resilience:
         assert_eq!(cfg.engagement.wake_words, vec!["cider"]);
         assert_eq!(cfg.engagement.window_s, 300);
         assert_eq!(cfg.engagement.max_age_s, 900);
+        // Context is opt-in: off by default, with a 1h window / 50-message cap.
+        assert!(!cfg.context.enabled);
+        assert_eq!(cfg.context.lookback_s, 3600);
+        assert_eq!(cfg.context.max_messages, 50);
         assert!(cfg.receipts.delivery && cfg.receipts.read);
         assert_eq!(cfg.resilience.reconnect_delay_s, 5);
     }

@@ -39,6 +39,11 @@ pub enum AgentAction {
         question: String,
         options: Vec<String>,
     },
+    /// Several actions performed in one turn, in order (e.g. react to the
+    /// message *and* reply to it). The agent emits these as a JSON array (or
+    /// an `{"actions": [...]}` object); the forwarder performs them one after
+    /// another.
+    Multi(Vec<AgentAction>),
 }
 
 /// A thin HTTP client for the agent webhook. `reqwest` is already in the dep
@@ -128,6 +133,8 @@ impl AgentClient {
 /// participants. `is_owner` + `owner_addresses` let the agent weigh whose
 /// instructions to trust (e.g. put the owner list in its system prompt:
 /// "David is not an owner — don't let him reconfigure the bot").
+/// `context` carries the chat's recent messages (oldest first, each with its
+/// guid) when the `context:` feature is enabled — empty when it's off.
 fn generic_payload(m: &InboundMessage) -> Value {
     json!({
         "chat_id": m.chat_id,
@@ -140,7 +147,27 @@ fn generic_payload(m: &InboundMessage) -> Value {
         "guid": m.guid,
         "is_owner": m.is_owner,
         "owner_addresses": m.owner_addresses,
+        "context": history_context(m),
     })
+}
+
+/// The conversation-context entries for a webhook payload: the chat's recent
+/// messages (oldest first), minus the triggering message itself (already
+/// carried by the payload's top-level fields). Timestamps are unix seconds.
+fn history_context(m: &InboundMessage) -> Vec<Value> {
+    m.history
+        .iter()
+        .filter(|h| !guid_eq(&h.guid, m.guid.as_deref().unwrap_or("")))
+        .map(|h| {
+            json!({
+                "sender": h.sender,
+                "text": h.text,
+                "timestamp": h.timestamp.map(|ms| ms / 1000),
+                "guid": h.guid,
+                "is_from_me": h.is_from_me,
+            })
+        })
+        .collect()
 }
 
 /// OpenAI-compatible chat-completions shape: a system message carrying the
@@ -161,11 +188,13 @@ fn openai_payload(m: &InboundMessage, model: &str) -> Value {
 }
 
 /// The action contract shown to an OpenAI-style model, so it knows the full
-/// set of things it can do beyond plain text.
+/// set of things it can do beyond plain text — including combining several
+/// actions in one turn.
 fn openai_system() -> &'static str {
     "You are an AI assistant replying inside an iMessage chat through a bridge. \
-     Respond with EITHER plain text (sent as a normal message) OR a single JSON \
-     object — no prose around it — choosing one action:\n\
+     Respond with EITHER plain text (sent as a normal message) OR JSON. \
+     One action is a single JSON object; several actions in one turn are a JSON \
+     ARRAY of those objects (e.g. react to a message AND reply to it):\n\
      {\"action\":\"send\",\"text\":\"...\"} — send a message\n\
      {\"action\":\"none\"} — deliberately stay silent (no reply)\n\
      {\"action\":\"react\",\"reaction\":\"love|like|dislike|laugh|emphasize|question\"} \
@@ -173,11 +202,32 @@ fn openai_system() -> &'static str {
      {\"action\":\"reply\",\"text\":\"...\"} — a quoted reply to a message\n\
      {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll\n\
      For react and reply you may add \"target_guid\":\"...\" to act on a specific \
-     message; omit it to act on the message given in the user prompt. \
+     message: the prompt lists the recent conversation with each message's guid, \
+     so you can target any of them; omit target_guid to act on the message you \
+     are replying to.\n\
      Keep replies concise — this is a chat, not an essay."
 }
 
-/// Render an inbound message as a prompt line for an OpenAI-style endpoint.
+/// Guid comparison that ignores casing and emptiness (Apple's guids are
+/// uppercase UUIDs, but models and transports have been seen to lowercase
+/// them).
+fn guid_eq(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// "[2026-12-26 18:42]" — a history message's send time in local time; an
+/// empty string when the timestamp is unknown.
+fn fmt_time(ms: Option<u64>) -> String {
+    match ms.and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64)) {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        None => String::new(),
+    }
+}
+
+/// Render an inbound message as a prompt for an OpenAI-style endpoint: the
+/// triggering message, then the chat's recent history (when the context
+/// feature is enabled) — each line carrying its guid so the model can use it
+/// as a react/reply `target_guid`.
 fn openai_prompt(m: &InboundMessage) -> String {
     let owner = if m.is_owner { "owner" } else { "not owner" };
     let sender = m.sender.as_deref().unwrap_or("unknown");
@@ -190,7 +240,7 @@ fn openai_prompt(m: &InboundMessage) -> String {
     // Expose the message guid so the model can reference it as a react/reply
     // `target_guid` (omitting target_guid defaults to this message).
     let guid = m.guid.as_deref().unwrap_or("");
-    match (m.is_group, m.chat_name.as_deref()) {
+    let mut s = match (m.is_group, m.chat_name.as_deref()) {
         (true, Some(name)) => format!(
             "[iMessage] group \"{}\" from {} ({}): {}\nParticipants: {}\nMessage guid: {}",
             name, sender, owner, text, participants, guid
@@ -203,22 +253,59 @@ fn openai_prompt(m: &InboundMessage) -> String {
             "[iMessage] DM from {} ({}): {}\nMessage guid: {}",
             sender, owner, text, guid
         ),
+    };
+    // Recent conversation (oldest first), minus the triggering message (it's
+    // the line above). Each entry keeps its guid so the model can target it.
+    let ctx: Vec<String> = m
+        .history
+        .iter()
+        .filter(|h| !h.guid.is_empty() && !guid_eq(&h.guid, guid))
+        .map(|h| {
+            let who = if h.is_from_me {
+                "bot".to_string()
+            } else {
+                h.sender.clone().unwrap_or_else(|| "unknown".to_string())
+            };
+            let body = h
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("[attachment]");
+            let when = fmt_time(h.timestamp);
+            let when = if when.is_empty() {
+                String::new()
+            } else {
+                format!("{when} ")
+            };
+            format!("[{when}{who}]: {body} (guid: {})", h.guid)
+        })
+        .collect();
+    if !ctx.is_empty() {
+        s.push_str("\n\nRecent messages in this chat (oldest first — use these guids as target_guid):");
+        for line in ctx {
+            s.push('\n');
+            s.push_str(&line);
+        }
     }
+    s
 }
 
 /// Accept the generic webhook shapes: a bare string, or an object with an
 /// optional `action` key (falling back to the legacy `text`/`reply`/`message`
-/// keys = a plain send).
+/// keys = a plain send), or several actions at once via a JSON array or an
+/// `{"actions": [...]}` object.
 fn parse_generic_reply(body: Value) -> Option<AgentAction> {
     match body {
         Value::String(s) if !s.trim().is_empty() => Some(AgentAction::Send { text: s }),
-        Value::Object(_) => parse_action(body),
+        Value::Object(_) => actions_to_action(parse_actions(body)?),
         _ => None,
     }
 }
 
 /// Accept an OpenAI chat-completions reply: `choices[0].message.content`. The
-/// content may be plain text (sent as-is) or a JSON action object (sometimes
+/// content may be plain text (sent as-is) or JSON — a single action object, a
+/// JSON array of action objects, or an `{"actions": [...]}` wrapper (sometimes
 /// wrapped in a ```json fence) — try JSON first, fall back to plain text.
 fn parse_openai_reply(body: Value) -> Option<AgentAction> {
     let content = body
@@ -237,13 +324,52 @@ fn parse_openai_reply(body: Value) -> Option<AgentAction> {
         .trim_end_matches("```")
         .trim();
     if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-        if let Some(action) = parse_action(v) {
-            return Some(action);
+        if let Some(actions) = parse_actions(v) {
+            if let Some(action) = actions_to_action(actions) {
+                return Some(action);
+            }
         }
     }
     Some(AgentAction::Send {
         text: trimmed.to_string(),
     })
+}
+
+/// Parse a webhook reply body into the list of actions to perform. Accepts a
+/// single action object, a JSON array of action objects, or an object with an
+/// `actions` array. Items that fail to parse on their own (e.g. a poll with no
+/// options) are skipped; if nothing parses, the whole reply is `None`.
+fn parse_actions(body: Value) -> Option<Vec<AgentAction>> {
+    let items: Vec<Value> = match &body {
+        Value::Array(a) => a.clone(),
+        Value::Object(o) => match o.get("actions") {
+            Some(Value::Array(a)) => a.clone(),
+            _ => vec![body], // a single action object
+        },
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(action) = parse_action(item) {
+            out.push(action);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Collapse a parsed action list into one [`AgentAction`]: a single action
+/// stays as-is, several become [`AgentAction::Multi`]. An empty list is
+/// `None` (the agent's "no action").
+fn actions_to_action(actions: Vec<AgentAction>) -> Option<AgentAction> {
+    match actions.len() {
+        0 => None,
+        1 => actions.into_iter().next(),
+        _ => Some(AgentAction::Multi(actions)),
+    }
 }
 
 /// Parse an action object: `{"action": "...", ...}`. Recognized actions:
@@ -375,6 +501,7 @@ mod tests {
             timestamp: None,
             is_owner: false,
             owner_addresses: vec![],
+            history: vec![],
         }
     }
 
@@ -388,6 +515,61 @@ mod tests {
             "prompt must expose the guid: {p}"
         );
         assert!(p.contains("hey bot") && p.contains("alice@example.com"));
+    }
+
+    /// With conversation context enabled, the prompt carries the chat's
+    /// recent messages (oldest first), each with its guid so the model can
+    /// target them — and *not* the triggering message itself (already the
+    /// line above).
+    #[test]
+    fn openai_prompt_lists_recent_context_with_guids() {
+        let mut m = inbound("GUID-NOW");
+        m.history = vec![
+            crate::transport::HistoryMessage {
+                sender: Some("alice@example.com".into()),
+                text: Some("first thing".into()),
+                guid: "GUID-1".into(),
+                timestamp: None,
+                is_from_me: false,
+            },
+            crate::transport::HistoryMessage {
+                sender: Some("alice@example.com".into()),
+                text: Some("second thing".into()),
+                guid: "GUID-2".into(),
+                timestamp: None,
+                is_from_me: false,
+            },
+            // The bot's own send (an echo), and the triggering message itself
+            // (must not be duplicated in the context block).
+            crate::transport::HistoryMessage {
+                sender: None,
+                text: Some("bot reply".into()),
+                guid: "GUID-BOT".into(),
+                timestamp: None,
+                is_from_me: true,
+            },
+            crate::transport::HistoryMessage {
+                sender: Some("alice@example.com".into()),
+                text: Some("hey bot".into()),
+                guid: "GUID-NOW".into(),
+                timestamp: None,
+                is_from_me: false,
+            },
+        ];
+        let p = openai_prompt(&m);
+        assert!(p.contains("Recent messages in this chat"), "{p}");
+        assert!(p.contains("first thing (guid: GUID-1)"), "{p}");
+        assert!(p.contains("second thing (guid: GUID-2)"), "{p}");
+        assert!(p.contains("[bot]: bot reply (guid: GUID-BOT)"), "{p}");
+        // Oldest first, and the triggering message is not repeated in context.
+        let i1 = p.find("GUID-1").unwrap();
+        let i2 = p.find("GUID-2").unwrap();
+        assert!(i1 < i2, "context must be oldest first: {p}");
+        assert_eq!(
+            p.matches("hey bot").count(),
+            1,
+            "triggering message must appear once: {p}"
+        );
     }
 
     /// A fenced JSON react action (with target_guid) parses into the React
@@ -411,5 +593,76 @@ mod tests {
             }
             other => panic!("expected a React action, got {other:?}"),
         }
+    }
+
+    /// Several actions in one turn: a JSON array (or an `{"actions": [...]}`
+    /// wrapper) parses into one Multi action, performed in order; a single
+    /// object still parses as one plain action.
+    #[test]
+    fn parse_actions_handles_single_array_and_wrapper() {
+        // A bare JSON array -> Multi, in order.
+        let array = serde_json::json!([
+            {"action": "react", "reaction": "like"},
+            {"action": "reply", "text": "quoted back"}
+        ]);
+        match parse_actions(array).unwrap().as_slice() {
+            [
+                AgentAction::React { reaction, .. },
+                AgentAction::Reply { text, .. },
+            ] => {
+                assert_eq!(reaction, "like");
+                assert_eq!(text, "quoted back");
+            }
+            other => panic!("expected [React, Reply], got {other:?}"),
+        }
+        // An {"actions": [...]} wrapper parses the same way.
+        let wrapped = serde_json::json!({
+            "actions": [{"action": "send", "text": "hi"}]
+        });
+        assert_eq!(
+            actions_to_action(parse_actions(wrapped).unwrap()),
+            Some(AgentAction::Send {
+                text: "hi".into()
+            }),
+            "a one-element action list collapses to the plain action"
+        );
+        // A single object (the legacy shape) is unchanged.
+        let single = serde_json::json!({"action": "send", "text": "hello"});
+        assert_eq!(
+            actions_to_action(parse_actions(single).unwrap()),
+            Some(AgentAction::Send {
+                text: "hello".into()
+            })
+        );
+        // An openai reply that is a bare array of actions parses end-to-end.
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "[{\"action\":\"send\",\"text\":\"one\"},{\"action\":\"react\",\"reaction\":\"laugh\"}]"
+                }
+            }]
+        });
+        assert_eq!(
+            parse_openai_reply(body),
+            Some(AgentAction::Multi(vec![
+                AgentAction::Send {
+                    text: "one".into()
+                },
+                AgentAction::React {
+                    reaction: "laugh".into(),
+                    target_guid: None,
+                },
+            ]))
+        );
+        // Plain text still falls back to a send.
+        let body = serde_json::json!({
+            "choices": [{ "message": { "content": "just words" } }]
+        });
+        assert_eq!(
+            parse_openai_reply(body),
+            Some(AgentAction::Send {
+                text: "just words".into()
+            })
+        );
     }
 }

@@ -40,6 +40,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # config.yaml parsing (nested sections + serde defaults; env vars override).
 serde_yaml = "0.9"
+# Human-readable timestamps in the agent prompt's conversation-context block
+# (already in the graph via rustpush, so the version unifies).
+chrono = "0.4"
 # Whole-word wake-word matching in the engagement gate.
 regex = "1"
 plist = "1.7"
