@@ -20,9 +20,12 @@ Run:
 Then set the bridge env:
     CIDER_AGENT_WEBHOOK_URL=http://localhost:8081/imessage
 """
+import base64
 import json
+import mimetypes
 import os
 import subprocess
+import tempfile
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -30,6 +33,9 @@ HERMES_MODE = os.environ.get("HERMES_MODE", "cli")    # "cli" or "http"
 HERMES_CMD = os.environ.get("HERMES_CMD", "hermes")   # for cli mode
 HERMES_URL = os.environ.get("HERMES_URL", "")         # for http mode
 TIMEOUT_S = int(os.environ.get("TIMEOUT_S", "120"))
+ATTACH_DIR = os.environ.get(
+    "ATTACH_DIR", os.path.join(tempfile.gettempdir(), "cider-attachments")
+)
 PROMPT_TEMPLATE = os.environ.get(
     "PROMPT_TEMPLATE",
     "Reply to this iMessage group chat message. Be brief and natural "
@@ -52,13 +58,22 @@ def call_hermes_cli(prompt: str) -> str:
     return (proc.stdout or "").strip() or (proc.stderr or "").strip()
 
 
-def call_hermes_http(prompt: str) -> str:
+def call_hermes_http(prompt: str, msg: dict) -> str:
     # ADAPT (2/2): POST to your Hermes Agent endpoint. Adjust the request body /
     # headers to how your Hermes webhook/API expects input, and the reply field
-    # it returns.
+    # it returns. Attachments with inline bytes ride along as data URLs, so a
+    # remote Hermes can receive them too.
+    body = {"message": prompt}
+    urls = [
+        f"data:{a.get('mime', 'application/octet-stream')};base64,{a['data_base64']}"
+        for a in msg.get("attachments") or []
+        if a.get("data_base64")
+    ]
+    if urls:
+        body["attachments"] = urls
     req = urllib.request.Request(
         HERMES_URL,
-        data=json.dumps({"message": prompt}).encode(),
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -95,6 +110,25 @@ def describe(msg):
     return "(no text)"
 
 
+def materialize_attachments(msg):
+    """Write the attachments whose webhook payload carries inline bytes
+    (`data_base64` — image/audio ones) to files under ATTACH_DIR, so the agent
+    can actually open them; returns the list of paths (CLI mode only — HTTP
+    mode sends data URLs in the request body instead)."""
+    os.makedirs(ATTACH_DIR, exist_ok=True)
+    paths = []
+    for a in msg.get("attachments") or []:
+        data = a.get("data_base64")
+        if not data:
+            continue
+        suffix = mimetypes.guess_extension(a.get("mime", "")) or ""
+        fd, path = tempfile.mkstemp(prefix="cider-", suffix=suffix, dir=ATTACH_DIR)
+        with os.fdopen(fd, "wb") as f:
+            f.write(base64.b64decode(data))
+        paths.append(path)
+    return paths
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
@@ -111,8 +145,14 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if HERMES_MODE == "http":
-                reply = call_hermes_http(prompt)
+                reply = call_hermes_http(prompt, msg)
             else:
+                paths = materialize_attachments(msg)
+                if paths:
+                    prompt += (
+                        "\n\nAttachment files (open them to see/hear what "
+                        "was sent):\n" + "\n".join(paths)
+                    )
                 reply = call_hermes_cli(prompt)
         except FileNotFoundError:
             reply = f"[adapter] {HERMES_CMD} not found — is Hermes Agent installed and on PATH?"

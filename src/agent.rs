@@ -188,13 +188,61 @@ fn openai_payload(m: &InboundMessage, model: &str) -> Value {
     let mut payload = json!({
         "messages": [
             {"role": "system", "content": openai_system()},
-            {"role": "user", "content": openai_prompt(m)},
+            {"role": "user", "content": openai_user_content(m)},
         ],
     });
     if !model.is_empty() {
         payload["model"] = json!(model);
     }
     payload
+}
+
+/// The user message's content. A plain string when no attachment carries
+/// inline bytes (text-only endpoints stay happy); an array of parts when one
+/// does — the text prompt first, then one part per inline attachment: images
+/// as `image_url` data URLs, audio as `input_audio` (the OpenAI-compatible
+/// multimodal shapes). Attachments without bytes (oversized or non-media
+/// files) stay described in the text prompt only.
+fn openai_user_content(m: &InboundMessage) -> Value {
+    let parts: Vec<Value> = m
+        .attachments
+        .iter()
+        .filter_map(|a| {
+            let b64 = a.data_base64.as_deref()?;
+            if a.mime.starts_with("image/") {
+                Some(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{};base64,{}", a.mime, b64)},
+                }))
+            } else if a.mime.starts_with("audio/") {
+                Some(json!({
+                    "type": "input_audio",
+                    "input_audio": {"data": b64, "format": audio_format(&a.mime)},
+                }))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        return Value::String(openai_prompt(m));
+    }
+    let mut all = vec![json!({"type": "text", "text": openai_prompt(m)})];
+    all.extend(parts);
+    Value::Array(all)
+}
+
+/// The `input_audio` format tag for a mime: the subtype, with the common
+/// iMessage quirks mapped (audio/mpeg -> mp3, audio/x-m4a -> m4a).
+fn audio_format(mime: &str) -> String {
+    match mime.split('/').nth(1).unwrap_or("m4a") {
+        "mpeg" | "mp3" => "mp3",
+        "x-m4a" | "m4a" => "m4a",
+        "mp4" => "mp4",
+        "wav" | "x-wav" => "wav",
+        other => other,
+    }
+    .to_string()
 }
 
 /// The action contract shown to an OpenAI-style model, so it knows the full
@@ -219,8 +267,10 @@ fn openai_system() -> &'static str {
      are replying to.\n\
      The triggering message may also be a tapback reaction (someone reacting to a \
      message instead of writing one) — the prompt says what was reacted to; you may \
-     react back, reply to that message, or stay silent. Messages may carry \
-     attachments (images/audio/files) described by name, type, and size.\n\
+     react back, reply to that message, or stay silent. Images and voice messages \
+     arrive with their bytes inline (image_url / input_audio content parts) — look \
+     at them before replying; other attachments (files, oversized media) are \
+     described in the text by name, type, and size.\n\
      Keep replies concise — this is a chat, not an essay."
 }
 
@@ -801,6 +851,68 @@ mod tests {
         assert_eq!(p["attachments"][0]["mime"], "image/jpeg");
         assert_eq!(p["attachments"][0]["name"], "photo.jpg");
         assert_eq!(p["attachments"][0]["data_base64"], "aGVsbG8=");
+    }
+
+    /// The OpenAI payload inlines attachment bytes: an image attachment
+    /// becomes an `image_url` data-URL part, an audio attachment an
+    /// `input_audio` part, with the text prompt leading as a `text` part.
+    /// Attachments without bytes (or non-media ones) contribute no part —
+    /// they're described in the text prompt only — and with nothing inline
+    /// the content stays a plain string (text-only endpoints stay happy).
+    #[test]
+    fn openai_payload_inlines_image_and_audio_parts() {
+        let mut m = inbound("PIC-GUID");
+        m.text = None;
+        m.attachments = vec![
+            AttachmentInfo {
+                mime: "image/heic".into(),
+                uti: "public.image".into(),
+                name: Some("IMG_4730.HEIC".into()),
+                size: 58_000,
+                data_base64: Some("aGVsbG8=".into()),
+            },
+            AttachmentInfo {
+                mime: "audio/x-m4a".into(),
+                uti: "com.apple.coreaudio-format".into(),
+                name: None,
+                size: 45_000,
+                data_base64: Some("d293Ym94".into()),
+            },
+            AttachmentInfo {
+                mime: "application/pdf".into(),
+                uti: "com.adobe.pdf".into(),
+                name: Some("doc.pdf".into()),
+                size: 12_000,
+                data_base64: None,
+            },
+        ];
+        let p = openai_payload(&m, "test-model");
+        assert_eq!(p["model"], "test-model");
+        let content = &p["messages"][1]["content"];
+        let parts = content
+            .as_array()
+            .expect("multimodal content must be an array");
+        assert_eq!(parts[0]["type"], "text");
+        assert!(
+            parts[0]["text"].as_str().unwrap().contains("IMG_4730.HEIC"),
+            "text part must carry the prompt: {:?}",
+            parts[0]
+        );
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/heic;base64,aGVsbG8="
+        );
+        assert_eq!(parts[2]["type"], "input_audio");
+        assert_eq!(parts[2]["input_audio"]["format"], "m4a");
+        assert_eq!(parts[2]["input_audio"]["data"], "d293Ym94");
+
+        // Nothing inline → the plain-string content shape.
+        let mut m2 = inbound("TEXT-GUID");
+        m2.attachments = vec![];
+        let p2 = openai_payload(&m2, "");
+        assert!(p2["messages"][1]["content"].is_string());
+        assert!(p2.get("model").is_none(), "empty model must be omitted");
     }
 
     /// The OpenAI prompt renders a reaction trigger (what was reacted to +

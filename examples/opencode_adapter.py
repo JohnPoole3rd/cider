@@ -21,13 +21,19 @@ Note: `opencode run` spins up the agent per message. For lower latency under
 heavy traffic, drive the OpenCode server/SDK instead (reuse a session) — this
 adapter is a thin shim you can swap. See docs/agent-integration.md.
 """
+import base64
 import json
+import mimetypes
 import os
 import subprocess
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 OPENCODE_CMD = os.environ.get("OPENCODE_CMD", "opencode")
 TIMEOUT_S = int(os.environ.get("TIMEOUT_S", "120"))
+ATTACH_DIR = os.environ.get(
+    "ATTACH_DIR", os.path.join(tempfile.gettempdir(), "cider-attachments")
+)
 PROMPT_TEMPLATE = os.environ.get(
     "PROMPT_TEMPLATE",
     "Reply to this iMessage group chat message. Be brief and natural "
@@ -61,6 +67,24 @@ def describe(msg):
     return "(no text)"
 
 
+def materialize_attachments(msg):
+    """Write the attachments whose webhook payload carries inline bytes
+    (`data_base64` — image/audio ones) to files under ATTACH_DIR, so the agent
+    can actually open them; returns the list of paths."""
+    os.makedirs(ATTACH_DIR, exist_ok=True)
+    paths = []
+    for a in msg.get("attachments") or []:
+        data = a.get("data_base64")
+        if not data:
+            continue
+        suffix = mimetypes.guess_extension(a.get("mime", "")) or ""
+        fd, path = tempfile.mkstemp(prefix="cider-", suffix=suffix, dir=ATTACH_DIR)
+        with os.fdopen(fd, "wb") as f:
+            f.write(base64.b64decode(data))
+        paths.append(path)
+    return paths
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
@@ -74,6 +98,12 @@ class Handler(BaseHTTPRequestHandler):
             sender=msg.get("from") or "someone",
             text=describe(msg),
         )
+        paths = materialize_attachments(msg)
+        if paths:
+            prompt += (
+                "\n\nAttachment files (open them to see/hear what was "
+                "sent):\n" + "\n".join(paths)
+            )
 
         reply = ""
         try:

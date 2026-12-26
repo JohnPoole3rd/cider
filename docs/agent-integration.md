@@ -68,7 +68,9 @@ metadata is included but the base64 bytes ride only on the triggering message.
   provided one), and `size` in bytes. Image and audio attachments (up to 25 MB
   each) also carry `data_base64` — the raw bytes, base64-encoded — so a
   multimodal agent can actually see/listen to the picture; larger or non-media
-  attachments are metadata-only.
+  attachments are metadata-only. The example adapters write those bytes to
+  files (CLI mode) or send them as data URLs (HTTP mode) so the agent gets the
+  real picture, not just a description.
 
 **Agent → bridge** (HTTP response):
 
@@ -99,7 +101,12 @@ The bridge sends the resulting action(s) back over iMessage (to the same
 Extra headers (e.g. an auth token) can be set via `CIDER_AGENT_WEBHOOK_HEADERS`
 (a JSON object). With `agent.provider: openai`, the bridge speaks the
 OpenAI chat-completions shape instead (system prompt carries the action
-contract; the user prompt carries the message + recent context).
+contract; the user prompt carries the message + recent context). When an
+attachment has inline bytes, the user message becomes a multimodal content
+array: the text prompt first, then one `image_url` data-URL part per image and
+one `input_audio` part per audio attachment — so a vision/audio-capable
+endpoint sees the actual picture or hears the voice message. Without inline
+bytes the content stays a plain string (text-only endpoints stay happy).
 
 ## Connect OpenCode
 
