@@ -247,6 +247,58 @@ fn read_tty_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_string())
 }
 
+/// Read a 2FA code from the controlling terminal, re-prompting until the user
+/// enters exactly 6 digits. Stray terminal bytes (control characters, escape
+/// sequences, padding whitespace) are stripped — only the digits matter — so
+/// the code that reaches Apple's request header is always a clean 6-digit
+/// value (the vendored verify path does `HeaderValue::from_str(&code)
+/// .unwrap()`, which panics on anything else).
+fn read_tty_2fa_code(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, Write};
+    let mut tty = std::fs::File::options().read(true).write(true).open("/dev/tty")?;
+    let mut reader = std::io::BufReader::new(tty.try_clone()?);
+    loop {
+        write!(tty, "{prompt}")?;
+        tty.flush()?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        match sanitize_2fa_code(&line) {
+            Some(code) => return Ok(code),
+            None => {
+                writeln!(tty, "  please enter the 6-digit code from your device (digits only).")?;
+            }
+        }
+    }
+}
+
+/// Keep only the ASCII digits of `line`; `Some` when exactly 6 remain.
+/// Anything else (too short, too long, no digits) is `None` -> re-prompt.
+/// ANSI/CSI escape sequences are stripped first — their parameter digits
+/// (e.g. the "25" in `ESC [ ? 25h`) are not part of the code.
+fn sanitize_2fa_code(line: &str) -> Option<String> {
+    let mut digits = String::new();
+    let mut in_escape = false;
+    let mut in_csi = false; // ESC [ ... : stays escaped until a final byte
+    for c in line.chars() {
+        if in_escape {
+            if !in_csi && c == '[' {
+                in_csi = true;
+            } else if ('@'..='~').contains(&c) {
+                // Final byte: sequence done (covers ESC M-style two-chars too).
+                in_escape = false;
+                in_csi = false;
+            }
+            continue;
+        }
+        match c {
+            '\u{1b}' => in_escape = true,
+            _ if c.is_ascii_digit() => digits.push(c),
+            _ => {} // other control chars / separators: ignored
+        }
+    }
+    (digits.len() == 6).then_some(digits)
+}
+
 /// Read a line with terminal echo **off** (for passwords). `stty` is POSIX and
 /// present on every Linux/macOS terminal.
 fn read_tty_secret(prompt: &str) -> Result<String> {
@@ -549,7 +601,7 @@ async fn signin_attempt<T: AnisetteProvider>(
         match response {
             LoginState::Needs2FAVerification => {
                 response =
-                    account.verify_2fa(read_tty_line("2FA code: ").unwrap_or_default()).await?;
+                    account.verify_2fa(read_tty_2fa_code("2FA code: ").unwrap_or_default()).await?;
             }
             LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
                 // Fire the 2FA delivery in priority order instead of blasting
@@ -602,7 +654,7 @@ async fn signin_attempt<T: AnisetteProvider>(
                 info!("SMS 2FA triggered. No text within a minute? Sign in at appleid.apple.com and force a code send — that code verifies here too, then enter it below.");
                 response = account
                     .verify_sms_2fa(
-                        read_tty_line("2FA code (no SMS? force one at iCloud.com): ").unwrap_or_default(),
+                        read_tty_2fa_code("2FA code (no SMS? force one at iCloud.com): ").unwrap_or_default(),
                         body,
                     )
                     .await?;
@@ -1707,6 +1759,32 @@ mod tests {
             true
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The 2FA code is sanitized to exactly 6 ASCII digits before it reaches
+    /// Apple's request header: stray terminal bytes (escape sequences, control
+    /// chars, padding) are stripped, and anything that isn't 6 digits (too
+    /// short/long, no digits) is rejected so the caller re-prompts. This keeps
+    /// the vendored `HeaderValue::from_str(&code).unwrap()` from ever seeing
+    /// input that would panic it.
+    #[test]
+    fn sanitize_2fa_code_keeps_only_six_digits() {
+        // Clean code.
+        assert_eq!(sanitize_2fa_code("458495"), Some("458495".to_string()));
+        // Trailing newline + padding whitespace (the usual read_line shapes).
+        assert_eq!(sanitize_2fa_code("  458495\r\n"), Some("458495".to_string()));
+        // Stray terminal bytes around the digits are stripped, not fatal.
+        assert_eq!(
+            sanitize_2fa_code("\u{1b}[?25h458495\u{7}"),
+            Some("458495".to_string())
+        );
+        // Digits separated by spaces still count.
+        assert_eq!(sanitize_2fa_code("458 495"), Some("458495".to_string()));
+        // Too short / too long / no digits -> re-prompt.
+        assert_eq!(sanitize_2fa_code("45849"), None);
+        assert_eq!(sanitize_2fa_code("4584955"), None);
+        assert_eq!(sanitize_2fa_code(""), None);
+        assert_eq!(sanitize_2fa_code("abcdef"), None);
     }
 
     /// The quoted reply's tg fields follow Apple's wire format
