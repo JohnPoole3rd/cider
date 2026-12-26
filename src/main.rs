@@ -33,6 +33,7 @@ mod keystore;
 mod os_config;
 mod security;
 mod transport;
+mod vcard;
 
 use std::path::PathBuf;
 use std::sync::Arc;

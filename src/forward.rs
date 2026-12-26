@@ -80,6 +80,10 @@ pub trait ReplySink: Send + Sync {
         question: &str,
         options: &[String],
     ) -> Result<String>;
+    /// Share the bot's contact card (vCard) in the chat — the card is built
+    /// by the bridge from its config + the bot's own address; with the card
+    /// switched off this falls back to a plain message carrying the address.
+    async fn send_vcard(&self, chat_id: i64) -> Result<String>;
     /// Light the typing indicator for `chat_id` ("started typing").
     async fn start_typing(&self, chat_id: i64) -> Result<()>;
     /// Clear the typing indicator for `chat_id` ("stopped typing").
@@ -194,6 +198,15 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                                         sink.note_bot_send(m.chat_id, &guid, Instant::now());
                                     }
                                     Err(e) => log::error!("poll failed: {e:#}"),
+                                }
+                            }
+                            AgentAction::VCard => {
+                                match sink.send_vcard(m.chat_id).await {
+                                    Ok(guid) => {
+                                        log::info!("shared contact card in {}", chat);
+                                        sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                                    }
+                                    Err(e) => log::error!("vcard failed: {e:#}"),
                                 }
                             }
                             // The agent chose silence (or didn't reply).
@@ -386,6 +399,10 @@ impl ReplySink for TransportSink {
         self.transport.create_poll(chat_id, question, options).await
     }
 
+    async fn send_vcard(&self, chat_id: i64) -> Result<String> {
+        self.transport.send_vcard(chat_id).await
+    }
+
     async fn start_typing(&self, chat_id: i64) -> Result<()> {
         self.transport.send_typing(chat_id, true).await
     }
@@ -426,7 +443,7 @@ mod tests {
     }
 
     /// Mock agent that returns a different action per message, so each dispatch
-    /// path (send / none / react / reply / poll / multi) can be asserted.
+    /// path (send / none / react / reply / poll / vcard / multi) can be asserted.
     struct ActionAgent;
 
     #[async_trait]
@@ -449,6 +466,7 @@ mod tests {
                     question: "Q?".into(),
                     options: vec!["a".into(), "b".into()],
                 },
+                "vcard" => AgentAction::VCard,
                 "multi" => AgentAction::Multi(vec![
                     AgentAction::React {
                         reaction: "like".into(),
@@ -477,6 +495,7 @@ mod tests {
         QuotedReply(i64, String, String, String),
         React(i64, String, String, String),
         Poll(i64, String, Vec<String>),
+        VCard(i64),
         TypingStart(i64),
         TypingStop(i64),
     }
@@ -538,6 +557,11 @@ mod tests {
                 .tx
                 .send(SinkEvent::Poll(chat_id, question.to_string(), options.to_vec()));
             Ok(format!("guid-poll-{}", chat_id))
+        }
+
+        async fn send_vcard(&self, chat_id: i64) -> Result<String> {
+            let _ = self.tx.send(SinkEvent::VCard(chat_id));
+            Ok(format!("guid-vcard-{}", chat_id))
         }
 
         async fn start_typing(&self, chat_id: i64) -> Result<()> {
@@ -664,18 +688,18 @@ mod tests {
     }
 
     /// Each action type is dispatched to the right sink method: send / none
-    /// (silent) / react / quoted reply / poll.
+    /// (silent) / react / quoted reply / poll / vcard.
     #[tokio::test]
     async fn each_action_type_is_dispatched_to_the_right_sink_method() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut fwd = Forwarder::new(Arc::new(ActionAgent), Arc::new(RecordingSink { tx }));
 
-        for text in ["send me", "silence", "react", "quote", "poll"] {
+        for text in ["send me", "silence", "react", "quote", "poll", "vcard"] {
             fwd.dispatch(msg(7, text));
         }
 
-        // "silence" produces no sink event, so exactly four actions arrive.
-        let got = drain(&mut rx, 4).await;
+        // "silence" produces no sink event, so exactly five actions arrive.
+        let got = drain(&mut rx, 5).await;
         assert_eq!(
             got,
             vec![
@@ -683,6 +707,7 @@ mod tests {
                 SinkEvent::React(7, "love".into(), "guid-7-react".into(), "react".into()),
                 SinkEvent::QuotedReply(7, "quoted".into(), "guid-7-quote".into(), "quote".into()),
                 SinkEvent::Poll(7, "Q?".into(), vec!["a".into(), "b".into()]),
+                SinkEvent::VCard(7),
             ],
             "each action must map to its sink method, targeting the triggering message"
         );

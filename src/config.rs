@@ -27,6 +27,7 @@ pub struct SidecarConfig {
     pub filtering: FilteringConfig,
     pub engagement: EngagementConfig,
     pub context: ContextConfig,
+    pub vcard: VCardConfig,
     pub security: SecurityConfig,
     pub receipts: ReceiptsConfig,
     pub resilience: ResilienceConfig,
@@ -187,6 +188,35 @@ impl Default for ContextConfig {
             enabled: false,
             lookback_s: 3600,
             max_messages: 50,
+        }
+    }
+}
+
+/// The bot's contact card (vCard): what the agent's `vcard` action shares so
+/// people can save the bot with one tap. The card's address is the bot's own
+/// signed-in handle (email → EMAIL, phone → TEL, both iMessage-typed); only
+/// the presentation is configured here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VCardConfig {
+    /// Share the contact card when the agent asks for it. With this off, the
+    /// `vcard` action falls back to a plain message carrying the bot's
+    /// address.
+    pub enabled: bool,
+    /// Display name on the card (FN).
+    pub name: String,
+    /// Optional photo file (JPEG/PNG/GIF) embedded in the card; empty = no
+    /// photo. Read at send time — a missing or unreadable file degrades to a
+    /// photo-less card rather than failing the send.
+    pub photo: PathBuf,
+}
+
+impl Default for VCardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: "Cider".to_string(),
+            photo: PathBuf::new(),
         }
     }
 }
@@ -364,6 +394,16 @@ impl SidecarConfig {
             self.context.max_messages = v;
         }
 
+        if let Some(v) = env_bool("CIDER_VCARD_ENABLED") {
+            self.vcard.enabled = v;
+        }
+        if let Some(v) = env::var("CIDER_VCARD_NAME").ok().filter(|s| !s.trim().is_empty()) {
+            self.vcard.name = v;
+        }
+        if let Some(v) = env::var("CIDER_VCARD_PHOTO").ok() {
+            self.vcard.photo = v.into();
+        }
+
         if let Some(v) = env_list("CIDER_OWNER_ADDRESSES") {
             self.security.owner_addresses = v;
         }
@@ -458,6 +498,10 @@ context:
   lookback_s: 86400
   max_messages: 100
 
+vcard:
+  enabled: true
+  name: "Cider Bot"
+
 security:
   owner_addresses: ["john@example.com"]
   allowed_senders: ["david@example.com"]
@@ -478,6 +522,8 @@ resilience:
         assert!(cfg.context.enabled);
         assert_eq!(cfg.context.lookback_s, 86400);
         assert_eq!(cfg.context.max_messages, 100);
+        assert!(cfg.vcard.enabled);
+        assert_eq!(cfg.vcard.name, "Cider Bot");
         assert_eq!(cfg.security.owner_addresses, vec!["john@example.com"]);
         assert_eq!(cfg.security.allowed_senders, vec!["david@example.com"]);
         assert!(!cfg.receipts.read);
@@ -506,6 +552,9 @@ resilience:
         assert!(!cfg.context.enabled);
         assert_eq!(cfg.context.lookback_s, 3600);
         assert_eq!(cfg.context.max_messages, 50);
+        // The contact card ships enabled under a default name.
+        assert!(cfg.vcard.enabled);
+        assert_eq!(cfg.vcard.name, "Cider");
         assert!(cfg.receipts.delivery && cfg.receipts.read);
         assert_eq!(cfg.resilience.reconnect_delay_s, 5);
     }

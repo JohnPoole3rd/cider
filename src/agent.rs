@@ -39,6 +39,10 @@ pub enum AgentAction {
         question: String,
         options: Vec<String>,
     },
+    /// Share the bot's generated contact card (vCard) in the chat, so the
+    /// sender can save the bot with one tap. The card is built by the bridge
+    /// from its `vcard:` config + the bot's own signed-in address.
+    VCard,
     /// Several actions performed in one turn, in order (e.g. react to the
     /// message *and* reply to it). The agent emits these as a JSON array (or
     /// an `{"actions": [...]}` object); the forwarder performs them one after
@@ -261,6 +265,7 @@ fn openai_system() -> &'static str {
      the target adds clarity (answering one specific message in a busy group, or the \
      sender asked for a quote) — in a 1:1 chat a plain send is almost always better\n\
      {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll\n\
+     {\"action\":\"vcard\"} — share the bot's contact card (vCard) so the sender can save it; use when someone asks who or what the bot is, or how to reach it\n\
      For react and reply you may add \"target_guid\":\"...\" to act on a specific \
      message: the prompt lists the recent conversation with each message's guid, \
      so you can target any of them; omit target_guid to act on the message you \
@@ -578,6 +583,7 @@ fn parse_action(body: Value) -> Option<AgentAction> {
                 .map(String::from)?;
             let options: Vec<String> = obj
                 .get("options")
+                .or_else(|| obj.get("choices"))
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
@@ -593,6 +599,9 @@ fn parse_action(body: Value) -> Option<AgentAction> {
                 return None;
             }
             Some(AgentAction::Poll { question, options })
+        }
+        "vcard" | "send_vcard" | "contact" | "business_card" | "share_contact" => {
+            Some(AgentAction::VCard)
         }
         other => {
             // Unknown action: fall back to a plain send when text is present,
@@ -743,6 +752,19 @@ mod tests {
                 assert_eq!(target_guid.as_deref(), Some("G-1"));
             }
             other => panic!("expected a React action, got {other:?}"),
+        }
+    }
+
+    /// The vcard action parses from its aliases, carrying no fields.
+    #[test]
+    fn vcard_action_parses_from_aliases() {
+        for name in ["vcard", "send_vcard", "contact", "business_card", "share_contact"] {
+            let body = serde_json::json!({"action": name});
+            assert_eq!(
+                parse_action(body),
+                Some(AgentAction::VCard),
+                "alias {name} should parse as the vcard action"
+            );
         }
     }
 

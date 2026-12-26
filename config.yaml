@@ -108,6 +108,20 @@ context:
   # Cap on how many recent messages are included; the newest are kept.
   max_messages: 500
 
+vcard:
+  # The bot's contact card: when the agent shares it (the `vcard` action),
+  # the bridge generates a vCard 3.0 file from this section plus the bot's
+  # own signed-in address, and sends it as a tappable contact card so people
+  # can save the bot with one tap.
+  enabled: true
+
+  # Display name on the card (FN).
+  name: Cider
+
+  # Optional photo file (JPEG/PNG/GIF) embedded in the card; empty = a
+  # photo-less card. Read at send time — a missing file degrades gracefully.
+  photo: ""
+
 security:
   # Who may talk to the bot.
   #

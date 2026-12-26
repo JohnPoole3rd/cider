@@ -92,8 +92,11 @@ Recognized actions: `send` (the default — plain text), `none` (deliberately
 stay silent), `react` (tapback: `love`/`like`/`dislike`/`laugh`/`emphasize`/
 `question` or an emoji), `reply` (quoted reply — use only when quoting the
 target adds clarity, e.g. answering one specific message in a busy group; in a
-1:1 chat `send` is almost always better), and `poll`
-(`question` + `options`). `react`/`reply` accept an optional `target_guid` —
+1:1 chat `send` is almost always better), `poll`
+(`question` + `options`), and `vcard` (share the bot's generated contact
+card — configured under `vcard:` in config.yaml; the card carries the bot's
+name, its iMessage address, and an optional photo, and lands as a tappable
+"Add to Contacts" card). `react`/`reply` accept an optional `target_guid` —
 any guid from `context`, or omit it to act on the message that triggered this
 call (for a reaction trigger, the reacted-to message). **Several actions in one turn**: return a JSON array of action objects
 (or `{"actions": [...]}`) and they're performed in order — e.g. react to a

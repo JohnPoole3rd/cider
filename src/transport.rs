@@ -40,9 +40,10 @@ use tokio::sync::mpsc;
 
 use rustpush::{
     authenticate_apple, request_update_account, APSConnection, APSState, ArcAnisetteClient,
-    ConversationData, IDSNGMIdentity, IMClient, LoginClientInfo, LoginDelegate, LoginState,
-    Message, MessageInst, MessagePart, MessageType, NormalMessage, OSConfig, PersistAccountData,
-    ReactMessage, ReactMessageType, Reaction, VerifyBody,
+    Attachment, ConversationData, IDSNGMIdentity, IMClient, IndexedMessagePart, LoginClientInfo,
+    LoginDelegate, LoginState, MMCSFile, Message, MessageInst, MessagePart, MessageParts,
+    MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage, ReactMessageType,
+    Reaction, VerifyBody,
 };
 
 use crate::config::SidecarConfig;
@@ -1319,6 +1320,78 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("send: {e}"))?;
+        Ok(inst.id.clone())
+    }
+
+    /// Share the bot's generated contact card (vCard) in a chat: a small
+    /// `.vcf` file uploaded over MMCS, which Apple clients render as a
+    /// tappable contact card the sender can save with one tap. The card is
+    /// built from the `vcard:` config section (name + optional photo) and
+    /// the bot's own signed-in address — the same handle outbound messages
+    /// go out as, so the card always matches how the bot appears in chat.
+    pub async fn send_vcard(&self, chat_id: i64) -> Result<String> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+
+        // With the card switched off, fall back to a plain message carrying
+        // the bot's address.
+        if !self.cfg.vcard.enabled {
+            return self
+                .send_reply(chat_id, format!("You can reach me at {sender}."))
+                .await;
+        }
+
+        // Optional photo, read at send time: a missing or unreadable file
+        // degrades to a photo-less card rather than failing the send.
+        let photo_path: &Path = self.cfg.vcard.photo.as_path();
+        let photo = if photo_path.as_os_str().is_empty() {
+            None
+        } else {
+            match std::fs::read(photo_path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    log::warn!(
+                        "vcard photo {} unreadable ({e}); sending a photo-less card",
+                        photo_path.display()
+                    );
+                    None
+                }
+            }
+        };
+        let vcf = crate::vcard::build_vcard(&self.cfg.vcard.name, &sender, photo.as_deref());
+        let file_name = crate::vcard::vcard_file_name(&self.cfg.vcard.name);
+
+        // MMCS upload — the same path photos take: chunk + sign the bytes,
+        // upload the blob, then reference it from the message.
+        let prepared = MMCSFile::prepare_put(vcf.as_bytes())
+            .await
+            .map_err(|e| anyhow::anyhow!("vcard prepare: {e}"))?;
+        let attachment = Attachment::new_mmcs(
+            &client.conn.resource,
+            &prepared,
+            vcf.as_bytes(),
+            "text/vcard",
+            "public.vcard",
+            &file_name,
+            |_done, _total| {},
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("vcard upload: {e}"))?;
+
+        // Attachment-only message: a file with no caption, exactly what an
+        // iMessage client produces when you attach without typing anything.
+        let msg = NormalMessage {
+            parts: MessageParts(vec![IndexedMessagePart {
+                part: MessagePart::Attachment(attachment),
+                idx: None,
+                ext: None,
+            }]),
+            ..NormalMessage::new(String::new(), MessageType::IMessage)
+        };
+        let mut inst = MessageInst::new(conv, &sender, Message::Message(msg));
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("send vcard: {e}"))?;
         Ok(inst.id.clone())
     }
 
