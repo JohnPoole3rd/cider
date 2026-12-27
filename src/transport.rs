@@ -118,10 +118,11 @@ pub struct Mention {
 }
 
 /// A message *event* as an inbound event: someone edited or unsent a message
-/// instead of writing a new one. `reply_guid` carries the edited/unsent
-/// message's guid, so the engagement gate's reply-to-bot rule engages when
-/// one of the bot's own messages is changed or removed. For edits, the
-/// message's new content rides in the inbound `text`.
+/// instead of writing a new one. The change itself engages the gate (whoever
+/// changed the message wakes the bot); `reply_guid` carries the
+/// edited/unsent message's guid, so the agent can reply to / edit / unsend
+/// exactly that message. For edits, the message's new content rides in the
+/// inbound `text`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageEventInfo {
     /// "edit" or "unsend".
@@ -938,6 +939,12 @@ pub struct ImessageTransport {
     /// The connected client, set by `connect()`. Shared (Arc) so the pump and
     /// `send_reply` can both use it.
     client: Mutex<Option<Arc<IMClient>>>,
+    /// Per-chat recent-message history, shared between the inbound pump (which
+    /// records received messages) and the send methods (which record the bot's
+    /// own sends / edits / unsends / reactions), so the agent's context window
+    /// always shows what the bot did — even when Apple never echoes a send
+    /// back as a push.
+    history: Arc<Mutex<HashMap<i64, VecDeque<HistoryMessage>>>>,
 }
 
 impl ImessageTransport {
@@ -953,6 +960,7 @@ impl ImessageTransport {
             account_handles: Mutex::new(Vec::new()),
             tx,
             client: Mutex::new(None),
+            history: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1458,6 +1466,21 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("send: {e}"))?;
+        // Record the bot's own send in the chat's history so the agent's
+        // context sees it (and can target it) even without an echo push.
+        self.record_bot_history(
+            chat_id,
+            HistoryMessage {
+                sender: Some(sender),
+                text: Some(text),
+                guid: inst.id.clone(),
+                timestamp: Some(now_ms()),
+                is_from_me: true,
+                attachments: Vec::new(),
+                reaction: None,
+                event: None,
+            },
+        );
         Ok(inst.id.clone())
     }
 
@@ -1483,6 +1506,24 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("edit: {e}"))?;
+        // The edited message keeps its guid: record the change as an event
+        // entry keyed on the target, like the pump records inbound events.
+        self.record_bot_history(
+            chat_id,
+            HistoryMessage {
+                sender: Some(sender),
+                text: Some(text),
+                guid: target_guid.to_string(),
+                timestamp: Some(now_ms()),
+                is_from_me: true,
+                attachments: Vec::new(),
+                reaction: None,
+                event: Some(MessageEventInfo {
+                    kind: "edit".to_string(),
+                    target_guid: target_guid.to_string(),
+                }),
+            },
+        );
         Ok(())
     }
 
@@ -1499,6 +1540,24 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("unsend: {e}"))?;
+        // Record the removal as an event entry keyed on the unsent message's
+        // guid, like the pump records inbound events.
+        self.record_bot_history(
+            chat_id,
+            HistoryMessage {
+                sender: Some(sender),
+                text: None,
+                guid: target_guid.to_string(),
+                timestamp: Some(now_ms()),
+                is_from_me: true,
+                attachments: Vec::new(),
+                reaction: None,
+                event: Some(MessageEventInfo {
+                    kind: "unsend".to_string(),
+                    target_guid: target_guid.to_string(),
+                }),
+            },
+        );
         Ok(())
     }
 
@@ -1571,6 +1630,27 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("send vcard: {e}"))?;
+        // Record the card in the chat's history (attachment metadata only —
+        // the vcf bytes aren't worth carrying in the context window).
+        self.record_bot_history(
+            chat_id,
+            HistoryMessage {
+                sender: Some(sender),
+                text: None,
+                guid: inst.id.clone(),
+                timestamp: Some(now_ms()),
+                is_from_me: true,
+                attachments: vec![AttachmentInfo {
+                    mime: "text/vcard".to_string(),
+                    uti: "public.vcard".to_string(),
+                    name: Some(file_name),
+                    size: vcf.len(),
+                    data_base64: None,
+                }],
+                reaction: None,
+                event: None,
+            },
+        );
         Ok(inst.id.clone())
     }
 
@@ -1621,6 +1701,30 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("reaction send: {e}"))?;
+        // Record the bot's own tapback in the chat's history, keyed on the
+        // reacted-to message, like the pump records inbound reactions.
+        self.record_bot_history(
+            chat_id,
+            HistoryMessage {
+                sender: Some(sender),
+                text: None,
+                guid: target_guid.to_string(),
+                timestamp: Some(now_ms()),
+                is_from_me: true,
+                attachments: Vec::new(),
+                reaction: Some(ReactionInfo {
+                    reaction: reaction.to_string(),
+                    added: true,
+                    target_guid: target_guid.to_string(),
+                    target_text: if target_text.is_empty() {
+                        None
+                    } else {
+                        Some(target_text.to_string())
+                    },
+                }),
+                event: None,
+            },
+        );
         Ok(())
     }
 
@@ -1656,6 +1760,21 @@ impl ImessageTransport {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("quoted reply send: {e}"))?;
+        // Record the bot's own quoted reply in the chat's history so the
+        // agent's context sees it (and can target it) without an echo push.
+        self.record_bot_history(
+            chat_id,
+            HistoryMessage {
+                sender: Some(sender),
+                text: Some(text),
+                guid: inst.id.clone(),
+                timestamp: Some(now_ms()),
+                is_from_me: true,
+                attachments: Vec::new(),
+                reaction: None,
+                event: None,
+            },
+        );
         Ok(inst.id.clone())
     }
 
@@ -1701,8 +1820,10 @@ impl ImessageTransport {
         let ctx_enabled = self.cfg.context.enabled;
         let ctx_lookback_s = self.cfg.context.lookback_s;
         let ctx_max = self.cfg.context.max_messages;
+        // Shared per-chat history: the pump records inbound messages into it,
+        // and the send methods record the bot's own actions into it too.
+        let history = self.history.clone();
         tokio::spawn(async move {
-            let mut history: HashMap<i64, VecDeque<HistoryMessage>> = HashMap::new();
             // Every push frame goes into IMClient::handle; real messages
             // (Message::Message) and tapback reactions (Message::React) become
             // InboundMessages (see to_inbound).
@@ -1715,14 +1836,11 @@ impl ImessageTransport {
                                 to_inbound(&inst, &registry, &my_handles, &conn).await
                             {
                                 if ctx_enabled {
-                                    let now_ms = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as u64)
-                                        .unwrap_or(0);
+                                    let mut history = history.lock().unwrap();
                                     inbound.history = push_history(
                                         &mut history,
                                         &inbound,
-                                        now_ms,
+                                        now_ms(),
                                         ctx_lookback_s,
                                         ctx_max,
                                     );
@@ -1759,6 +1877,23 @@ impl ImessageTransport {
             }
             info!("inbound pump stopped");
         });
+    }
+
+    /// Record one of the bot's own actions (a send, edit, unsend, or
+    /// reaction) in a chat's shared history, so the agent's context window
+    /// shows what the bot did — even when Apple never echoes the send back
+    /// as a push. Same aging/cap rules as the pump's inbound recording.
+    fn record_bot_history(&self, chat_id: i64, entry: HistoryMessage) {
+        let now = now_ms();
+        let mut history = self.history.lock().unwrap();
+        let entries = history.entry(chat_id).or_default();
+        entries.push_back(entry);
+        trim_history(
+            entries,
+            now,
+            self.cfg.context.lookback_s,
+            self.cfg.context.max_messages,
+        );
     }
 }
 
@@ -1967,8 +2102,13 @@ fn attach_history(
     lookback_s: u64,
     max: usize,
 ) -> Vec<HistoryMessage> {
-    // Age out anything older than the lookback window (entries with no
-    // timestamp can't be aged — they stay), then cap the count.
+    trim_history(entries, now_ms, lookback_s, max);
+    entries.iter().cloned().collect()
+}
+
+/// Age out anything older than the lookback window (entries with no
+/// timestamp can't be aged — they stay), then cap the count.
+fn trim_history(entries: &mut VecDeque<HistoryMessage>, now_ms: u64, lookback_s: u64, max: usize) {
     if lookback_s > 0 {
         let cutoff = now_ms.saturating_sub(lookback_s.saturating_mul(1000));
         entries.retain(|e| e.timestamp.map_or(true, |t| t >= cutoff));
@@ -1976,7 +2116,14 @@ fn attach_history(
     while entries.len() > max.max(1) {
         entries.pop_front();
     }
-    entries.iter().cloned().collect()
+}
+
+/// Milliseconds since the Unix epoch (0 on clock failure).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Convert a rustpush `MessageInst` into an `InboundMessage`. Returns `None` for

@@ -316,11 +316,19 @@ fn openai_system() -> &'static str {
      on a specific message: the prompt lists the recent conversation with each \
      message's guid, so you can target any of them; omit target_guid to act on \
      the message you are replying to.\n\
-     The triggering message may also be a tapback reaction (someone reacting to a \
-     message instead of writing one) or a message event (someone EDITING or \
-     UNSENDING a message) — the prompt says what happened and to which message; \
-     you may act on it (react / reply / edit / unsend) or stay silent. Images \
-     and voice messages arrive with their bytes inline (image_url / \
+     Rules:\n\
+     - To DO something (react, quote-reply, edit, unsend, poll, share a card, \
+     stay silent), emit that JSON action — never just describe what you did in \
+     plain text. Plain text is only for ordinary chat replies. (Messaging \
+     \"Unsent!\" does nothing; {\"action\":\"unsend\",...} actually removes it.)\n\
+     - The recent-messages list shows your own past messages as [bot] with \
+     their guids — when someone asks you to fix, change, or remove one of your \
+     messages, emit edit / unsend with that message's target_guid.\n\
+     - The triggering message may also be a tapback reaction (someone reacting \
+     to a message instead of writing one) or a message event (someone EDITING \
+     or UNSENDING a message) — the prompt says what happened and to which \
+     message; you may act on it (react / reply / edit / unsend) or stay silent.\n\
+     - Images and voice messages arrive with their bytes inline (image_url / \
      input_audio content parts) — look at them before replying; other \
      attachments (files, oversized media) are described in the text by name, \
      type, and size.\n\
@@ -519,7 +527,9 @@ fn parse_generic_reply(body: Value) -> Option<AgentAction> {
             text: s,
             mentions: vec![],
         }),
-        Value::Object(_) => actions_to_action(parse_actions(body)?),
+        // An action object, an `{"actions": [...]}` wrapper, or a bare array
+        // of action objects — all collapse through `parse_actions`.
+        Value::Object(_) | Value::Array(_) => actions_to_action(parse_actions(body)?),
         _ => None,
     }
 }
@@ -978,6 +988,37 @@ mod tests {
             Some(AgentAction::Send {
                 text: "just words".into(),
                 mentions: vec![]
+            })
+        );
+    }
+
+    /// The generic webhook path accepts the same action shapes: a top-level
+    /// array of action objects (which the docs promise) collapses into a
+    /// Multi, and a single action object works as before.
+    #[test]
+    fn generic_reply_accepts_top_level_action_array() {
+        let body = serde_json::json!([
+            {"action": "react", "reaction": "love", "target_guid": "G1"},
+            {"action": "send", "text": "and this"}
+        ]);
+        match parse_generic_reply(body) {
+            Some(AgentAction::Multi(actions)) => {
+                assert_eq!(actions.len(), 2);
+                assert_eq!(
+                    actions[0],
+                    AgentAction::React {
+                        reaction: "love".into(),
+                        target_guid: Some("G1".into())
+                    }
+                );
+            }
+            other => panic!("expected Multi, got {other:?}"),
+        }
+        // A single action object on the generic path is unchanged.
+        assert_eq!(
+            parse_generic_reply(serde_json::json!({"action": "unsend", "target_guid": "G2"})),
+            Some(AgentAction::Unsend {
+                target_guid: Some("G2".into())
             })
         );
     }

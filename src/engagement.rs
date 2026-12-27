@@ -4,11 +4,14 @@
 //! it does *not* answer every message. It wakes on:
 //!
 //!   1. a whole-word **wake word** ("cider, what time is it?"),
-//!   2. an **inline reply** to one of the bot's own messages — including a
+//!   2. a **message event** — someone **editing or unsending** a message
+//!      (the event carries the changed message's guid as its target; the bot
+//!      wakes on the change itself and decides whether to act, so even your
+//!      own edits/unsends wake it),
+//!   3. an **inline reply** to one of the bot's own messages — including a
 //!      **tapback reaction** on one (a reaction carries the reacted-to
-//!      message's guid as its reply target) or an **edit / unsend** of one
-//!      (the event carries the changed message's guid as its target),
-//!   3. any **1:1 DM** (the sender is already talking directly to it),
+//!      message's guid as its reply target),
+//!   4. any **1:1 DM** (the sender is already talking directly to it),
 //!
 //! and once woken in a chat, it stays engaged for a **sliding conversation
 //! window**: subsequent messages in that chat forward without needing the
@@ -156,13 +159,24 @@ impl EngagementGate {
             return Engagement::Skip;
         }
 
-        // 3. 1:1 DMs engage without a wake word.
+        // 3. A message event — an edit or unsend — wakes the bot on the
+        //    change itself, in groups and DMs alike, even when the changed
+        //    message isn't one of the bot's (e.g. you fixing or removing
+        //    your own text). The event's target guid travels with the
+        //    message, so the agent can reply to / edit / unsend exactly
+        //    that message; the bot then decides whether to act on it.
+        if m.event.is_some() {
+            self.open_window(m.chat_id, now);
+            return Engagement::Engage;
+        }
+
+        // 4. 1:1 DMs engage without a wake word.
         if !m.is_group && self.dm_always_engages {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;
         }
 
-        // 4. Inline reply to one of the bot's own recent messages. (A
+        // 5. Inline reply to one of the bot's own recent messages. (A
         //    reaction carries the reacted-to message's guid as its reply
         //    target, so tapping back on one of the bot's messages engages.)
         if self.respond_to_replies {
@@ -178,7 +192,7 @@ impl EngagementGate {
             }
         }
 
-        // 5. Wake word (whole-word, case-insensitive when configured) — only
+        // 6. Wake word (whole-word, case-insensitive when configured) — only
         //    messages with text can carry one.
         if let Some(text) = m.text.as_deref() {
             if self.wake_patterns.iter().any(|re| re.is_match(text)) {
@@ -523,10 +537,9 @@ mod tests {
         );
     }
 
-    /// Message events (edit / unsend) count as content and engage via the
-    /// inline-reply rule when they target one of the bot's own messages —
-    /// even with no text at all (unsend), and even after the conversation
-    /// window has lapsed.
+    /// Message events (edit / unsend) are wake-able: the change itself
+    /// engages the gate — whoever made it, even with no text at all
+    /// (unsend), and even after the conversation window has lapsed.
     #[test]
     fn edit_and_unsend_events_are_wakeable() {
         let t0 = Instant::now();
@@ -546,6 +559,16 @@ mod tests {
             Engagement::Engage,
             "an edit of a bot message must engage"
         );
+        // ... and the event opened a conversation window: a name-less
+        // follow-up in the same chat continues without re-waking.
+        assert_eq!(
+            g.decide_at(
+                &msg(1, true, "thanks"),
+                expired + Duration::from_secs(60)
+            ),
+            Engagement::Engage,
+            "an event must open the conversation window"
+        );
 
         // An unsend of one of the bot's messages — no text at all — engages
         // too: the event itself is the content.
@@ -564,8 +587,9 @@ mod tests {
             "an unsend of a bot message must engage"
         );
 
-        // An edit of *someone else's* message, with no window open and no
-        // wake word in the new text, stays quiet.
+        // An edit of *someone else's* message engages too — the change
+        // itself is the signal, no wake word needed (e.g. you fixing a typo
+        // in your own message).
         let mut g = gate(&["cider"]);
         let mut other = msg(3, true, "minor typo fix");
         other.event = Some(crate::transport::MessageEventInfo {
@@ -575,8 +599,8 @@ mod tests {
         other.reply_guid = Some("SOMEONE-ELSES-GUID".into());
         assert_eq!(
             g.decide_at(&other, t0),
-            Engagement::Skip,
-            "an edit of a non-bot message must not engage"
+            Engagement::Engage,
+            "an edit of a non-bot message must engage too"
         );
     }
 }

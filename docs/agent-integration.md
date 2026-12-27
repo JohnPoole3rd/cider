@@ -54,6 +54,11 @@ present when the `context:` config section is enabled — each entry carries its
 It's empty when the feature is off. Context entries can also be attachment-only
 messages or tapback reactions (`reaction` set, `text` null); their attachment
 metadata is included but the base64 bytes ride only on the triggering message.
+The bot's **own** actions are recorded too — its sends, edits, unsends, and
+reactions all appear as entries with `is_from_me: true` (edits/unsends carry
+the `event` fields, keyed on the changed message's guid) — so the agent can
+always see and target what it has already said, even when Apple never echoes
+the send back as a push.
 
 **`extra_context`** carries the standing instructions from `agent.extra_context`
 in config.yaml (or `CIDER_AGENT_EXTRA_CONTEXT`) — typed once, sent on *every*
@@ -76,9 +81,9 @@ chat-completions endpoints have no per-field convention.
   or **unsending** a message. Fields: `kind` (`"edit"` | `"unsend"`) and
   `target_guid` (the guid of the changed message — the natural `target_guid`
   for an `edit`/`unsend`/`reply`/`react` action). For edits, `text` carries
-  the message's **new** content; unsends carry no text. Events engage the bot
-  like any message (an event on one of the bot's own messages wakes it even
-  after the conversation window lapsed), so the agent can decide whether to
+  the message's **new** content; unsends carry no text. **Any edit or unsend
+  wakes the bot** — the change itself is the signal, whoever made it (even
+  after the conversation window lapsed) — so the agent can decide whether to
   act on the change or stay silent.
 - **`attachments`** — the message's images/video/audio/files (empty array for
   plain text). Each carries `mime`, `uti`, `name` (when the sender's client

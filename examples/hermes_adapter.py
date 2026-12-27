@@ -40,6 +40,16 @@ PROMPT_TEMPLATE = os.environ.get(
     "PROMPT_TEMPLATE",
     "Reply to this iMessage group chat message. Be brief and natural "
     "(1-3 sentences).\n"
+    "To do more than reply, answer with a JSON action object instead of "
+    "prose: {\"action\":\"react\",\"reaction\":\"love\"} (tapback), "
+    "{\"action\":\"reply\",\"text\":\"...\"} (quoted reply), "
+    "{\"action\":\"edit\",\"text\":\"...\",\"target_guid\":\"...\"} (edit "
+    "a message in place), {\"action\":\"unsend\",\"target_guid\":\"...\"} "
+    "(remove a message), {\"action\":\"poll\",\"question\":\"...\","
+    "\"options\":[\"...\"]} (poll), {\"action\":\"vcard\"} (share the "
+    "bot's contact card), or {\"action\":\"none\"} (stay silent). Omit "
+    "target_guid to act on the message above; the recent-messages list "
+    "below carries a guid for every past message.\n"
     "Chat: {chat_name}\n"
     "From: {sender}\n"
     "Message: {text}",
@@ -117,6 +127,41 @@ def describe(msg):
     return "(no text)"
 
 
+def render_context(msg):
+    """The chat's recent messages (oldest first), each with the guid the
+    agent should target — including the bot's own (is_from_me), so it can
+    edit/unsend/react to what it already said."""
+    lines = []
+    for h in msg.get("context") or []:
+        who = "bot" if h.get("is_from_me") else (h.get("sender") or "unknown")
+        target = (
+            (h.get("reaction") or {}).get("target_guid")
+            or (h.get("event") or {}).get("target_guid")
+            or h.get("guid")
+        )
+        lines.append(f"[{who}]: {describe(h)} (guid: {target})")
+    if not lines:
+        return ""
+    return (
+        "\n\nRecent messages in this chat (oldest first — use these guids "
+        "as target_guid):\n" + "\n".join(lines)
+    )
+
+
+def wrap_reply(reply):
+    """The bridge's webhook response shape: pass a JSON action reply through
+    as-is (the bridge performs the action); wrap plain prose as a send."""
+    try:
+        v = json.loads(reply)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {"text": reply}
+    if isinstance(v, dict) and (
+        "action" in v or "actions" in v or "text" in v or "reply" in v
+    ):
+        return v
+    return {"text": reply}
+
+
 def materialize_attachments(msg):
     """Write the attachments whose webhook payload carries inline bytes
     (`data_base64` — image/audio ones) to files under ATTACH_DIR, so the agent
@@ -152,6 +197,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if HERMES_MODE == "http":
+                prompt += render_context(msg)
                 reply = call_hermes_http(prompt, msg)
             else:
                 paths = materialize_attachments(msg)
@@ -160,6 +206,7 @@ class Handler(BaseHTTPRequestHandler):
                         "\n\nAttachment files (open them to see/hear what "
                         "was sent):\n" + "\n".join(paths)
                     )
+                prompt += render_context(msg)
                 reply = call_hermes_cli(prompt)
         except FileNotFoundError:
             reply = f"[adapter] {HERMES_CMD} not found — is Hermes Agent installed and on PATH?"
@@ -169,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps({"text": reply}).encode())
+        self.wfile.write(json.dumps(wrap_reply(reply)).encode())
 
     def log_message(self, fmt, *args):  # keep it quiet
         pass
