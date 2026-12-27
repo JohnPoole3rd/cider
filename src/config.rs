@@ -37,11 +37,9 @@ pub struct SidecarConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
-    /// Path to the fabricated hardware identity JSON (made by `cider init`).
-    /// Reuse it across sign-ins — regenerating breaks device continuity.
-    pub hardware_identity: PathBuf,
     /// Where tokens / IDS identity / activation state persist between runs.
-    /// A leading `~` is expanded.
+    /// A leading `~` is expanded. The fabricated hardware identity lives
+    /// here too (`hardware-identity.json`), generated on first run.
     pub state_dir: PathBuf,
     /// The device's hostname / display name — what Apple shows for this device
     /// in the account's device list (Messages "this device", appleid.apple.com).
@@ -54,7 +52,6 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            hardware_identity: PathBuf::from("hardware-identity.json"),
             state_dir: PathBuf::from("~/.local/share/cider"),
             name: "cider".to_string(),
         }
@@ -109,7 +106,9 @@ impl Default for AgentConfig {
     }
 }
 
-/// Which chats/messages reach the engagement gate at all.
+/// Which chats/messages reach the engagement gate at all. The bot's own
+/// echoes are always skipped (not configurable — the agent sees the bot's
+/// own actions in the history window instead).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FilteringConfig {
@@ -117,8 +116,6 @@ pub struct FilteringConfig {
     pub chat_filter: Vec<i64>,
     /// Only engage inside group chats (skip 1:1 DMs entirely).
     pub group_only: bool,
-    /// Don't react to the bot's own outgoing messages.
-    pub skip_from_me: bool,
 }
 
 impl Default for FilteringConfig {
@@ -126,7 +123,6 @@ impl Default for FilteringConfig {
         Self {
             chat_filter: Vec::new(),
             group_only: true,
-            skip_from_me: true,
         }
     }
 }
@@ -333,16 +329,12 @@ impl SidecarConfig {
 
     /// Expand a leading `~` in the path fields (YAML values may use it).
     fn expand_paths(&mut self) {
-        self.device.hardware_identity = expand_tilde(&self.device.hardware_identity);
         self.device.state_dir = expand_tilde(&self.device.state_dir);
     }
 
     /// Env vars override the YAML/default values. Every key keeps working
     /// exactly as before the config file existed.
     fn apply_env_overrides(&mut self) {
-        if let Some(v) = env::var("CIDER_HW_IDENTITY").ok() {
-            self.device.hardware_identity = PathBuf::from(v);
-        }
         if let Some(v) = env::var("CIDER_STATE_DIR").ok() {
             self.device.state_dir = PathBuf::from(v);
         }
@@ -377,9 +369,6 @@ impl SidecarConfig {
         }
         if let Some(v) = env_bool("CIDER_GROUP_ONLY") {
             self.filtering.group_only = v;
-        }
-        if let Some(v) = env_bool("CIDER_SKIP_FROM_ME") {
-            self.filtering.skip_from_me = v;
         }
 
         if let Some(v) = env_list("CIDER_WAKE_WORDS") {
@@ -558,10 +547,9 @@ resilience:
     fn minimal_config_uses_defaults() {
         let cfg = SidecarConfig::from_yaml("{}").expect("empty yaml parses");
         assert_eq!(cfg.device.name, "cider");
-        assert_eq!(cfg.device.hardware_identity, PathBuf::from("hardware-identity.json"));
+        assert_eq!(cfg.device.state_dir, PathBuf::from("~/.local/share/cider"));
         assert_eq!(cfg.agent.timeout_s, 60);
         assert!(cfg.filtering.group_only);
-        assert!(cfg.filtering.skip_from_me);
         assert_eq!(cfg.engagement.wake_words, vec!["cider"]);
         assert_eq!(cfg.engagement.window_s, 300);
         // Attaching the history to the payload is opt-in: off by default,
@@ -589,15 +577,13 @@ resilience:
     /// Tilde expansion for the path fields.
     #[test]
     fn tilde_paths_expand() {
-        let mut cfg = SidecarConfig::from_yaml(
-            "device:\n  state_dir: ~/.local/share/cider\n  hardware_identity: ~/hw.json\n",
-        )
-        .expect("yaml parses");
+        let mut cfg =
+            SidecarConfig::from_yaml("device:\n  state_dir: ~/.local/share/cider\n")
+                .expect("yaml parses");
         cfg.expand_paths();
         // With HOME set in the test env, ~ becomes the home dir; either way
         // the result must not start with "~/" anymore.
         assert!(!cfg.device.state_dir.to_string_lossy().starts_with("~/"));
-        assert!(!cfg.device.hardware_identity.to_string_lossy().starts_with("~/"));
         assert!(cfg.device.state_dir.to_string_lossy().ends_with(".local/share/cider"));
     }
 }

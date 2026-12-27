@@ -26,8 +26,9 @@ message to your agent's webhook.
     (≈20 people)    ◄───────────────►  ◄───────────────►   (webhook)
                     one Rust binary
 
-    cider init   →  fabricate a device identity
-    cider run    →  sign in → receive → filter → POST to webhook → send reply
+    cider init   →  (optional) customize the fabricated device identity
+    cider run    →  fabricate an identity if none exists → sign in → receive
+                    → filter → POST to webhook → send reply
 
     speaks Apple's APNs + IDS protocols   ·   no Mac, no VM
 ```
@@ -57,10 +58,8 @@ identity, so one `cider run` doesn't need babysitting.
 # 1. build — vendors rustpush, generates FairPlay certs, compiles the binary
 ./build.sh
 
-# 2. fabricate a stable device identity (keep it; don't regenerate between sign-ins)
-./target/release/cider init --seed mybot
-
-# 3. sign in + bridge (first run prompts at the TTY for Apple ID + password + 2FA)
+# 2. sign in + bridge (first run prompts at the TTY for Apple ID + password + 2FA;
+#    the device identity is fabricated automatically on first run)
 CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
   ./target/release/cider run
 ```
@@ -79,7 +78,7 @@ cider/
 ├── Cargo.toml                 ← path deps on the vendored rustpush (remote-clearadi)
 ├── build.rs                   ← linker glue for the vendored C deps (open-absinthe/qemu)
 ├── build.sh                   ← vendor rustpush + apply patches + FairPlay certs + cargo build
-├── hardware-identity.example.json  ← template; `cider init` writes hardware-identity.json
+├── hardware-identity.example.json  ← shape of the device identity (auto-fabricated in the state dir)
 ├── config.example.yaml          ← commented config template; copy to config.yaml
 ├── certs/fairplay-identity/   ← FairPlay (Apple-chain) identity used at albert activation
 ├── patches/                   ← deltas onto the vendored repos (rustpush / apple-private-apis / open-absinthe)

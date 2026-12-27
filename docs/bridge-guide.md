@@ -41,12 +41,9 @@ in Apple's real FairPlay certs under `vendor/rustpush/certs/fairplay/` if you ha
 ```bash
 ./build.sh                           # -> target/release/cider
 
-# 1. fabricate a device identity (keep it stable — don't regenerate between sign-ins)
-./target/release/cider init --seed mybot --out hardware-identity.json
-
-# 2. sign in + run (the FIRST run prompts at the TTY for Apple ID + password + 2FA)
+# sign in + run (the FIRST run prompts at the TTY for Apple ID + password + 2FA;
+# the device identity is fabricated automatically and persisted in the state dir)
 CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
-CIDER_HW_IDENTITY=hardware-identity.json \
 ./target/release/cider run
 ```
 
@@ -63,15 +60,13 @@ commented template); env vars override the file. Key knobs, all with working def
 |---|---|---|
 | `CIDER_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
 | `CIDER_AGENT_PROVIDER` | `generic` | wire format: `generic` or `openai` |
-| `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
-| `CIDER_STATE_DIR` | `~/.local/share/cider` | where tokens / IDS identity / activation / anisette ADI persist |
 | `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
+| `CIDER_STATE_DIR` | `~/.local/share/cider` | where tokens / IDS identity / activation / anisette ADI persist (incl. the fabricated hardware identity) |
 | `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
 | `CIDER_WAKE_WORDS` | `cider` | comma-separated wake phrases (group chats) |
 | `CIDER_HISTORY_CONTEXT` | `false` | attach recent messages to each webhook call |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
 | `CIDER_GROUP_ONLY` | `true` | only reply inside group chats |
-| `CIDER_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
 | `CIDER_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
 
 Full list: [`setup-guide.md`](setup-guide.md#configuration).
@@ -85,10 +80,15 @@ Full list: [`setup-guide.md`](setup-guide.md#configuration).
 ## Hardware identity
 
 rustpush presents your process as an Apple device, so it needs a plausible, self-consistent
-identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** — no Mac required:
+identity (serial, MLB, UDID, MAC, model). **It's fabricated automatically**: the first `cider run`
+generates one and persists it in the state dir
+(`~/.local/share/cider/hardware-identity.json`), reusing it across sign-ins. No Mac required.
+
+Optional — `cider init` fabricates one up front if you want a specific model or a reproducible
+seed (it writes to the same state-dir location unless `--out` says otherwise):
 
 ```bash
-./target/release/cider init --seed myproject --out hardware-identity.json
+./target/release/cider init --seed myproject --model MacBookPro16,1
 ```
 
 `hardware-identity.example.json` shows the shape. Fields map onto rustpush's `OSConfig` trait
@@ -113,7 +113,8 @@ identity (serial, MLB, UDID, MAC, model). **You fabricate it from public data** 
 
 ## From identity to signed-in bot
 
-1. `cider init` → one consistent identity (above).
+1. The device identity is fabricated automatically on first run and persisted in the state dir
+   (see *Hardware identity* above).
 2. Anisette data (device-fingerprint headers) is minted **in-process** by cider's built-in
    ClearADI provisioner — pure local crypto: a one-time provisioning exchange against Apple's
    GSA, then per-request OTP generation with no network. No third-party server; the machine

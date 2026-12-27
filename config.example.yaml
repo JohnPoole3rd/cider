@@ -6,8 +6,7 @@
 
 device:
   name: cider                            # what Apple shows for this device
-  hardware_identity: hardware-identity.json  # from `cider init`; keep it stable
-  state_dir: ~/.local/share/cider         # tokens + session state persist here
+  state_dir: ~/.local/share/cider         # tokens, session state + the fabricated hardware identity persist here
 
 agent:
   webhook_url: ""                         # POST each message here; empty = don't forward
@@ -20,7 +19,7 @@ agent:
 filtering:
   chat_filter: []                         # integer chat ids to bridge; empty = all chats
   group_only: true                        # true = group chats only, skip 1:1 DMs
-  skip_from_me: true                      # ignore the bot's own outgoing messages
+                                          # (the bot's own echoes are always skipped)
 
 engagement:
   wake_words: ["cider"]                   # whole-word wake phrases (group chats)

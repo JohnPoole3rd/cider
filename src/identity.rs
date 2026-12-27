@@ -95,12 +95,12 @@ pub struct HardwareIdentity {
 
 impl HardwareIdentity {
     /// Load + parse the identity JSON. Fails loudly if missing or malformed, since
-    /// a wrong identity breaks activation in subtle ways.
+    /// a wrong identity breaks activation in subtle ways. (`cmd_run` fabricates
+    /// and persists one automatically when the file is missing.)
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| {
             format!(
-                "reading hardware identity at {} (create one with `cider init --out {}`)",
-                path.display(),
+                "reading hardware identity at {} (missing or unreadable — `cider run` fabricates one if absent)",
                 path.display()
             )
         })?;

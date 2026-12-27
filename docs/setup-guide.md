@@ -48,26 +48,27 @@ protoc --version     # protobuf compiler
 Produces `target/release/cider` — the whole bridge in one binary. (Add
 `--check` to `build.sh` for a fast type-check instead of a full build.)
 
-## 2. Fabricate a hardware identity
+## 2. Device identity (automatic)
 
 rustpush presents your Linux process as an Apple device, so it needs a plausible, self-consistent
-identity (serial, MLB, UDID, MAC, model). The `init` command generates one from public format
-conventions — no Mac required:
+identity (serial, MLB, UDID, MAC, model). **You don't need to do anything**: the first `cider run`
+fabricates one and persists it in the state dir (`~/.local/share/cider/hardware-identity.json`),
+then reuses it across sign-ins — regenerating it would make Apple see a "new device" every time.
+
+Optional — if you want a specific model or a reproducible identity, `cider init` writes one for
+you (to the same state-dir location unless you point it elsewhere):
 
 ```bash
-./target/release/cider init --seed mybot --out hardware-identity.json
+./target/release/cider init --seed mybot --model MacBookPro16,1
 ./target/release/cider init --list-models   # see the model table
 ```
 
-See [`bridge-guide.md`](../bridge-guide.md) for the field → `OSConfig` mapping. **Keep this
-set stable** — reuse it across sign-ins; don't regenerate between them, or Apple sees a "new
-device" every time.
+See [`bridge-guide.md`](bridge-guide.md) for the field → `OSConfig` mapping.
 
 ## 3. Sign in + run
 
 ```bash
 CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
-CIDER_HW_IDENTITY=hardware-identity.json \
 ./target/release/cider run
 ```
 
@@ -98,11 +99,9 @@ Settings live in `config.yaml` (path via `CIDER_CONFIG`, default `./config.yaml`
 | `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
 | `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
 | `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
-| `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
-| `CIDER_STATE_DIR` | `~/.local/share/cider` | tokens / IDS identity / activation / anisette ADI persist here |
+| `CIDER_STATE_DIR` | `~/.local/share/cider` | tokens / IDS identity / activation / anisette ADI persist here (incl. the fabricated hardware identity) |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
 | `CIDER_GROUP_ONLY` | `true` | only reply inside group chats |
-| `CIDER_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
 | `CIDER_WAKE_WORDS` | `cider` | comma-separated wake phrases (group chats) |
 | `CIDER_ENGAGEMENT_WINDOW_S` | `300` | conversation-window length after each engage |
 | `CIDER_HISTORY_CONTEXT` | `false` | attach the chat's recent messages to each webhook call |

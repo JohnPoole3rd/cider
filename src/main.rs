@@ -2,7 +2,8 @@
 //!
 //! One binary, two commands:
 //!
-//!   * `init`  — fabricate a hardware identity JSON and exit (no sign-in).
+//!   * `init`  — (optional) fabricate a hardware identity JSON and exit; `run`
+//!              fabricates and persists one automatically if none exists.
 //!   * `run`   — (default) sign into Apple, register the device, then forward
 //!              every inbound group message to an AI agent webhook and send the
 //!              agent's reply back over iMessage.
@@ -72,7 +73,7 @@ enum Command {
         /// Seed for a reproducible identity (int or string)
         #[arg(long)]
         seed: Option<String>,
-        /// Write the JSON here (default: hardware-identity.json)
+        /// Write the JSON here (default: <state_dir>/hardware-identity.json)
         #[arg(long, short)]
         out: Option<PathBuf>,
         /// Print the known model table and exit
@@ -116,7 +117,13 @@ fn cmd_init(
     }
 
     let id = HardwareIdentity::generate(model.as_deref(), seed.as_deref());
-    let path = out.unwrap_or_else(|| PathBuf::from("hardware-identity.json"));
+    // Default: the state dir's identity file — where `cider run` looks for
+    // it (and fabricates one automatically if missing).
+    let cfg = SidecarConfig::load()?;
+    let path = out.unwrap_or_else(|| cfg.device.state_dir.join("hardware-identity.json"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     id.to_json_file(&path)?;
 
     println!("Fabricated Apple hardware identity");
@@ -128,6 +135,7 @@ fn cmd_init(
     println!("  MAC (ROM)            : {}   (rom: {})", id.mac, id.mac_rom);
     println!();
     println!("Reuse this set across sign-ins; don't regenerate between them.");
+    println!("`cider run` reuses this file automatically — no init step required.");
     println!("Wrote JSON -> {}", path.display());
     Ok(())
 }
@@ -154,7 +162,21 @@ async fn cmd_run() -> Result<()> {
     // (sign-in, IDS identity, APS activation) — rustpush panics with
     // "GLOBAL not initialized" otherwise.
     keystore::init(&cfg.device.state_dir)?;
-    let identity = HardwareIdentity::load(&cfg.device.hardware_identity)?;
+    // The hardware identity lives in the state dir and is fabricated on
+    // first run if absent — nothing for the user to create or point at.
+    let identity_path = cfg.device.state_dir.join("hardware-identity.json");
+    let identity = if identity_path.exists() {
+        HardwareIdentity::load(&identity_path)?
+    } else {
+        let id = HardwareIdentity::generate(None, None);
+        id.to_json_file(&identity_path)?;
+        log::info!(
+            "fabricated a new hardware identity ({}) at {}",
+            id.product_type,
+            identity_path.display()
+        );
+        id
+    };
     let os_config = MacBotConfig::new(identity, cfg.device.name.clone());
 
     // Wire the transport: an mpsc channel carries inbound messages from the
@@ -279,13 +301,14 @@ async fn cmd_run() -> Result<()> {
     Ok(())
 }
 
-/// The bridge's basic filtering policy: skip the bot's own
-/// echo, honor group_only + chat_filter, and require *some* content — text,
+/// The bridge's basic filtering policy: skip the bot's own echo (always —
+/// the agent sees the bot's own actions in the history window instead),
+/// honor group_only + chat_filter, and require *some* content — text,
 /// attachments, a tapback reaction, or a message event (edit / unsend; an
 /// image-only, reaction-only, or event-only message is still a message).
 /// (Security + engagement gating happens after this, in the forwarder.)
 fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
-    if cfg.filtering.skip_from_me && m.is_from_me {
+    if m.is_from_me {
         return false;
     }
     if cfg.filtering.group_only && !m.is_group {
@@ -331,7 +354,7 @@ mod tests {
     /// engagement gates like a written one would.
     #[test]
     fn should_forward_accepts_text_attachments_and_reactions() {
-        let mut cfg = SidecarConfig::default();
+        let cfg = SidecarConfig::default();
         // Plain text.
         assert!(should_forward(&cfg, &msg(Some("hey bot"))));
         // Attachment-only (no text): a picture is still a message.
@@ -364,11 +387,10 @@ mod tests {
         assert!(!should_forward(&cfg, &msg(None)), "contentless message must drop");
         // Blank text only: drop.
         assert!(!should_forward(&cfg, &msg(Some("   "))), "blank text must drop");
-        // The bot's own echo: drop (skip_from_me defaults false in Default,
-        // so flip it on for this check).
+        // The bot's own echo: always dropped — the agent sees the bot's own
+        // actions in the history window instead.
         let mut echo = msg(Some("bot words"));
         echo.is_from_me = true;
-        cfg.filtering.skip_from_me = true;
         assert!(!should_forward(&cfg, &echo), "bot echo must drop");
     }
 }
