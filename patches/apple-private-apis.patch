@@ -34,7 +34,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/icloud-auth/src/client.rs b/icloud-auth/src/client.rs
-index 34591f0..9271460 100644
+index 34591f0..1304793 100644
 --- a/icloud-auth/src/client.rs
 +++ b/icloud-auth/src/client.rs
 @@ -104,7 +104,7 @@ where
@@ -46,16 +46,41 @@ index 34591f0..9271460 100644
  pub struct PersistAccountData {
      pub username: String,
      pub first_name: Option<String>,
-@@ -132,7 +132,7 @@ impl PersistAccountData {
+@@ -132,10 +132,10 @@ impl PersistAccountData {
      }
  }
  
 -#[derive(Serialize, Deserialize)]
 +#[derive(Serialize, Deserialize, Clone)]
  pub struct FetchedToken {
-     token: String,
-     expiration: SystemTime,
-@@ -201,6 +201,19 @@ pub struct VerifyBody {
+-    token: String,
+-    expiration: SystemTime,
++    pub token: String,
++    pub expiration: SystemTime,
+ }
+ 
+ pub struct AppleAccount<T: AnisetteProvider> {
+@@ -180,6 +180,19 @@ pub enum LoginState {
+     NeedsLogin,
+ }
+ 
++/// Outcome of a silent token/PET refresh: either the refreshed token is ready,
++/// or the silent re-login landed on a 2FA challenge the caller must resolve
++/// (via the identity-token verification endpoints) before the session is fully
++/// usable. The challenge path still persists fresh tokens — resolving the
++/// challenge is what completes the session, not what produces them.
++#[derive(Debug)]
++pub enum RefreshOutcome {
++    /// The token (e.g. a fresh PET) is ready — no challenge to drive.
++    Pet(String),
++    /// The re-login needs a 2FA challenge resolved before post-login.
++    Challenge(LoginState),
++}
++
+ #[derive(Serialize, Debug, Clone)]
+ struct VerifyCode {
+     code: String,
+@@ -201,6 +214,19 @@ pub struct VerifyBody {
      security_code: Option<VerifyCode>
  }
  
@@ -75,7 +100,7 @@ index 34591f0..9271460 100644
  #[derive(Serialize)]
  #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
  pub enum GenerateVerificationTokenRequest {
-@@ -229,6 +242,11 @@ pub struct TrustedPhoneNumber {
+@@ -229,6 +255,11 @@ pub struct TrustedPhoneNumber {
  pub struct AuthenticationExtras {
      #[serde(default)]
      pub trusted_phone_numbers: Vec<TrustedPhoneNumber>,
@@ -87,7 +112,7 @@ index 34591f0..9271460 100644
      pub recovery_url: Option<String>,
      pub cant_use_phone_number_url: Option<String>,
      pub dont_have_access_url: Option<String>,
-@@ -239,6 +257,17 @@ pub struct AuthenticationExtras {
+@@ -239,6 +270,17 @@ pub struct AuthenticationExtras {
      pub new_state: Option<LoginState>,
  }
  
@@ -105,7 +130,7 @@ index 34591f0..9271460 100644
  // impl Send2FAToDevices {
  //     pub fn send_2fa_to_devices(&self) -> LoginResponse {
  //         self.account.send_2fa_to_devices().unwrap()
-@@ -264,14 +293,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
+@@ -264,14 +306,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
  impl<T: AnisetteProvider> AppleAccount<T> {
  
      pub fn new_with_anisette(client_info: LoginClientInfo, anisette:  ArcAnisetteClient<T>, persisted: Option<PersistAccountData>, update_persist: Box<dyn FnMut(&PersistAccountData) + Send + Sync>) -> Result<Self, crate::Error> {
@@ -135,7 +160,7 @@ index 34591f0..9271460 100644
  
          Ok(AppleAccount {
              client,
-@@ -345,8 +387,45 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -345,8 +400,45 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                      response = _self.verify_2fa(tfa_closure()).await?
                  }
                  LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
@@ -183,34 +208,45 @@ index 34591f0..9271460 100644
                  }
                  LoginState::NeedsSMS2FAVerification(body) => {
                      response = _self.verify_sms_2fa(tfa_closure(), body).await?
-@@ -370,6 +449,57 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -370,6 +462,68 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          self.persisted.as_ref()?.tokens.get("com.apple.gs.idms.pet").map(|t| &t.token).cloned()
      }
  
-+    /// Whether the persisted session can resume without 2FA: the PET is either
-+    /// still valid, or expired within `grace`. Apple's idmsa edge is lenient
-+    /// with recently-issued PETs, and a consistent machine identity plus the
-+    /// long-lived HB token keep the session fundamentally sound — so a PET that
-+    /// expired moments-to-hours ago should still let a restart skip the 2FA
-+    /// challenge rather than force a full re-sign-in. This is the resume
-+    /// fast-path gate: when true, cider skips the GSA SRP + 2FA flow and goes
-+    /// straight to post-login (delegates, IDS, APNs). Once the PET ages past the
-+    /// grace window this returns false and the caller falls back to a full
-+    /// sign-in.
-+    pub fn has_resumable_pet(&self, grace: Duration) -> bool {
-+        match self
-+            .persisted
-+            .as_ref()
-+            .and_then(|p| p.tokens.get("com.apple.gs.idms.pet"))
-+        {
-+            Some(t) => {
-+                let now = SystemTime::now();
-+                // Still valid (expiry in the future), OR expired within the grace
-+                // window (Apple accepts recently-issued PETs past nominal TTL).
++    /// Whether the persisted session can resume without re-entering
++    /// credentials. The gate is about *credential material*, not PET freshness
++    /// alone: a session is resumable when it either (a) carries a still-fresh
++    /// PET (unexpired, or expired within `grace` — Apple's idmsa edge is
++    /// lenient with recently-issued PETs), so no round trip is needed at all,
++    /// or (b) carries a mechanism that can mint a fresh PET without a password
++    /// prompt — the stored pre-hashed password (the silent-refresh path
++    /// re-logs in with it) or a still-valid long-lived HB token. A stale PET
++    /// with credentials therefore triggers a refresh rather than gating the
++    /// resume away: a consistent machine identity plus the long-lived HB token
++    /// keep the session fundamentally sound, so an idle session should resume
++    /// (or silently refresh) instead of forcing a full re-sign-in. This is the
++    /// resume fast-path gate: when true, cider skips the GSA SRP + 2FA flow
++    /// (or drives it silently, refreshing the PET first) and goes straight to
++    /// post-login (delegates, IDS, APNs).
++    pub fn has_resumable_session(&self, grace: Duration) -> bool {
++        let Some(p) = self.persisted.as_ref() else {
++            return false;
++        };
++        let now = SystemTime::now();
++        // A fresh PET needs no round trip.
++        let pet_fresh = p
++            .tokens
++            .get("com.apple.gs.idms.pet")
++            .is_some_and(|t| {
 +                t.expiration.duration_since(now).is_ok() || t.expiration > now - grace
-+            }
-+            None => false,
-+        }
++            });
++        // Otherwise a credential mechanism must exist for the silent refresh
++        // to mint a fresh PET without a password prompt.
++        let has_credentials = !p.hashed_password.is_empty()
++            || p
++                .tokens
++                .get("com.apple.gs.idms.hb")
++                .is_some_and(|t| t.expiration.duration_since(now).is_ok());
++        pet_fresh || has_credentials
 +    }
 +
 +    /// Ensure a valid PET for the delegate step, refreshing it if stale.
@@ -219,29 +255,139 @@ index 34591f0..9271460 100644
 +    /// the idmsa edge 401s at the delegate step. If the stored PET is still
 +    /// unexpired we keep it (no round trip); otherwise we mint a fresh one from
 +    /// the persisted session via [`Self::get_token`], which reuses the stored
-+    /// username + hashed password — so there is no password prompt, and 2FA is
-+    /// only re-triggered if Apple challenges it. This is what keeps a restart on
-+    /// the no-prompt resume fast path regardless of how long the session was
-+    /// idle, instead of handing the delegate a stale PET and eating a 401.
-+    pub async fn refresh_pet(&mut self) -> Result<String, Error> {
++    /// username + hashed password — so there is no password prompt. When that
++    /// silent re-login lands on a 2FA challenge, the challenge comes back as
++    /// [`RefreshOutcome::Challenge`] for the caller to resolve (the fresh PET
++    /// is already persisted), instead of being swallowed as an auth failure.
++    /// Transient errors propagate so the connect loop can retry with
++    /// re-provisioning rather than flattening to a fatal auth failure.
++    pub async fn refresh_pet(&mut self) -> Result<RefreshOutcome, Error> {
 +        // Fast path: the stored PET hasn't expired, so there is nothing to mint.
 +        if let Some(p) = self.persisted.as_ref() {
 +            if let Some(t) = p.tokens.get("com.apple.gs.idms.pet") {
 +                if t.expiration.duration_since(SystemTime::now()).is_ok() {
-+                    return Ok(t.token.clone());
++                    return Ok(RefreshOutcome::Pet(t.token.clone()));
 +                }
 +            }
 +        }
 +        // Stale (or absent): mint a fresh PET from the persisted session.
-+        self.get_token("com.apple.gs.idms.pet")
-+            .await
-+            .ok_or(Error::AuthSrp)
++        self.get_token("com.apple.gs.idms.pet").await
 +    }
 +
      pub fn get_name(&self) -> (String, String) {
          (
              self.persisted.as_ref().unwrap().first_name.clone().unwrap(),
-@@ -698,6 +828,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -377,30 +531,57 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         )
+     }
+ 
+-    pub async fn get_token(&mut self, token: &str) -> Option<String> {
+-        let persisted = self.persisted.as_ref()?;
+-        let has_valid_token = if !persisted.tokens.is_empty() {
+-            let data = persisted.tokens.get(token)?; // if it's not here, we don't have one
+-            
+-            data.expiration.elapsed().is_err()
+-        } else {
+-            false
+-        };
++    /// Fetch `token`, minting it via a silent credential re-login when stale.
++    /// Returns [`RefreshOutcome::Pet`] when the token is ready (kept or freshly
++    /// minted), or [`RefreshOutcome::Challenge`] when the silent re-login
++    /// landed on a 2FA challenge the caller must resolve — the re-login has
++    /// already minted fresh tokens into the persisted session either way.
++    /// Transient errors propagate as [`Error`] so callers can retry rather
++    /// than treat a network blip as an auth failure.
++    pub async fn get_token(&mut self, token: &str) -> Result<RefreshOutcome, Error> {
++        let persisted = self.persisted.as_ref().ok_or(Error::AuthSrp)?;
++        let has_valid_token = persisted
++            .tokens
++            .get(token)
++            .is_some_and(|data| data.expiration.elapsed().is_err());
+         if !has_valid_token {
+             // we've elapsed, get new tokens...
+             let username = persisted.username.clone();
+             let hashed_password = persisted.hashed_password.clone();
+-            match self.login_email_pass(&username, hashed_password.as_ref()).await {
+-                Ok(LoginState::LoggedIn) => {},
+-                _err => {
+-                    error!("Failed to refresh tokens, state {_err:?}");
+-                    return None
++            match self
++                .login_email_pass(&username, hashed_password.as_ref())
++                .await?
++            {
++                LoginState::LoggedIn => {}
++                // A challenge is not a failure: hand it back so the caller can
++                // drive it through the verification machinery.
++                state => {
++                    info!("silent token refresh for {token} landed on a 2FA challenge");
++                    return Ok(RefreshOutcome::Challenge(state));
+                 }
+             }
+         }
+-        let persisted = self.persisted.as_ref()?;
++        let persisted = self.persisted.as_ref().ok_or(Error::AuthSrp)?;
++        let t = persisted.tokens.get(token).ok_or(Error::AuthSrp)?;
++        Ok(RefreshOutcome::Pet(t.token.clone()))
++    }
+ 
+-        Some(persisted.tokens.get(token)?.token.to_string())
++    /// Fetch `token` as a bare string for header purposes, flattening the
++    /// [`RefreshOutcome`] so the internal GSA helpers don't each have to drive
++    /// a challenge: on [`RefreshOutcome::Challenge`] the silent re-login has
++    /// already persisted the fresh token (the challenge only decides how the
++    /// *session* completes), so the persisted value is still valid to use.
++    /// Transient errors propagate; only a missing token falls back to `err`.
++    async fn get_token_str(&mut self, token: &str, err: Error) -> Result<String, Error> {
++        match self.get_token(token).await? {
++            RefreshOutcome::Pet(t) => Ok(t),
++            RefreshOutcome::Challenge(_) => self
++                .persisted
++                .as_ref()
++                .and_then(|p| p.tokens.get(token))
++                .map(|t| t.token.clone())
++                .ok_or(err),
++        }
+     }
+ 
+     pub async fn generate_verification_token(&mut self, request: GenerateVerificationTokenRequest) -> Result<String, Error> {
+@@ -411,7 +592,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+         gsa_headers.extend(valid_anisette.get_generate_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
+         
+-        let token = self.get_token("com.apple.gs.idms.hb").await.ok_or(Error::HappyBirthdayError)?;
++        let token = self.get_token_str("com.apple.gs.idms.hb", Error::HappyBirthdayError).await?;
+         gsa_headers.insert("X-Apple-HB-Token", HeaderValue::from_str(&base64::encode(format!("{}:{}", self.persisted.as_ref().unwrap().adsid, token))).unwrap());
+         gsa_headers.insert("X-Apple-I-UrlSwitch-Info", HeaderValue::from_str(&base64::encode(format!("{}:generateVerificationToken", self.persisted.as_ref().unwrap().adsid))).unwrap());
+         
+@@ -464,7 +645,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+             let identity_token = base64::encode(format!("{}:{}", dsid, token));
+             gsa_headers.insert("X-Apple-Identity-Token", HeaderValue::from_str(&identity_token).unwrap());
+         } else {
+-            let token = self.get_token("com.apple.gs.idms.hb").await.ok_or(Error::HappyBirthdayError)?;
++            let token = self.get_token_str("com.apple.gs.idms.hb", Error::HappyBirthdayError).await?;
+             gsa_headers.insert("X-Apple-HB-Token", HeaderValue::from_str(&base64::encode(format!("{}:{}", self.persisted.as_ref().unwrap().adsid, token))).unwrap());
+         }
+         
+@@ -529,7 +710,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+             HeaderValue::from_str("text/x-xml-plist").unwrap(),
+         );
+ 
+-        let token = self.get_token("com.apple.gs.idms.hb").await.ok_or(Error::HappyBirthdayError)?;
++        let token = self.get_token_str("com.apple.gs.idms.hb", Error::HappyBirthdayError).await?;
+ 
+         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+         gsa_headers.extend(valid_anisette.get_postdata_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
+@@ -636,7 +817,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+             HeaderValue::from_str("text/x-xml-plist").unwrap(),
+         );
+ 
+-        let token = self.get_token("com.apple.gs.idms.hb").await.ok_or(Error::HappyBirthdayError)?;
++        let token = self.get_token_str("com.apple.gs.idms.hb", Error::HappyBirthdayError).await?;
+ 
+         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
+         gsa_headers.extend(valid_anisette.get_takedown_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
+@@ -698,6 +879,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
          gsa_headers.extend(valid_anisette.get_gsservice_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
  
@@ -264,7 +410,7 @@ index 34591f0..9271460 100644
          let request_id = Uuid::new_v4().to_string().to_uppercase();
  
          let header = RequestHeader {
-@@ -720,8 +866,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -720,8 +917,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -280,7 +426,7 @@ index 34591f0..9271460 100644
  
          let res = self
              .client
-@@ -784,14 +935,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -784,14 +986,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -326,7 +472,7 @@ index 34591f0..9271460 100644
          let err_check = Self::check_error(&res);
          if err_check.is_err() {
              return Err(err_check.err().unwrap());
-@@ -846,6 +1021,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -846,6 +1072,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              }
          }
  
@@ -348,7 +494,7 @@ index 34591f0..9271460 100644
          Ok(LoginState::LoggedIn)
      }
  
-@@ -870,28 +1060,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -870,28 +1111,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      pub async fn send_2fa_to_devices(&self) -> Result<LoginState, crate::Error> {
@@ -423,7 +569,7 @@ index 34591f0..9271460 100644
          let body = VerifyBody {
              phone_number: PhoneNumber {
                  id: phone_id
-@@ -900,19 +1118,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -900,19 +1169,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              security_code: None
          };
  
@@ -483,7 +629,7 @@ index 34591f0..9271460 100644
      }
  
      pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
-@@ -932,13 +1182,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -932,13 +1233,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          let resp = req.bytes().await?;
          info!("Got gsa auth extras {:?}", str::from_utf8(&resp).unwrap());
          let mut new_state: AuthenticationExtras = serde_json::from_slice(&resp)?;
@@ -499,7 +645,7 @@ index 34591f0..9271460 100644
                  },
                  mode: "sms".to_string(),
                  security_code: None
-@@ -1110,6 +1360,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -1110,6 +1411,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
@@ -507,6 +653,19 @@ index 34591f0..9271460 100644
          let res = match res.get("Status") {
              Some(plist::Value::Dictionary(d)) => d,
              _ => &res,
+diff --git a/icloud-auth/src/lib.rs b/icloud-auth/src/lib.rs
+index a4e8e28..b1d4e9e 100644
+--- a/icloud-auth/src/lib.rs
++++ b/icloud-auth/src/lib.rs
+@@ -2,7 +2,7 @@ pub mod anisette;
+ mod client;
+ use std::fmt::Display;
+ 
+-pub use client::{AppleAccount, PersistAccountData, FetchedToken, LoginState, TrustedPhoneNumber, AuthenticationExtras, VerifyBody, CircleSendMessage, GenerateVerificationTokenRequest};
++pub use client::{AppleAccount, PersistAccountData, FetchedToken, RefreshOutcome, LoginState, TrustedPhoneNumber, AuthenticationExtras, VerifyBody, CircleSendMessage, GenerateVerificationTokenRequest};
+ pub use omnisette::{LoginClientInfo, default_provider, ArcAnisetteClient, DefaultAnisetteProvider};
+ 
+ 
 diff --git a/omnisette/src/anisette_clearadi.rs b/omnisette/src/anisette_clearadi.rs
 index 4612aae..adf2e02 100644
 --- a/omnisette/src/anisette_clearadi.rs

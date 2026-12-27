@@ -43,7 +43,7 @@ use rustpush::{
     Attachment, ConversationData, IDSNGMIdentity, IMClient, IndexedMessagePart, LoginClientInfo,
     LoginDelegate, LoginState, MMCSFile, Message, MessageInst, MessagePart, MessageParts,
     MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage, ReactMessageType,
-    Reaction, VerifyBody,
+    Reaction, RefreshOutcome, VerifyBody,
 };
 
 use crate::config::SidecarConfig;
@@ -561,29 +561,33 @@ fn is_auth_failure(msg: &str) -> bool {
 /// the PET-freshness mechanism: the resume path calls `AppleAccount::refresh_pet`
 /// before post-login, which keeps a still-valid PET and mints a fresh one (from
 /// the stored credentials, no prompt) when it has expired — so the delegate step
-/// never sees a stale PET even within this window. The ~30-min bound only decides
-/// how long a session can sit idle before a full re-sign-in is preferable to
-/// resuming it.
+/// never sees a stale PET even within this window; if that silent re-login
+/// lands on a 2FA challenge, the challenge is driven to completion through the
+/// same state machine as a full sign-in (fresh tokens are already persisted).
+/// The ~30-min bound only decides how long a session can sit idle before a
+/// full re-sign-in is preferable to resuming it.
 const RESUME_PET_GRACE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// The resume gate: a persisted session is reusable *without* re-entering
 /// credentials when it belongs to the account being signed in (matching
-/// username, non-empty ADSID, non-zero DSID) **and** its PET is still resumable
-/// (unexpired, or expired within the grace window). The PET-resumability check
-/// lives on the account ([`rustpush::AppleAccount::has_resumable_pet`]); this
-/// pure predicate is the rest of the decision, factored out so it is trivially
-/// unit-testable. When it returns false the caller falls back to a full GSA SRP
-/// + 2FA sign-in. A session that passes the gate still gets its PET refreshed
-/// (via [`rustpush::AppleAccount::refresh_pet`]) before the delegate step, so the
+/// username, non-empty ADSID, non-zero DSID) **and** it carries material to
+/// mint a fresh PET without a prompt — a fresh PET, or credentials (the
+/// stored hashed password or a valid long-lived HB token) the silent refresh
+/// can re-login with. The credential check lives on the account
+/// ([`rustpush::AppleAccount::has_resumable_session`]); this pure predicate is
+/// the rest of the decision, factored out so it is trivially unit-testable.
+/// When it returns false the caller falls back to a full GSA SRP + 2FA
+/// sign-in. A session that passes the gate still gets its PET refreshed (via
+/// [`rustpush::AppleAccount::refresh_pet`]) before the delegate step, so the
 /// idmsa edge never sees a stale PET.
 fn persisted_session_resumable(
     persisted_username: &str,
     apple_id: &str,
     adsid: &str,
     dsid: u64,
-    pet_valid: bool,
+    session_resumable: bool,
 ) -> bool {
-    persisted_username == apple_id && !adsid.is_empty() && dsid != 0 && pet_valid
+    persisted_username == apple_id && !adsid.is_empty() && dsid != 0 && session_resumable
 }
 
 // ------------------------------------------------------------------ sign-in
@@ -638,10 +642,10 @@ async fn signin_attempt<T: AnisetteProvider>(
     // flow reuses the stored username + hashed password, so only a 2FA code is
     // re-entered, not the full credentials. This is what keeps a restart from
     // re-prompting for 2FA on every test.
-    let pet_resumable = account.has_resumable_pet(RESUME_PET_GRACE);
+    let session_resumable = account.has_resumable_session(RESUME_PET_GRACE);
     let resumable = !force_full
         && account.persisted.as_ref().map_or(false, |p| {
-            persisted_session_resumable(&p.username, apple_id, &p.adsid, p.dsid, pet_resumable)
+            persisted_session_resumable(&p.username, apple_id, &p.adsid, p.dsid, session_resumable)
         });
     if resumable {
         // A stored PET ages past its ~5-min TTL and 401s at the idmsa delegate
@@ -649,15 +653,25 @@ async fn signin_attempt<T: AnisetteProvider>(
         // resuming. `refresh_pet` keeps a still-valid PET as-is and only mints a
         // new one (from the stored credentials, no prompt) when it has expired —
         // so a restart stays on the no-prompt fast path no matter how long the
-        // session was idle. If the refresh itself needs a challenge we can't
-        // satisfy silently, fall through to the full sign-in below.
+        // session was idle. If that silent re-login lands on a 2FA challenge the
+        // fresh tokens are already persisted, so the challenge is driven to
+        // completion through the shared state machine instead of discarding the
+        // session; only a transient refresh failure falls through to the full
+        // sign-in below.
         match account.refresh_pet().await {
-            Ok(_) => {
+            Ok(RefreshOutcome::Pet(_)) => {
                 log::info!(
                     "resuming persisted session for {apple_id} (PET fresh, no 2FA prompt) — \
                      skipping GSA + 2FA"
                 );
                 return Ok(account);
+            }
+            Ok(RefreshOutcome::Challenge(state)) => {
+                log::info!(
+                    "resuming persisted session for {apple_id}: silent refresh needs a 2FA \
+                     challenge — driving it to completion"
+                );
+                return drive_login_state(account, state, apple_id, &password_hash).await;
             }
             Err(e) => {
                 log::warn!(
@@ -667,7 +681,22 @@ async fn signin_attempt<T: AnisetteProvider>(
         }
     }
 
-    let mut response = account.login_email_pass(apple_id, &password_hash).await?;
+    let initial = account.login_email_pass(apple_id, &password_hash).await?;
+    drive_login_state(account, initial, apple_id, &password_hash).await
+}
+
+/// Drive a login state machine to completion: resolve 2FA challenges (reading
+/// codes from /dev/tty as needed) until the session is `LoggedIn`, or usable
+/// via a persisted PET for `NeedsExtraStep`. Shared by the full sign-in path
+/// and the resume fast-path — a silent refresh that lands on a challenge is
+/// resolved through exactly the same machinery.
+async fn drive_login_state<T: AnisetteProvider>(
+    mut account: rustpush::AppleAccount<T>,
+    initial_state: LoginState,
+    apple_id: &str,
+    password_hash: &[u8],
+) -> Result<rustpush::AppleAccount<T>> {
+    let mut response = initial_state;
     loop {
         match response {
             LoginState::Needs2FAVerification => {

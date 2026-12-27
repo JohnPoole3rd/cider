@@ -50,10 +50,48 @@ index d9b2d36..1b5b9c1 100644
      
      let parsed: Value = plist::from_bytes(captures[1].as_bytes())?;
 diff --git a/src/auth.rs b/src/auth.rs
-index 3d5e7d9..dfab4b6 100644
+index 3d5e7d9..e2e296f 100644
 --- a/src/auth.rs
 +++ b/src/auth.rs
-@@ -217,6 +217,13 @@ impl<T: AnisetteProvider> TokenProvider<T> {
+@@ -4,7 +4,7 @@ use aes::{cipher::consts::U16, Aes128};
+ use cloudkit_proto::{octagon_pairing_message::{self, Step5}, CuttlefishPeer, OctagonPairingMessage, OctagonWrapper, SignedInfo};
+ use deku::{DekuRead, DekuWrite};
+ use hkdf::Hkdf;
+-use icloud_auth::{AppleAccount, CircleSendMessage, GenerateVerificationTokenRequest, LoginState};
++use icloud_auth::{AppleAccount, CircleSendMessage, GenerateVerificationTokenRequest, LoginState, RefreshOutcome};
+ use keystore::{KeystoreAccessRules, KeystoreDigest, KeystorePadding, KeystorePublicKey, KeystoreSignKey, RsaKey};
+ use log::{debug, info, warn};
+ use omnisette::{AnisetteClient, AnisetteProvider};
+@@ -182,7 +182,27 @@ impl<T: AnisetteProvider> TokenProvider<T> {
+     }
+ 
+     pub async fn get_gsa_token(&self, token: &str) -> Option<String> {
+-        self.account.lock().await.get_token(token).await
++        // Bind first: a MutexGuard born in the match scrutinee would live
++        // through every arm, and tokio's Mutex is not reentrant.
++        let outcome = self.account.lock().await.get_token(token).await;
++        match outcome {
++            Ok(RefreshOutcome::Pet(t)) => Some(t),
++            // The silent refresh has already persisted the fresh token even
++            // when it landed on a 2FA challenge — the challenge decides how
++            // the *session* completes, not the token's validity.
++            Ok(RefreshOutcome::Challenge(_)) => self
++                .account
++                .lock()
++                .await
++                .persisted
++                .as_ref()
++                .and_then(|p| p.tokens.get(token))
++                .map(|t| t.token.clone()),
++            Err(e) => {
++                warn!("get_gsa_token({token}) refresh failed: {e:#}");
++                None
++            }
++        }
+     }
+ 
+     pub async fn get_gsa_email(&self) -> Option<String> {
+@@ -217,6 +237,13 @@ impl<T: AnisetteProvider> TokenProvider<T> {
  pub struct IDSDelegateResponse {
      pub auth_token: String,
      pub profile_id: String,
@@ -67,7 +105,7 @@ index 3d5e7d9..dfab4b6 100644
  }
  
  #[derive(Deserialize, Serialize)]
-@@ -389,18 +396,21 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+@@ -389,18 +416,21 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
      //     password: pet.to_string()
      // };
  
@@ -92,7 +130,7 @@ index 3d5e7d9..dfab4b6 100644
      let base_headers = account.anisette.lock().await.get_headers().await?.clone();
      let mut anisette_headers: HeaderMap = base_headers.into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), b.parse().unwrap())).collect();
  
-@@ -408,20 +418,111 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+@@ -408,20 +438,111 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
          anisette_headers.insert("Cookie", HeaderValue::from_str(cookie).unwrap());
      }
  
@@ -214,7 +252,7 @@ index 3d5e7d9..dfab4b6 100644
      let parsed_dict = parsed.as_dictionary().unwrap();
  
      if let Some(error) = parsed_dict.get("localizedError") {
-@@ -456,6 +557,13 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
+@@ -456,6 +577,13 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
  
      let delegates = parsed_dict.get("delegates").unwrap().as_dictionary().unwrap();
  
@@ -228,7 +266,7 @@ index 3d5e7d9..dfab4b6 100644
      let mut mme: Option<MobileMeDelegateResponse> = get_delegate(delegates, "com.apple.mobileme")?;
  
      if let Some(mme) = &mut mme {
-@@ -479,7 +587,11 @@ struct AuthCertRequest {
+@@ -479,7 +607,11 @@ struct AuthCertRequest {
  #[derive(Deserialize)]
  struct AuthCertResponse {
      status: u64,
@@ -241,7 +279,7 @@ index 3d5e7d9..dfab4b6 100644
  }
  
  fn generate_auth_csr(user_id: &str) -> Result<(RsaKey, Vec<u8>), PushError> {
-@@ -547,11 +659,18 @@ async fn authenticate(os_config: &dyn OSConfig, user_id: &str, request: Value, u
+@@ -547,11 +679,18 @@ async fn authenticate(os_config: &dyn OSConfig, user_id: &str, request: Value, u
          return Err(PushError::CertError(plist::from_bytes(&resp)?))
      }
  
@@ -261,7 +299,7 @@ index 3d5e7d9..dfab4b6 100644
          registration: HashMap::new(),
          user_type,
          protocol_version: os_config.get_protocol_version(),
-@@ -572,7 +691,18 @@ pub struct AuthPhone {
+@@ -572,7 +711,18 @@ pub struct AuthPhone {
  }
  
  pub async fn authenticate_apple(ids_delegate: IDSDelegateResponse, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
@@ -281,7 +319,7 @@ index 3d5e7d9..dfab4b6 100644
  }
  
  pub async fn authenticate_phone(number: &str, phone: AuthPhone, os_config: &dyn OSConfig) -> Result<IDSUser, PushError> {
-@@ -671,6 +801,7 @@ pub async fn authenticate_smsless(auth: &PhoneNumberResponse, host: &str, os_con
+@@ -671,6 +821,7 @@ pub async fn authenticate_smsless(auth: &PhoneNumberResponse, host: &str, os_con
      Ok(IDSUser {
          auth_keypair: keypair,
          user_id: user_id.to_string(),
@@ -461,11 +499,15 @@ index cf9420b..7edf9a4 100644
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 0b64545..0f216da 100644
+index 0b64545..19ca7fe 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -39,7 +39,7 @@ use std::fmt::Debug;
- pub use icloud_auth::{DefaultAnisetteProvider, FetchedToken, PersistAccountData, GenerateVerificationTokenRequest, default_provider, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber};
+@@ -36,10 +36,10 @@ pub mod mmcsp {
+ use std::collections::HashMap;
+ use std::fmt::Debug;
+ 
+-pub use icloud_auth::{DefaultAnisetteProvider, FetchedToken, PersistAccountData, GenerateVerificationTokenRequest, default_provider, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber};
++pub use icloud_auth::{DefaultAnisetteProvider, FetchedToken, PersistAccountData, RefreshOutcome, GenerateVerificationTokenRequest, default_provider, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber};
  
  pub use util::{DebugRwLock, DebugMutex};
 -use activation::ActivationInfo;
