@@ -48,9 +48,12 @@ group-chat messages to an AI agent webhook.
   (ring's `default_provider()` is deprecated for lacking PQ support).
 - Anisette is in-process (ClearADI) under the `remote-clearadi` feature:
   `DefaultAnisetteProvider = ClearADIClient`. The provider is built once, outside the
-  retry loop, bound to the hardware UDID. On `-29004`/`-80044`/`-80045` (identity
-  refusal) re-provision a fresh ADI machine against the same stable device identity;
-  transient errors retry the same machine.
+  retry loop, bound to the hardware UDID. On a restart it **reuses** the persisted machine
+  record (`anisette/state.plist`) when present, so the device keeps one coherent story and
+  the persisted session material stays bound to the same machine (the silent `apptokens`
+  mint depends on that binding); only on `-29004`/`-80044`/`-80045` (identity refusal) does
+  it re-provision a fresh ADI machine against the same stable device identity (the
+  re-provision path drops `state.plist` first); transient errors retry the same machine.
 - Agent webhook contract: each *engaging* inbound message is POSTed as JSON (incl.
   `is_owner` + `owner_addresses` so the agent can weigh whose instructions to trust); a
   reply of `{"text": ...}`, `{"reply": ...}`, `{"message": ...}`, or a bare string is sent

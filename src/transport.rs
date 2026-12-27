@@ -515,25 +515,36 @@ fn is_retryable_signin(msg: &str) -> bool {
     identity_refusal || transient_network || transient_anisette || transient_2fa || transient_parse
 }
 
-/// Build a *fresh* in-process anisette client bound to the stable hardware
-/// device identity — the remedy when Apple refuses the current ADI machine
-/// ([`is_identity_refusal`]). The machine record (mid / client secret /
-/// metadata / rinfo) is re-provisioned against Apple's GSA, but the
-/// keychain identifier — and hence `X-Mme-Device-Id` / `X-Apple-I-MD-LU` —
-/// stays the same, so the re-provisioned machine still tells Apple one
+/// Build an in-process anisette client bound to the stable hardware device
+/// identity. On a restart it *reuses* the persisted machine record when one
+/// exists, so the device keeps telling Apple one coherent story and — crucially
+/// for silent resume — the persisted session material stays bound to the same
+/// anisette machine: the lightweight `apptokens` mint then succeeds with no 2FA
+/// prompt, instead of re-rolling Apple's ~50%-per-machine `-29004` refusal
+/// lottery on every restart. When no record exists yet (first run, or a
+/// re-provision that wiped it) it binds a fresh machine to the hardware UUID —
+/// the machine record (mid / client secret / metadata / rinfo) is provisioned
+/// against Apple's GSA, but the keychain identifier (and hence `X-Mme-Device-Id`
+/// / `X-Apple-I-MD-LU`) stays the same, so the machine still tells Apple one
 /// coherent device story (exactly how a real Mac behaves when its disk is
-/// erased: same IOPlatformUUID, fresh anisette identity). Callers drop the
-/// stale persisted machine record before/alongside this so the next
-/// `get_anisette_headers` call mints the fresh one.
+/// erased: same IOPlatformUUID, fresh anisette identity). Callers that intend a
+/// genuine re-provision drop the stale persisted record before/alongside this so
+/// the next `get_anisette_headers` call mints a fresh one.
 fn fresh_anisette_client(
     login_info: &LoginClientInfo,
     anisette_dir: &Path,
     device_uuid: &str,
 ) -> ArcAnisetteClient<DefaultAnisetteProvider> {
+    // Reuse the persisted machine when one exists (stable identity across
+    // restarts → the session material stays bound to it → silent mint);
+    // otherwise bind a fresh machine to the hardware UUID.
+    let config_path = anisette_dir.join("state.plist");
+    let state: AnisetteState = plist::from_file(&config_path)
+        .unwrap_or_else(|_| AnisetteState::with_device_uuid(device_uuid));
     Arc::new(tokio::sync::Mutex::new(AnisetteClient::new(DefaultAnisetteProvider {
         login_info: login_info.clone(),
         configuration_path: anisette_dir.to_path_buf(),
-        state: Some(AnisetteState::with_device_uuid(device_uuid)),
+        state: Some(state),
     })))
 }
 
