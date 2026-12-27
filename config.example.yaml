@@ -1,0 +1,53 @@
+# cider — example configuration.
+#
+# Copy to config.yaml and adjust. Every key is optional (omit = the built-in
+# default shown here); env vars override the file (e.g. CIDER_AGENT_WEBHOOK_URL).
+# Apple credentials are typed at the TTY on first run — never stored here.
+
+device:
+  name: cider                            # what Apple shows for this device
+  hardware_identity: hardware-identity.json  # from `cider init`; keep it stable
+  state_dir: ~/.local/share/cider         # tokens + session state persist here
+
+agent:
+  webhook_url: ""                         # POST each message here; empty = don't forward
+  provider: generic                       # generic | openai (any OpenAI-compatible server)
+  model: ""                               # openai provider only; empty = server default
+  extra_context: ""                       # standing instructions sent on every call
+  webhook_headers: {}                     # e.g. Authorization: "Bearer change-me"
+  timeout_s: 60                           # max wait for the agent's reply
+
+filtering:
+  chat_filter: []                         # integer chat ids to bridge; empty = all chats
+  group_only: true                        # true = group chats only, skip 1:1 DMs
+  skip_from_me: true                      # ignore the bot's own outgoing messages
+
+engagement:
+  wake_words: ["cider"]                   # whole-word wake phrases (group chats)
+  case_insensitive: true
+  window_s: 300                           # conversation window after each engage
+  require_wake_word: true                 # false = every message engages
+  dm_always_engages: true                 # 1:1 DMs engage without a wake word
+  respond_to_replies: true                # inline replies to the bot engage without one
+
+history:
+  context: false                          # attach recent messages to each webhook call
+  lookback_s: 3600                        # how far back (seconds; 86400 = one day)
+  max_messages: 50                        # cap on entries kept; newest win
+
+vcard:
+  enabled: true                           # the agent can share the bot's contact card
+  name: Cider                             # card display name
+  photo: ""                               # optional JPEG/PNG/GIF path embedded in the card
+
+security:
+  owner_addresses: []                     # extra owners (account addresses are automatic)
+  allowed_senders: []                     # who may trigger the agent; empty = owners only
+  require_allowed_senders: true           # false = anyone can message the bot
+
+receipts:
+  delivery: true                          # send Delivered receipts back
+  read: true                              # send Read receipts back
+
+resilience:
+  reconnect_delay_s: 5                    # retry delay after a failed sign-in

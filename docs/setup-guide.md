@@ -5,21 +5,33 @@ End-to-end: build → hardware identity → sign-in → group chat → webhook �
 ## 0. Prerequisites (Linux host)
 
 - Rust toolchain (rustpush needs **Rust 1.95+**) + the Protocol Buffers compiler (`protoc`).
-- An Apple ID for the bot (eligible for iMessage, with access to its 2FA). A **dedicated** Apple ID
-  is cleanest — it keeps the bot's identity separate from your personal account — but the email and
-  phone behind it can be everyday ones.
-- An **SMS-capable phone number** to activate iMessage on that Apple ID. Your personal mobile works
-  fine (2FA codes land on it); a cheap prepaid SIM or VoIP number is only needed if you want to keep
-  the bot's number fully separate. The email can be added as a send/receive address *after*
-  activation.
+- An iMessage-capable identity for the bot. You have two easy options:
+
+  **Option A — add an address or number to your existing Apple account** *(easiest)*.
+  If you already have an Apple account, add a spare email address (a `+` alias works, e.g.
+  `you+imessagebot@gmail.com`) or a second phone number to it — under Messages → Settings →
+  *Send & Receive*, or at appleid.apple.com — with iMessage enabled for it. Then sign cider in
+  with your account and pick that address/number as the bot's identity when prompted. Finally,
+  **switch that address off on your own devices** (uncheck it under *Send & Receive*) so group
+  messages to the bot don't also land on your phone/Mac — no double messages.
+
+  **Option B — create a brand-new Apple ID just for the bot.** The cleanest separation: the bot
+  is its own identity and nothing is shared with your personal account. The catch: a fresh Apple
+  ID may not have iMessage enabled yet, and getting iMessage activated on one *without an Apple
+  device* can be tricky — Apple's activation flow wants an SMS-capable phone number attached and
+  tends to assume an iPhone/iPad/Mac is present. Budget some patience (or a cheap prepaid/VoIP
+  number) if you go this route.
+
+  Whichever you pick: the bot's address must be able to receive mail/SMS (for activation and 2FA),
+  you need access to its 2FA codes, and it can't already be the login of another Apple ID.
 
 > **Will the bot get banned?** Not by the email/number you pick — those don't trigger bans. Bans come
 > from *behavior*: spamming, mass-adding people, or getting reported. For a ~20-person group where the
-> bot replies at a sane rate, risk is low. Two things to keep in mind: (1) the bot's Apple ID **email
-> must be unique** — it can't already be the login of another Apple ID (if your Gmail is your personal
-> Apple ID, use a fresh one or a `+` alias like `you+imessagebot@gmail.com`); (2) the only trade-off of
-> reusing your personal number is *blast radius* — if the bot were ever flagged, the taint could stick
-> to your number's reputation. Rate-limit replies and let the group know it's a bot, and you're fine.
+> bot replies at a sane rate, risk is low. Two things to keep in mind: (1) the bot's login address
+> **must be unique** (if your Gmail is your personal Apple ID, use a fresh one or a `+` alias);
+> (2) the only trade-off of reusing your personal number is *blast radius* — if the bot were ever
+> flagged, the taint could stick to your number's reputation. Rate-limit replies and let the group
+> know it's a bot, and you're fine.
 
 ```bash
 # sanity checks
@@ -30,7 +42,6 @@ protoc --version     # protobuf compiler
 ## 1. Build
 
 ```bash
-cd rustpush
 ./build.sh           # vendors rustpush, generates FairPlay certs, cargo build --release
 ```
 
@@ -60,10 +71,11 @@ CIDER_HW_IDENTITY=hardware-identity.json \
 ./target/release/cider run
 ```
 
-`run` (the default — you can also omit it) signs the bot into the **dedicated Apple ID** like
+`run` (the default — you can also omit it) signs the bot into its Apple identity like
 first-time Messages setup on a new Mac: Apple ID + password + 2FA (typed at the TTY, never in
 env/argv) → GSA login → device activation → IDS registration. It persists tokens and re-registers
-itself on later runs, so **only the first run is interactive**.
+itself on later runs, so **only the first run is interactive**. On first sign-in you pick which
+address the bot presents (the spare one you added, or the new Apple ID).
 
 > Prereq: **Contact Key Verification off** on the bot's Apple ID — it's opt-in and off by default,
 > so usually there's nothing to do (just confirm). Expect a "new device signed in" notification — normal.
@@ -71,21 +83,36 @@ itself on later runs, so **only the first run is interactive**.
 Send a test message to the group from another phone — the bridge should POST it to your agent
 webhook and send the reply back.
 
-### Configuration (all env)
+### Configuration
 
-Every setting has a working default; set what you need:
+Settings live in `config.yaml` (path via `CIDER_CONFIG`, default `./config.yaml`) — copy
+[`config.example.yaml`](../config.example.yaml) as a commented template. Every key is optional
+(omit = built-in default), and env vars override the file, so you can keep secrets out of it:
 
 | Env | Default | What |
 |---|---|---|
 | `CIDER_AGENT_WEBHOOK_URL` | *(empty)* | where to POST each inbound message (the agent) |
-| `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
-| `CIDER_STATE_DIR` | `~/.local/share/cider` | tokens / IDS identity / activation / anisette ADI persist here |
-| `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
+| `CIDER_AGENT_PROVIDER` | `generic` | wire format: `generic` or `openai` (OpenAI-compatible server) |
+| `CIDER_AGENT_MODEL` | *(empty)* | model name (openai provider only) |
+| `CIDER_AGENT_EXTRA_CONTEXT` | *(empty)* | standing instructions sent on every call |
 | `CIDER_AGENT_TIMEOUT_S` | `60` | how long to wait for the agent to reply |
 | `CIDER_AGENT_WEBHOOK_HEADERS` | *(empty)* | JSON object of extra headers (e.g. an auth token) |
+| `CIDER_DEVICE_NAME` | `cider` | the device name Apple shows |
+| `CIDER_HW_IDENTITY` | `./hardware-identity.json` | path to the fabricated identity JSON |
+| `CIDER_STATE_DIR` | `~/.local/share/cider` | tokens / IDS identity / activation / anisette ADI persist here |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
 | `CIDER_GROUP_ONLY` | `true` | only reply inside group chats |
 | `CIDER_SKIP_FROM_ME` | `true` | don't react to the bot's own outgoing messages |
+| `CIDER_WAKE_WORDS` | `cider` | comma-separated wake phrases (group chats) |
+| `CIDER_ENGAGEMENT_WINDOW_S` | `300` | conversation-window length after each engage |
+| `CIDER_HISTORY_CONTEXT` | `false` | attach the chat's recent messages to each webhook call |
+| `CIDER_HISTORY_LOOKBACK_S` | `3600` | how far back the history window reaches |
+| `CIDER_HISTORY_MAX_MESSAGES` | `50` | cap on history entries kept |
+| `CIDER_VCARD_ENABLED` | `true` | share the bot's contact card when asked |
+| `CIDER_VCARD_NAME` | `Cider` | name on the contact card |
+| `CIDER_VCARD_PHOTO` | *(empty)* | photo file embedded in the card |
+| `CIDER_OWNER_ADDRESSES` | *(empty)* | extra owner addresses (account addresses are automatic) |
+| `CIDER_ALLOWED_SENDERS` | *(empty = owners only)* | senders allowed to trigger the agent |
 | `CIDER_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
 
 ### Run as a service (systemd)

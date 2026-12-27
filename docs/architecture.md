@@ -36,8 +36,9 @@
 
 rustpush is a Rust *library*, not a daemon — so `cider` wraps it into one self-contained
 program. A single process does everything: sign-in, registration, inbound pump, filtering, the
-agent webhook, and replies. No subprocesses, no IPC, no second language to run. Configuration is
-env-driven (no config file to parse), with working defaults.
+agent webhook, and replies. No subprocesses, no IPC, no second language to run. Configuration
+lives in `config.yaml` (see `config.example.yaml`), with env-var overrides and working defaults
+for every key.
 
 The module layout mirrors the responsibilities:
 
@@ -45,7 +46,7 @@ The module layout mirrors the responsibilities:
 - `os_config.rs` — the `OSConfig` impl: "what device am I?" (built from the identity).
 - `transport.rs` — sign-in, device registration, inbound pump, `send_reply`.
 - `agent.rs` — the webhook client (POST inbound → agent, parse reply).
-- `config.rs` — env settings.
+- `config.rs` — settings: `config.yaml` + env-var overrides, working defaults.
 - `main.rs` — the `init` / `run` CLI + the forwarder loop.
 
 ## Scaling to 20 concurrent people
@@ -65,17 +66,18 @@ The module layout mirrors the responsibilities:
 | Sign-in / registration fails | The connector retries with backoff (`CIDER_RECONNECT_DELAY_S`); the daemon stays up. |
 | Agent webhook timeout/error | Log + skip that reply (don't crash the stream); optionally retry. |
 | Send outcome uncertain | Don't auto-retry (would duplicate); log for review. |
-| Apple changes the private protocol | Watch rustpush upstream for updates; the dedicated Apple ID keeps this low-stakes. |
+| Apple changes the private protocol | Watch rustpush upstream for updates; the bot's separate identity keeps this low-stakes. |
 
 ## Design choices worth knowing
 
 - **One Rust binary** (`init` + `run`) — no Python, no subprocess management, easy to run anywhere
   and to audit.
-- **Env-driven config** — sensible defaults; set only what you need (`CIDER_AGENT_WEBHOOK_URL`,
-  filters, state dir).
+- **Config file + env overrides** — `config.yaml` with sensible defaults; set only what you
+  need, or override any key via env (`CIDER_AGENT_WEBHOOK_URL`, filters, state dir, …).
 - **Pluggable agent** — the webhook contract is minimal, so any model/framework can be the brain
   without touching the bridge.
-- **Dedicated Apple ID** isolates the agent's identity from your personal account.
+- **Separate bot identity** — a spare address/number on your existing Apple account, or a
+  dedicated Apple ID; either way the agent's identity stays distinct from your everyday one.
 - **Group-first but DM-capable:** the bridge filters by `is_group` but can be told to also
   handle DMs (`CIDER_GROUP_ONLY=false`).
 

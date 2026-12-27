@@ -4,7 +4,9 @@
 
 **The Linux-native iMessage bridge — no Mac, no VM, group-chat ready.**
 
-Run an AI agent over iMessage group chats for ~20 people, with the agent on its **own Apple ID**.
+Run an AI agent over iMessage group chats for ~20 people, with the agent on **its own identity** —
+either a spare address/number on your existing Apple account, or a brand-new Apple ID (see the
+[setup guide](docs/setup-guide.md) for both routes).
 One Rust binary: `cider init` fabricates a device identity, `cider run` signs in and bridges every
 message to your agent's webhook.
 
@@ -45,7 +47,7 @@ identity, so one `cider run` doesn't need babysitting.
 | **Linux only** | one Rust binary lives on Linux; the agent can be anywhere. |
 | **Runs locally** | self-hosted on your machine — no SaaS, no per-message fees. |
 | **20-person groups** | iMessage holds **32** (all-Apple) / **20** (mixed); cider is group-aware. |
-| **Its own Apple ID** | the agent is a dedicated identity, never your personal account. |
+| **Its own identity** | a spare address/number on your Apple account, or a dedicated Apple ID — never your personal one. |
 | **Connect any agent** | POSTs each message to a webhook — Claude, OpenCode, Hermes, anything. |
 | **Fully Rust** | a single binary (`init` + `run`); no Python, no subprocesses to manage. |
 
@@ -63,7 +65,9 @@ CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \
   ./target/release/cider run
 ```
 
-Then add the bot's Apple ID to an iMessage group and point the webhook at your agent.
+Settings live in `config.yaml` — copy [`config.example.yaml`](config.example.yaml) for a
+commented template (every key optional; env vars override).
+Then add the bot's address to an iMessage group and point the webhook at your agent.
 Full walkthrough: [`docs/setup-guide.md`](docs/setup-guide.md).
 
 ## What's in the box
@@ -76,6 +80,7 @@ cider/
 ├── build.rs                   ← linker glue for the vendored C deps (open-absinthe/qemu)
 ├── build.sh                   ← vendor rustpush + apply patches + FairPlay certs + cargo build
 ├── hardware-identity.example.json  ← template; `cider init` writes hardware-identity.json
+├── config.example.yaml          ← commented config template; copy to config.yaml
 ├── certs/fairplay-identity/   ← FairPlay (Apple-chain) identity used at albert activation
 ├── patches/                   ← deltas onto the vendored repos (rustpush / apple-private-apis / open-absinthe)
 ├── docs/
@@ -102,11 +107,11 @@ cider/
 
 rustpush uses Apple's **private** protocols, so you own a few things a hosted API would hide:
 keeping the **bridge running and signed in**, and the risk that Apple could change the protocol
-(the bot's dedicated Apple ID makes this low-stakes — your personal account is never at risk).
+(the bot's separate identity makes this low-stakes — your everyday Messages stay untouched).
 You'll also want **Contact Key Verification off** on the bot's Apple ID — it's opt-in and off by
 default, so this is really just a sanity check. Details + fixes are
 in [`docs/setup-guide.md`](docs/setup-guide.md#troubleshooting). In exchange you get **zero running
-costs**, **full control**, **no Mac/VM**, and **your own Apple ID**.
+costs**, **full control**, **no Mac/VM**, and **the bot on its own identity**.
 
 > Prefer a battle-tested transport and don't mind running a VM? A **macOS VM + imsg** route is also
 > documented in [`docs/findings.md`](docs/findings.md) — same webhook contract, heavier footprint.

@@ -1,4 +1,5 @@
 # local config + generated files (the committed *.example.* files stay tracked)
+config.yaml
 hardware-identity.json
 .env
 *.log
