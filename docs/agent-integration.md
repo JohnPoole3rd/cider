@@ -117,13 +117,22 @@ stay silent), `react` (tapback: `love`/`like`/`dislike`/`laugh`/`emphasize`/
 target adds clarity, e.g. answering one specific message in a busy group; in a
 1:1 chat `send` is almost always better), `edit` (replace a message's content
 in place — it keeps its guid; `text` is the new content), `unsend` (remove a
-message from the chat), `poll` (`question` + `options`), and `vcard` (share
-the bot's generated contact card — configured under `vcard:` in config.yaml;
-the card carries the bot's name, its iMessage address, and an optional photo,
-and lands as a tappable "Add to Contacts" card). `react`/`reply`/`edit`/
-`unsend` accept an optional `target_guid` — any guid from `context`, or omit it
-to act on the message that triggered this call (for a reaction trigger, the
-reacted-to message; for an edit/unsend event trigger, the changed message).
+message from the chat), `members` (add/remove people in the chat: `add` and
+`remove` lists of email/phone addresses — at least one non-empty; the bridge
+normalizes them to the chat's participant form), and `vcard` (share the bot's
+generated contact card — configured under `vcard:` in config.yaml; the card
+carries the bot's name, its iMessage address, and an optional photo, and lands
+as a tappable "Add to Contacts" card). `react`/`reply`/`edit`/`unsend` accept
+an optional `target_guid` — any guid from `context`, or omit it to act on the
+message that triggered this call (for a reaction trigger, the reacted-to
+message; for an edit/unsend event trigger, the changed message).
+
+Each action can be turned off under the `tools:` config section (all on by
+default; `send`/`react`/`reply`/`edit`/`unsend`/`vcard`/`members`). A disabled
+tool is left out of the action contract shown to the model and skipped if the
+model emits it anyway; `none` (stay silent) is always available. Env overrides
+`CIDER_TOOL_SEND` / `CIDER_TOOL_REACT` / `CIDER_TOOL_REPLY` / `CIDER_TOOL_EDIT`
+/ `CIDER_TOOL_UNSEND` / `CIDER_TOOL_VCARD` / `CIDER_TOOL_MEMBERS` work too.
 
 **@mentions**: `send`, `reply`, and `edit` accept an optional `mentions` array
 — each entry `{"text": "@John", "address": "john@example.com"}` highlights

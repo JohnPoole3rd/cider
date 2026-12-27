@@ -30,6 +30,7 @@ pub struct SidecarConfig {
     pub vcard: VCardConfig,
     pub security: SecurityConfig,
     pub receipts: ReceiptsConfig,
+    pub tools: ToolsConfig,
 }
 
 /// What device am I? (identity + where state lives)
@@ -289,6 +290,43 @@ impl Default for ReceiptsConfig {
     }
 }
 
+/// Which agent tools are available. Each flag gates one action the agent can
+/// emit: a disabled tool is left out of the action contract shown to the model
+/// and skipped (silently) if it emits it anyway. `none` (stay silent) isn't a
+/// tool — it stays available regardless.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsConfig {
+    /// Plain messages (`send`).
+    pub send: bool,
+    /// Tapback reactions (`react`).
+    pub react: bool,
+    /// Quoted replies (`reply`).
+    pub reply: bool,
+    /// Editing messages in place (`edit`).
+    pub edit: bool,
+    /// Unsending messages (`unsend`).
+    pub unsend: bool,
+    /// Sharing the bot's contact card (`vcard`).
+    pub vcard: bool,
+    /// Adding / removing people in the chat (`members`).
+    pub members: bool,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            send: true,
+            react: true,
+            reply: true,
+            edit: true,
+            unsend: true,
+            vcard: true,
+            members: true,
+        }
+    }
+}
+
 impl SidecarConfig {
     /// Load config: YAML file (if present) then env overrides on top.
     ///
@@ -414,6 +452,28 @@ impl SidecarConfig {
         if let Some(v) = env_bool("CIDER_GROUP_RECEIPTS") {
             self.receipts.groups = v;
         }
+
+        if let Some(v) = env_bool("CIDER_TOOL_SEND") {
+            self.tools.send = v;
+        }
+        if let Some(v) = env_bool("CIDER_TOOL_REACT") {
+            self.tools.react = v;
+        }
+        if let Some(v) = env_bool("CIDER_TOOL_REPLY") {
+            self.tools.reply = v;
+        }
+        if let Some(v) = env_bool("CIDER_TOOL_EDIT") {
+            self.tools.edit = v;
+        }
+        if let Some(v) = env_bool("CIDER_TOOL_UNSEND") {
+            self.tools.unsend = v;
+        }
+        if let Some(v) = env_bool("CIDER_TOOL_VCARD") {
+            self.tools.vcard = v;
+        }
+        if let Some(v) = env_bool("CIDER_TOOL_MEMBERS") {
+            self.tools.members = v;
+        }
     }
 }
 
@@ -500,6 +560,10 @@ security:
 receipts:
   read: false
   groups: false
+
+tools:
+  send: false
+  members: true
 "#;
         let cfg = SidecarConfig::from_yaml(yaml).expect("yaml parses");
         assert_eq!(cfg.device.name, "cider");
@@ -519,6 +583,9 @@ receipts:
         assert!(!cfg.receipts.read);
         assert!(cfg.receipts.delivery); // default kept
         assert!(!cfg.receipts.groups);
+        assert!(!cfg.tools.send);
+        assert!(cfg.tools.members);
+        assert!(cfg.tools.react && cfg.tools.vcard); // defaults kept
         // Untouched sections keep their defaults.
         assert!(cfg.engagement.require_wake_word);
         assert!(cfg.engagement.dm_always_engages);
@@ -549,6 +616,31 @@ receipts:
         // Group acks ship on by default; set `receipts.groups: false` for
         // 1:1-only receipts.
         assert!(cfg.receipts.groups);
+        // Every tool ships enabled.
+        assert!(
+            cfg.tools.send
+                && cfg.tools.react
+                && cfg.tools.reply
+                && cfg.tools.edit
+                && cfg.tools.unsend
+                && cfg.tools.vcard
+                && cfg.tools.members
+        );
+    }
+
+    /// Env vars override the tools toggles (`CIDER_TOOL_*`).
+    #[test]
+    fn tools_env_overrides() {
+        std::env::set_var("CIDER_TOOL_MEMBERS", "false");
+        std::env::set_var("CIDER_TOOL_VCARD", "true");
+        let mut cfg = SidecarConfig::from_yaml("{}").expect("empty yaml parses");
+        cfg.apply_env_overrides();
+        assert!(!cfg.tools.members);
+        assert!(cfg.tools.vcard);
+        // Untouched toggles keep their defaults.
+        assert!(cfg.tools.send && cfg.tools.react && cfg.tools.reply && cfg.tools.edit && cfg.tools.unsend);
+        std::env::remove_var("CIDER_TOOL_MEMBERS");
+        std::env::remove_var("CIDER_TOOL_VCARD");
     }
 
     /// A typo'd key is a hard error (deny_unknown_fields) rather than being

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::config::ToolsConfig;
 use crate::transport::{AttachmentInfo, HistoryMessage, InboundMessage, Mention};
 
 /// What the agent wants to do in response to an inbound message. The webhook
@@ -54,10 +55,13 @@ pub enum AgentAction {
     Unsend {
         target_guid: Option<String>,
     },
-    /// Create a poll in the chat.
-    Poll {
-        question: String,
-        options: Vec<String>,
+    /// Add and/or remove people in the chat. Each entry is an address (email
+    /// or phone number); the bridge normalizes them to the chat's participant
+    /// URI form and sends the change as a participant-change message. At least
+    /// one of `add` / `remove` must be non-empty.
+    Members {
+        add: Vec<String>,
+        remove: Vec<String>,
     },
     /// Share the bot's generated contact card (vCard) in the chat, so the
     /// sender can save the bot with one tap. The card is built by the bridge
@@ -80,6 +84,7 @@ pub struct AgentClient {
     provider: String,
     model: String,
     extra_context: String,
+    tools: ToolsConfig,
 }
 
 impl AgentClient {
@@ -90,6 +95,7 @@ impl AgentClient {
         provider: String,
         model: String,
         extra_context: String,
+        tools: ToolsConfig,
     ) -> Self {
         Self {
             http: reqwest::Client::new(),
@@ -99,6 +105,7 @@ impl AgentClient {
             provider,
             model,
             extra_context,
+            tools,
         }
     }
 
@@ -118,7 +125,7 @@ impl AgentClient {
         }
 
         let payload = if self.provider == "openai" {
-            openai_payload(m, &self.model, &self.extra_context)
+            openai_payload(m, &self.model, &self.extra_context, &self.tools)
         } else {
             generic_payload(m, &self.extra_context)
         };
@@ -158,9 +165,9 @@ impl AgentClient {
         };
 
         if self.provider == "openai" {
-            parse_openai_reply(body)
+            parse_openai_reply(body, &self.tools)
         } else {
-            parse_generic_reply(body)
+            parse_generic_reply(body, &self.tools)
         }
     }
 }
@@ -227,10 +234,10 @@ fn history_context(m: &InboundMessage) -> Vec<Value> {
 /// action contract + the config's standing `extra_context` (when set) + one
 /// user message with the iMessage context, so the bridge can point straight
 /// at an OpenAI-style endpoint (`/v1/chat/completions`) with no intermediary.
-fn openai_payload(m: &InboundMessage, model: &str, extra_context: &str) -> Value {
+fn openai_payload(m: &InboundMessage, model: &str, extra_context: &str, tools: &ToolsConfig) -> Value {
     // Standing instructions ride in the system message after the action
     // contract, so every call sees them without the caller repeating them.
-    let mut system = String::from(openai_system());
+    let mut system = openai_system(tools);
     if !extra_context.trim().is_empty() {
         system.push_str("\n\n");
         system.push_str(extra_context.trim());
@@ -297,53 +304,94 @@ fn audio_format(mime: &str) -> String {
 
 /// The action contract shown to an OpenAI-style model, so it knows the full
 /// set of things it can do beyond plain text — including combining several
-/// actions in one turn.
-fn openai_system() -> &'static str {
-    "You are an AI assistant replying inside an iMessage chat through a bridge. \
-     Respond with EITHER plain text (sent as a normal message) OR JSON. \
-     One action is a single JSON object; several actions in one turn are a JSON \
-     ARRAY of those objects (e.g. react to a message AND reply to it):\n\
-     {\"action\":\"send\",\"text\":\"...\",\"mentions\":[{\"text\":\"@John\",\"address\":\"john@example.com\"}]} \
-     — send a plain message (the default — prefer this); \"mentions\" optionally \
-     highlights @substrings of the text as tappable mentions (each entry: the \
-     literal \"text\" to highlight + the person's \"address\" from the \
-     participant list)\n\
-     {\"action\":\"none\"} — deliberately stay silent (no reply)\n\
-     {\"action\":\"react\",\"reaction\":\"...\"} — tapback-react to a message: one of \
-     love|like|dislike|laugh|emphasize|question, or any emoji (e.g. 👍, 🔥, ❤️)\n\
-     {\"action\":\"reply\",\"text\":\"...\"} — a QUOTED reply; use it only when quoting \
-     the target adds clarity (answering one specific message in a busy group, or the \
-     sender asked for a quote) — in a 1:1 chat a plain send is almost always better\n\
-     {\"action\":\"edit\",\"text\":\"...\"} — edit a message in place (replace its \
-     content with new text); use it to fix or improve a message you already sent \
-     — the message keeps its guid\n\
-     {\"action\":\"unsend\"} — remove a message from the chat (e.g. one you sent \
-     that no longer fits)\n\
-     {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll\n\
-     {\"action\":\"vcard\"} — share the bot's contact card (vCard) so the sender can save it; use when someone asks who or what the bot is, or how to reach it\n\
-     For react, reply, edit, and unsend you may add \"target_guid\":\"...\" to act \
-     on a specific message: the prompt lists the recent conversation with each \
-     message's guid, so you can target any of them; omit target_guid to act on \
-     the message you are replying to.\n\
-     Rules:\n\
-     - To DO something (react, quote-reply, edit, unsend, poll, share a card, \
-     stay silent), emit that JSON action — never just describe what you did in \
-     plain text. Plain text is only for ordinary chat replies. (Messaging \
-     \"Unsent!\" does nothing; {\"action\":\"unsend\",...} actually removes it.)\n\
-     - The recent-messages list shows your own past messages as [bot] with \
-     their guids — when someone asks you to fix, change, or remove one of your \
-     messages, emit edit / unsend with that message's target_guid.\n\
-     - The triggering message may also be a tapback reaction (someone reacting \
-     to a message instead of writing one) or a message event (someone EDITING \
-     or UNSENDING a message) — the prompt says what happened and to which \
-     message; you may act on it (react / reply / edit / unsend) or stay silent.\n\
-     - Images and voice messages arrive with their bytes inline (image_url / \
-     input_audio content parts) — look at them before replying; other \
-     attachments (files, oversized media) are described in the text by name, \
-     type, and size.\n\
-     - In JSON strings, escape line breaks as \\n — a literal newline makes \
-     the JSON invalid.\n\
-     Keep replies concise — this is a chat, not an essay."
+/// actions in one turn. Only the enabled tools (`tools:` config) are listed;
+/// a disabled tool is skipped if the model emits it anyway. `none` (stay
+/// silent) is always available.
+fn openai_system(tools: &ToolsConfig) -> String {
+    let mut s = String::new();
+    if tools.send {
+        s.push_str("You are an AI assistant replying inside an iMessage chat through a bridge. Respond with EITHER plain text (sent as a normal message) OR JSON. One action is a single JSON object; several actions in one turn are a JSON ARRAY of those objects (e.g. react to a message AND reply to it):\n");
+    } else {
+        s.push_str("You are an AI assistant replying inside an iMessage chat through a bridge. Respond with a JSON action; several actions in one turn are a JSON ARRAY of those objects (e.g. react to a message AND reply to it):\n");
+    }
+    if tools.send {
+        s.push_str("{\"action\":\"send\",\"text\":\"...\",\"mentions\":[{\"text\":\"@John\",\"address\":\"john@example.com\"}]} — send a plain message (the default — prefer this); \"mentions\" optionally highlights @substrings of the text as tappable mentions (each entry: the literal \"text\" to highlight + the person's \"address\" from the participant list)\n");
+    }
+    s.push_str("{\"action\":\"none\"} — deliberately stay silent (no reply)\n");
+    if tools.react {
+        s.push_str("{\"action\":\"react\",\"reaction\":\"...\"} — tapback-react to a message: one of love|like|dislike|laugh|emphasize|question, or any emoji (e.g. 👍, 🔥, ❤️)\n");
+    }
+    if tools.reply {
+        s.push_str("{\"action\":\"reply\",\"text\":\"...\"} — a QUOTED reply; use it only when quoting the target adds clarity (answering one specific message in a busy group, or the sender asked for a quote) — in a 1:1 chat a plain send is almost always better\n");
+    }
+    if tools.edit {
+        s.push_str("{\"action\":\"edit\",\"text\":\"...\"} — edit a message in place (replace its content with new text); use it to fix or improve a message you already sent — the message keeps its guid\n");
+    }
+    if tools.unsend {
+        s.push_str("{\"action\":\"unsend\"} — remove a message from the chat (e.g. one you sent that no longer fits)\n");
+    }
+    if tools.vcard {
+        s.push_str("{\"action\":\"vcard\"} — share the bot's contact card (vCard) so the sender can save it; use when someone asks who or what the bot is, or how to reach it\n");
+    }
+    if tools.members {
+        s.push_str("{\"action\":\"members\",\"add\":[\"...\"],\"remove\":[\"...\"]} — add and/or remove people in the chat (each entry an email or phone number); at least one of add/remove must be non-empty\n");
+    }
+    // target_guid applies to the tools that act on a specific message.
+    let mut guid_tools = Vec::new();
+    if tools.react {
+        guid_tools.push("react");
+    }
+    if tools.reply {
+        guid_tools.push("reply");
+    }
+    if tools.edit {
+        guid_tools.push("edit");
+    }
+    if tools.unsend {
+        guid_tools.push("unsend");
+    }
+    if !guid_tools.is_empty() {
+        s.push_str(&format!(
+            "For {} you may add \"target_guid\":\"...\" to act on a specific message: the prompt lists the recent conversation with each message's guid, so you can target any of them; omit target_guid to act on the message you are replying to.\n",
+            guid_tools.join(", ")
+        ));
+    }
+    s.push_str("Rules:\n");
+    // Rule 1: emit the action, don't describe it. The enumeration lists only
+    // the enabled tools (staying silent is always available).
+    let mut verbs = Vec::new();
+    if tools.react {
+        verbs.push("react");
+    }
+    if tools.reply {
+        verbs.push("quote-reply");
+    }
+    if tools.edit {
+        verbs.push("edit");
+    }
+    if tools.unsend {
+        verbs.push("unsend");
+    }
+    if tools.vcard {
+        verbs.push("share a card");
+    }
+    if tools.members {
+        verbs.push("change who is in the chat");
+    }
+    verbs.push("stay silent");
+    s.push_str(&format!(
+        "- To DO something ({}), emit that JSON action — never just describe what you did in plain text. Plain text is only for ordinary chat replies.\n",
+        verbs.join(", ")
+    ));
+    if tools.unsend {
+        s.push_str("- (Messaging \"Unsent!\" does nothing; {\"action\":\"unsend\",...} actually removes it.)\n");
+    }
+    s.push_str("- The recent-messages list shows your own past messages as [bot] with their guids — when someone asks you to fix, change, or remove one of your messages, emit the matching action with that message's target_guid.\n");
+    s.push_str("- The triggering message may also be a tapback reaction (someone reacting to a message instead of writing one) or a message event (someone EDITING or UNSENDING a message) — the prompt says what happened and to which message; you may act on it or stay silent.\n");
+    s.push_str("- Images and voice messages arrive with their bytes inline (image_url / input_audio content parts) — look at them before replying; other attachments (files, oversized media) are described in the text by name, type, and size.\n");
+    s.push_str("- In JSON strings, escape line breaks as \\n — a literal newline makes the JSON invalid.\n");
+    s.push_str("Keep replies concise — this is a chat, not an essay.");
+    s
 }
 
 /// Guid comparison that ignores casing and emptiness (Apple's guids are
@@ -577,15 +625,15 @@ fn parse_json_lenient(s: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&out).ok()
 }
 
-fn parse_generic_reply(body: Value) -> Option<AgentAction> {
+fn parse_generic_reply(body: Value, tools: &ToolsConfig) -> Option<AgentAction> {
     match body {
-        Value::String(s) if !s.trim().is_empty() => Some(AgentAction::Send {
+        Value::String(s) if !s.trim().is_empty() && tools.send => Some(AgentAction::Send {
             text: s,
             mentions: vec![],
         }),
         // An action object, an `{"actions": [...]}` wrapper, or a bare array
         // of action objects — all collapse through `parse_actions`.
-        Value::Object(_) | Value::Array(_) => actions_to_action(parse_actions(body)?),
+        Value::Object(_) | Value::Array(_) => actions_to_action(parse_actions(body, tools)?),
         _ => None,
     }
 }
@@ -595,7 +643,7 @@ fn parse_generic_reply(body: Value) -> Option<AgentAction> {
 /// JSON array of action objects, or an `{"actions": [...]}` wrapper (sometimes
 /// wrapped in a ```json fence) — try JSON first (leniently: raw newlines inside
 /// strings are repaired), fall back to plain text.
-fn parse_openai_reply(body: Value) -> Option<AgentAction> {
+fn parse_openai_reply(body: Value, tools: &ToolsConfig) -> Option<AgentAction> {
     let content = body
         .get("choices")?
         .get(0)?
@@ -612,23 +660,28 @@ fn parse_openai_reply(body: Value) -> Option<AgentAction> {
         .trim_end_matches("```")
         .trim();
     if let Some(v) = parse_json_lenient(candidate) {
-        if let Some(actions) = parse_actions(v) {
+        if let Some(actions) = parse_actions(v, tools) {
             if let Some(action) = actions_to_action(actions) {
                 return Some(action);
             }
         }
     }
-    Some(AgentAction::Send {
-        text: trimmed.to_string(),
-        mentions: vec![],
-    })
+    if tools.send {
+        Some(AgentAction::Send {
+            text: trimmed.to_string(),
+            mentions: vec![],
+        })
+    } else {
+        None
+    }
 }
 
 /// Parse a webhook reply body into the list of actions to perform. Accepts a
 /// single action object, a JSON array of action objects, or an object with an
-/// `actions` array. Items that fail to parse on their own (e.g. a poll with no
-/// options) are skipped; if nothing parses, the whole reply is `None`.
-fn parse_actions(body: Value) -> Option<Vec<AgentAction>> {
+/// `actions` array. Items that fail to parse on their own (e.g. a members
+/// action with neither list non-empty) are skipped; if nothing parses, the
+/// whole reply is `None`.
+fn parse_actions(body: Value, tools: &ToolsConfig) -> Option<Vec<AgentAction>> {
     let items: Vec<Value> = match &body {
         Value::Array(a) => a.clone(),
         Value::Object(o) => match o.get("actions") {
@@ -639,7 +692,7 @@ fn parse_actions(body: Value) -> Option<Vec<AgentAction>> {
     };
     let mut out = Vec::new();
     for item in items {
-        if let Some(action) = parse_action(item) {
+        if let Some(action) = parse_action(item, tools) {
             out.push(action);
         }
     }
@@ -662,9 +715,10 @@ fn actions_to_action(actions: Vec<AgentAction>) -> Option<AgentAction> {
 }
 
 /// Parse an action object: `{"action": "...", ...}`. Recognized actions:
-/// send / none / react / reply / poll (with common aliases). Unknown actions
-/// fall back to a plain send when text is present.
-fn parse_action(body: Value) -> Option<AgentAction> {
+/// send / none / react / reply / edit / unsend / members / vcard (with common
+/// aliases); a tool disabled in the `tools:` config is skipped (None). Unknown
+/// actions fall back to a plain send when text is present.
+fn parse_action(body: Value, tools: &ToolsConfig) -> Option<AgentAction> {
     let obj = match body {
         Value::Object(o) => o,
         _ => return None,
@@ -702,6 +756,9 @@ fn parse_action(body: Value) -> Option<AgentAction> {
 
     match action.as_str() {
         "" | "send" | "message" | "say" | "text" => {
+            if !tools.send {
+                return None;
+            }
             let text = text()?;
             Some(AgentAction::Send {
                 text,
@@ -710,6 +767,9 @@ fn parse_action(body: Value) -> Option<AgentAction> {
         }
         "none" | "silence" | "skip" | "no_reply" | "noreply" => Some(AgentAction::None),
         "react" | "reaction" | "tapback" => {
+            if !tools.react {
+                return None;
+            }
             let reaction = obj
                 .get("reaction")
                 .or_else(|| obj.get("tapback"))
@@ -722,6 +782,9 @@ fn parse_action(body: Value) -> Option<AgentAction> {
             })
         }
         "reply" | "quote" | "reply_to" | "quotereply" => {
+            if !tools.reply {
+                return None;
+            }
             let text = text()?;
             Some(AgentAction::Reply {
                 text,
@@ -729,61 +792,77 @@ fn parse_action(body: Value) -> Option<AgentAction> {
                 target_guid: target(),
             })
         }
-        "edit" | "modify" | "amend" => match text() {
-            Some(text) => Some(AgentAction::Edit {
-                text,
-                mentions: mentions(),
-                target_guid: target(),
-            }),
-            None => {
-                log::warn!("edit action with no text: {obj:?}");
-                None
+        "edit" | "modify" | "amend" => {
+            if !tools.edit {
+                return None;
             }
-        },
+            match text() {
+                Some(text) => Some(AgentAction::Edit {
+                    text,
+                    mentions: mentions(),
+                    target_guid: target(),
+                }),
+                None => {
+                    log::warn!("edit action with no text: {obj:?}");
+                    None
+                }
+            }
+        }
         "unsend" | "delete" | "recall" | "remove_message" => {
+            if !tools.unsend {
+                return None;
+            }
             Some(AgentAction::Unsend {
                 target_guid: target(),
             })
         }
-        "poll" | "create_poll" | "vote" | "polls" => {
-            let question = obj
-                .get("question")
-                .or_else(|| obj.get("title"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)?;
-            let options: Vec<String> = obj
-                .get("options")
-                .or_else(|| obj.get("choices"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if options.is_empty() {
-                log::warn!("poll action with no options: {obj:?}");
+        "members" | "manage_members" | "membership" | "participants" => {
+            if !tools.members {
                 return None;
             }
-            Some(AgentAction::Poll { question, options })
+            let add = string_list(obj.get("add").or_else(|| obj.get("add_participants")));
+            let remove =
+                string_list(obj.get("remove").or_else(|| obj.get("remove_participants")));
+            if add.is_empty() && remove.is_empty() {
+                log::warn!("members action with neither add nor remove: {obj:?}");
+                return None;
+            }
+            Some(AgentAction::Members { add, remove })
         }
         "vcard" | "send_vcard" | "contact" | "business_card" | "share_contact" => {
+            if !tools.vcard {
+                return None;
+            }
             Some(AgentAction::VCard)
         }
         other => {
-            // Unknown action: fall back to a plain send when text is present,
-            // otherwise treat it as "stay silent".
+            // Unknown action: fall back to a plain send when text is present
+            // (and send is enabled), otherwise treat it as "stay silent".
             log::warn!("unknown agent action '{other}'; falling back to send/none");
+            if !tools.send {
+                return None;
+            }
             text().map(|text| AgentAction::Send {
                 text,
                 mentions: mentions(),
             })
         }
+    }
+}
+
+/// Parse a list-of-strings value (e.g. member addresses): an array of
+/// non-empty strings, or a single bare string; absent / malformed → empty.
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -833,6 +912,11 @@ fn normalize_reaction(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every tool enabled — what most tests parse against.
+    fn all_tools() -> ToolsConfig {
+        ToolsConfig::default()
+    }
 
     fn inbound(guid: &str) -> InboundMessage {
         InboundMessage {
@@ -949,7 +1033,7 @@ mod tests {
                 }
             }]
         });
-        match parse_openai_reply(body) {
+        match parse_openai_reply(body, &all_tools()) {
             Some(AgentAction::React {
                 reaction,
                 target_guid,
@@ -975,7 +1059,7 @@ mod tests {
             }]
         });
         assert_eq!(
-            parse_openai_reply(body),
+            parse_openai_reply(body, &all_tools()),
             Some(AgentAction::Send {
                 text: "step 1: find something alive.\nhonestly the boring half".into(),
                 mentions: vec![]
@@ -1015,7 +1099,7 @@ mod tests {
         for name in ["vcard", "send_vcard", "contact", "business_card", "share_contact"] {
             let body = serde_json::json!({"action": name});
             assert_eq!(
-                parse_action(body),
+                parse_action(body, &all_tools()),
                 Some(AgentAction::VCard),
                 "alias {name} should parse as the vcard action"
             );
@@ -1032,7 +1116,7 @@ mod tests {
             {"action": "react", "reaction": "like"},
             {"action": "reply", "text": "quoted back"}
         ]);
-        match parse_actions(array).unwrap().as_slice() {
+        match parse_actions(array, &all_tools()).unwrap().as_slice() {
             [
                 AgentAction::React { reaction, .. },
                 AgentAction::Reply { text, .. },
@@ -1047,7 +1131,7 @@ mod tests {
             "actions": [{"action": "send", "text": "hi"}]
         });
         assert_eq!(
-            actions_to_action(parse_actions(wrapped).unwrap()),
+            actions_to_action(parse_actions(wrapped, &all_tools()).unwrap()),
             Some(AgentAction::Send {
                 text: "hi".into(),
                 mentions: vec![]
@@ -1057,7 +1141,7 @@ mod tests {
         // A single object (the legacy shape) is unchanged.
         let single = serde_json::json!({"action": "send", "text": "hello"});
         assert_eq!(
-            actions_to_action(parse_actions(single).unwrap()),
+            actions_to_action(parse_actions(single, &all_tools()).unwrap()),
             Some(AgentAction::Send {
                 text: "hello".into(),
                 mentions: vec![]
@@ -1072,7 +1156,7 @@ mod tests {
             }]
         });
         assert_eq!(
-            parse_openai_reply(body),
+            parse_openai_reply(body, &all_tools()),
             Some(AgentAction::Multi(vec![
                 AgentAction::Send {
                     text: "one".into(),
@@ -1089,7 +1173,7 @@ mod tests {
             "choices": [{ "message": { "content": "just words" } }]
         });
         assert_eq!(
-            parse_openai_reply(body),
+            parse_openai_reply(body, &all_tools()),
             Some(AgentAction::Send {
                 text: "just words".into(),
                 mentions: vec![]
@@ -1106,7 +1190,7 @@ mod tests {
             {"action": "react", "reaction": "love", "target_guid": "G1"},
             {"action": "send", "text": "and this"}
         ]);
-        match parse_generic_reply(body) {
+        match parse_generic_reply(body, &all_tools()) {
             Some(AgentAction::Multi(actions)) => {
                 assert_eq!(actions.len(), 2);
                 assert_eq!(
@@ -1121,7 +1205,7 @@ mod tests {
         }
         // A single action object on the generic path is unchanged.
         assert_eq!(
-            parse_generic_reply(serde_json::json!({"action": "unsend", "target_guid": "G2"})),
+            parse_generic_reply(serde_json::json!({"action": "unsend", "target_guid": "G2"}), &all_tools()),
             Some(AgentAction::Unsend {
                 target_guid: Some("G2".into())
             })
@@ -1144,7 +1228,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            parse_action(body),
+            parse_action(body, &all_tools()),
             Some(AgentAction::Send {
                 text: "hey @John and @bob, thoughts?".into(),
                 mentions: vec![
@@ -1165,7 +1249,7 @@ mod tests {
             "text": "@Jane look",
             "mentions": [{"name": "@Jane", "email": "jane@example.com"}]
         });
-        match parse_action(body) {
+        match parse_action(body, &all_tools()) {
             Some(AgentAction::Reply { text, mentions, .. }) => {
                 assert_eq!(text, "@Jane look");
                 assert_eq!(mentions.len(), 1);
@@ -1176,7 +1260,7 @@ mod tests {
         // No mentions key -> an empty list (plain message).
         let body = serde_json::json!({"action": "send", "text": "plain"});
         assert_eq!(
-            parse_action(body),
+            parse_action(body, &all_tools()),
             Some(AgentAction::Send {
                 text: "plain".into(),
                 mentions: vec![]
@@ -1195,7 +1279,7 @@ mod tests {
             "target_guid": "MSG-GUID"
         });
         assert_eq!(
-            parse_action(body),
+            parse_action(body, &all_tools()),
             Some(AgentAction::Edit {
                 text: "corrected wording".into(),
                 mentions: vec![],
@@ -1206,17 +1290,17 @@ mod tests {
         for name in ["edit", "modify", "amend"] {
             let body = serde_json::json!({"action": name, "text": "x"});
             assert!(
-                matches!(parse_action(body), Some(AgentAction::Edit { .. })),
+                matches!(parse_action(body, &all_tools()), Some(AgentAction::Edit { .. })),
                 "alias {name} should parse as the edit action"
             );
         }
         // Edit without text is skipped (no content to edit it to).
         let body = serde_json::json!({"action": "edit"});
-        assert_eq!(parse_action(body), None);
+        assert_eq!(parse_action(body, &all_tools()), None);
         // Unsend with and without a target.
         let body = serde_json::json!({"action": "unsend", "target_guid": "MSG-GUID"});
         assert_eq!(
-            parse_action(body),
+            parse_action(body, &all_tools()),
             Some(AgentAction::Unsend {
                 target_guid: Some("MSG-GUID".into())
             })
@@ -1224,7 +1308,7 @@ mod tests {
         for name in ["unsend", "delete", "recall", "remove_message"] {
             let body = serde_json::json!({"action": name});
             assert_eq!(
-                parse_action(body),
+                parse_action(body, &all_tools()),
                 Some(AgentAction::Unsend { target_guid: None }),
                 "alias {name} should parse as the unsend action"
             );
@@ -1342,7 +1426,7 @@ mod tests {
                 data_base64: None,
             },
         ];
-        let p = openai_payload(&m, "test-model", "");
+        let p = openai_payload(&m, "test-model", "", &all_tools());
         assert_eq!(p["model"], "test-model");
         let content = &p["messages"][1]["content"];
         let parts = content
@@ -1366,7 +1450,7 @@ mod tests {
         // Nothing inline → the plain-string content shape.
         let mut m2 = inbound("TEXT-GUID");
         m2.attachments = vec![];
-        let p2 = openai_payload(&m2, "", "");
+        let p2 = openai_payload(&m2, "", "", &all_tools());
         assert!(p2["messages"][1]["content"].is_string());
         assert!(p2.get("model").is_none(), "empty model must be omitted");
     }
@@ -1376,14 +1460,14 @@ mod tests {
     /// contract; for the generic provider it rides as a top-level field.
     #[test]
     fn extra_context_reaches_every_call() {
-        let p = openai_payload(&inbound("CTX-1"), "m", "Always sign replies with a 🍎");
+        let p = openai_payload(&inbound("CTX-1"), "m", "Always sign replies with a 🍎", &all_tools());
         let system = p["messages"][0]["content"].as_str().unwrap();
         assert!(
             system.contains("Always sign replies with a 🍎"),
             "system message must carry the standing instructions"
         );
         // The action contract is still there too.
-        assert!(system.contains(openai_system()));
+        assert!(system.contains(&openai_system(&all_tools())));
 
         let g = generic_payload(&inbound("CTX-2"), "keep it terse");
         assert_eq!(g["extra_context"], "keep it terse");
@@ -1485,5 +1569,135 @@ mod tests {
         assert_eq!(fmt_size(512), "512 B");
         assert_eq!(fmt_size(240 * 1024), "240 KB");
         assert_eq!(fmt_size(1_572_864), "1.5 MB");
+    }
+
+    /// The members action parses add/remove lists (arrays or bare strings,
+    /// with aliases), and an action with neither is skipped.
+    #[test]
+    fn parse_action_parses_members() {
+        let body = serde_json::json!({
+            "action": "members",
+            "add": ["alice@example.com", "+15551234567"],
+            "remove": ["bob@example.com"]
+        });
+        assert_eq!(
+            parse_action(body, &all_tools()),
+            Some(AgentAction::Members {
+                add: vec!["alice@example.com".into(), "+15551234567".into()],
+                remove: vec!["bob@example.com".into()],
+            })
+        );
+        // Aliases + single bare strings + alternative key names.
+        for name in ["members", "manage_members", "membership", "participants"] {
+            let body = serde_json::json!({
+                "action": name,
+                "add_participants": "carol@example.com",
+                "remove_participants": ["dave@example.com"]
+            });
+            assert_eq!(
+                parse_action(body, &all_tools()),
+                Some(AgentAction::Members {
+                    add: vec!["carol@example.com".into()],
+                    remove: vec!["dave@example.com".into()],
+                }),
+                "alias {name} should parse as the members action"
+            );
+        }
+        // Add-only and remove-only both work.
+        let body = serde_json::json!({"action": "members", "add": ["e@example.com"]});
+        assert_eq!(
+            parse_action(body, &all_tools()),
+            Some(AgentAction::Members {
+                add: vec!["e@example.com".into()],
+                remove: vec![],
+            })
+        );
+        // Neither list non-empty → skipped.
+        let body = serde_json::json!({"action": "members"});
+        assert_eq!(parse_action(body, &all_tools()), None);
+        let body = serde_json::json!({"action": "members", "add": [], "remove": []});
+        assert_eq!(parse_action(body, &all_tools()), None);
+    }
+
+    /// A disabled tool is skipped (None) when the model emits it; `none`
+    /// (stay silent) stays available even with everything else off.
+    #[test]
+    fn disabled_tools_are_skipped() {
+        let tools = ToolsConfig {
+            send: false,
+            react: true,
+            reply: false,
+            edit: false,
+            unsend: false,
+            vcard: false,
+            members: false,
+        };
+        // The one enabled tool still parses.
+        let body = serde_json::json!({"action": "react", "reaction": "love"});
+        assert_eq!(
+            parse_action(body, &tools),
+            Some(AgentAction::React {
+                reaction: "love".into(),
+                target_guid: None,
+            })
+        );
+        // Disabled tools are skipped, even when well-formed.
+        for body in [
+            serde_json::json!({"action": "send", "text": "hi"}),
+            serde_json::json!({"action": "reply", "text": "quoted"}),
+            serde_json::json!({"action": "edit", "text": "fixed"}),
+            serde_json::json!({"action": "unsend"}),
+            serde_json::json!({"action": "vcard"}),
+            serde_json::json!({"action": "members", "add": ["x@example.com"]}),
+        ] {
+            let action = parse_action(body.clone(), &tools);
+            assert_eq!(action, None, "disabled tool should be skipped: {body}");
+        }
+        // `none` is not a tool — it works regardless.
+        assert_eq!(parse_action(serde_json::json!({"action": "none"}), &tools), Some(AgentAction::None));
+        // Plain-text fallback on the openai path is skipped when send is off.
+        let body = serde_json::json!({"choices": [{ "message": { "content": "just words" } }]});
+        assert_eq!(parse_openai_reply(body, &tools), None);
+    }
+
+    /// The action contract lists only the enabled tools (and always keeps
+    /// "stay silent" available).
+    #[test]
+    fn openai_system_lists_only_enabled_tools() {
+        let all = openai_system(&all_tools());
+        for needle in [
+            "\"action\":\"send\"",
+            "\"action\":\"react\"",
+            "\"action\":\"reply\"",
+            "\"action\":\"edit\"",
+            "\"action\":\"unsend\"",
+            "\"action\":\"vcard\"",
+            "\"action\":\"members\"",
+            "\"action\":\"none\"",
+        ] {
+            assert!(all.contains(needle), "contract should list {needle}: {all}");
+        }
+        // With only react + members enabled, the contract omits the rest but
+        // still includes the react / members / none lines.
+        let tools = ToolsConfig {
+            send: false,
+            react: true,
+            reply: false,
+            edit: false,
+            unsend: false,
+            vcard: false,
+            members: true,
+        };
+        let some = openai_system(&tools);
+        assert!(some.contains("\"action\":\"react\""), "{some}");
+        assert!(some.contains("\"action\":\"members\""), "{some}");
+        assert!(some.contains("\"action\":\"none\""), "{some}");
+        assert!(!some.contains("\"action\":\"send\""), "{some}");
+        assert!(!some.contains("\"action\":\"reply\""), "{some}");
+        assert!(!some.contains("\"action\":\"edit\""), "{some}");
+        assert!(!some.contains("\"action\":\"unsend\""), "{some}");
+        assert!(!some.contains("\"action\":\"vcard\""), "{some}");
+        // The poll action is gone entirely.
+        assert!(!all.contains("poll"), "poll tool was removed: {all}");
     }
 }

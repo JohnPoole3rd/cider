@@ -195,6 +195,7 @@ async fn cmd_run() -> Result<()> {
         cfg.agent.provider.clone(),
         cfg.agent.model.clone(),
         cfg.agent.extra_context.clone(),
+        cfg.tools.clone(),
     ));
 
     if !agent.enabled() {
@@ -227,9 +228,9 @@ async fn cmd_run() -> Result<()> {
 
     // Forwarder: consume inbound messages, apply the filters + security +
     // engagement gates, ask the agent, and perform the action it chose
-    // (send / quoted reply / react / poll / silence). Each chat is handled
-    // by its own worker task, so a slow agent in one chat can't block the
-    // stream or other chats.
+    // (send / quoted reply / react / member change / vcard / silence). Each
+    // chat is handled by its own worker task, so a slow agent in one chat
+    // can't block the stream or other chats.
     //
     // Dedup by message guid, persisted across restarts (state dir): APNs can
     // redeliver the same push (e.g. after a reconnect), and re-registration

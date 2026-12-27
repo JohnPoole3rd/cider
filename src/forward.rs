@@ -12,7 +12,8 @@
 //! While a chat's worker waits on the agent it keeps that chat's typing
 //! indicator lit (re-emitting periodically, so a long generation doesn't leave
 //! the dots expired), then performs whichever action the agent chose: a plain
-//! send, a quoted reply, a tapback reaction, a poll, or silence.
+//! send, a quoted reply, a tapback reaction, a member change, sharing the
+//! contact card, or silence.
 //!
 //! The agent and the reply sink are traits so the ordering + action logic can
 //! be unit tested with mocks (varying "typing" latency) without a live Apple
@@ -93,13 +94,10 @@ pub trait ReplySink: Send + Sync {
     ) -> Result<()>;
     /// Unsend (remove) `target_guid` from the chat.
     async fn unsend_message(&self, chat_id: i64, target_guid: &str) -> Result<()>;
-    /// Create a poll (question + options) in the chat.
-    async fn create_poll(
-        &self,
-        chat_id: i64,
-        question: &str,
-        options: &[String],
-    ) -> Result<String>;
+    /// Add and/or remove people in the chat. Each entry is an address (email
+    /// or phone number); the transport normalizes them to the chat's
+    /// participant form and sends the participant change.
+    async fn manage_members(&self, chat_id: i64, add: &[String], remove: &[String]) -> Result<()>;
     /// Share the bot's contact card (vCard) in the chat — the card is built
     /// by the bridge from its config + the bot's own address; with the card
     /// switched off this falls back to a plain message carrying the address.
@@ -247,13 +245,15 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                                     Err(e) => log::error!("unsend failed: {e:#}"),
                                 }
                             }
-                            AgentAction::Poll { question, options } => {
-                                match sink.create_poll(m.chat_id, &question, &options).await {
-                                    Ok(guid) => {
-                                        log::info!("poll created in {}", chat);
-                                        sink.note_bot_send(m.chat_id, &guid, Instant::now());
+                            AgentAction::Members { add, remove } => {
+                                // Member changes aren't messages (no guid to
+                                // track), so they don't open the conversation
+                                // window.
+                                match sink.manage_members(m.chat_id, &add, &remove).await {
+                                    Ok(()) => {
+                                        log::info!("member change applied in {}", chat);
                                     }
-                                    Err(e) => log::error!("poll failed: {e:#}"),
+                                    Err(e) => log::error!("member change failed: {e:#}"),
                                 }
                             }
                             AgentAction::VCard => {
@@ -483,8 +483,8 @@ impl ReplySink for TransportSink {
         self.transport.unsend_message(chat_id, target_guid).await
     }
 
-    async fn create_poll(&self, chat_id: i64, question: &str, options: &[String]) -> Result<String> {
-        self.transport.create_poll(chat_id, question, options).await
+    async fn manage_members(&self, chat_id: i64, add: &[String], remove: &[String]) -> Result<()> {
+        self.transport.manage_members(chat_id, add, remove).await
     }
 
     async fn send_vcard(&self, chat_id: i64) -> Result<String> {
@@ -532,7 +532,7 @@ mod tests {
     }
 
     /// Mock agent that returns a different action per message, so each dispatch
-    /// path (send / none / react / reply / edit / unsend / poll / vcard /
+    /// path (send / none / react / reply / edit / unsend / members / vcard /
     /// multi) can be asserted.
     struct ActionAgent;
 
@@ -567,9 +567,9 @@ mod tests {
                         address: "john@example.com".into(),
                     }],
                 },
-                "poll" => AgentAction::Poll {
-                    question: "Q?".into(),
-                    options: vec!["a".into(), "b".into()],
+                "members" => AgentAction::Members {
+                    add: vec!["alice@example.com".into()],
+                    remove: vec!["bob@example.com".into()],
                 },
                 "vcard" => AgentAction::VCard,
                 "multi" => AgentAction::Multi(vec![
@@ -581,9 +581,9 @@ mod tests {
                         text: "and a message".into(),
                         mentions: vec![],
                     },
-                    AgentAction::Poll {
-                        question: "P?".into(),
-                        options: vec!["x".into()],
+                    AgentAction::Members {
+                        add: vec!["carol@example.com".into()],
+                        remove: vec![],
                     },
                 ]),
                 _ => AgentAction::Send {
@@ -603,7 +603,7 @@ mod tests {
         React(i64, String, String, String),
         Edit(i64, String, String, Vec<Mention>),
         Unsend(i64, String),
-        Poll(i64, String, Vec<String>),
+        Members(i64, Vec<String>, Vec<String>),
         VCard(i64),
         TypingStart(i64),
         TypingStop(i64),
@@ -688,16 +688,11 @@ mod tests {
             Ok(())
         }
 
-        async fn create_poll(
-            &self,
-            chat_id: i64,
-            question: &str,
-            options: &[String],
-        ) -> Result<String> {
+        async fn manage_members(&self, chat_id: i64, add: &[String], remove: &[String]) -> Result<()> {
             let _ = self
                 .tx
-                .send(SinkEvent::Poll(chat_id, question.to_string(), options.to_vec()));
-            Ok(format!("guid-poll-{}", chat_id))
+                .send(SinkEvent::Members(chat_id, add.to_vec(), remove.to_vec()));
+            Ok(())
         }
 
         async fn send_vcard(&self, chat_id: i64) -> Result<String> {
@@ -830,7 +825,7 @@ mod tests {
     }
 
     /// Each action type is dispatched to the right sink method: send / none
-    /// (silent) / react / quoted reply / edit / unsend / poll / vcard /
+    /// (silent) / react / quoted reply / edit / unsend / members / vcard /
     /// mention.
     #[tokio::test]
     async fn each_action_type_is_dispatched_to_the_right_sink_method() {
@@ -844,7 +839,7 @@ mod tests {
             "quote",
             "edit",
             "unsend",
-            "poll",
+            "members",
             "vcard",
             "mention",
         ] {
@@ -861,7 +856,11 @@ mod tests {
                 SinkEvent::QuotedReply(7, "quoted".into(), vec![], "guid-7-quote".into(), "quote".into()),
                 SinkEvent::Edit(7, "guid-7-edit".into(), "corrected".into(), vec![]),
                 SinkEvent::Unsend(7, "guid-7-unsend".into()),
-                SinkEvent::Poll(7, "Q?".into(), vec!["a".into(), "b".into()]),
+                SinkEvent::Members(
+                    7,
+                    vec!["alice@example.com".into()],
+                    vec!["bob@example.com".into()]
+                ),
                 SinkEvent::VCard(7),
                 SinkEvent::Send(
                     7,
@@ -877,7 +876,7 @@ mod tests {
     }
 
     /// A Multi action performs every sub-action, in order, in one turn (the
-    /// typing indicator still brackets the whole thing): react + send + poll.
+    /// typing indicator still brackets the whole thing): react + send + members.
     #[tokio::test]
     async fn multi_action_performs_every_sub_action_in_order() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -891,7 +890,7 @@ mod tests {
             vec![
                 SinkEvent::React(8, "like".into(), "guid-8-multi".into(), "multi".into()),
                 SinkEvent::Send(8, "and a message".into(), vec![]),
-                SinkEvent::Poll(8, "P?".into(), vec!["x".into()]),
+                SinkEvent::Members(8, vec!["carol@example.com".into()], vec![]),
             ],
             "a Multi action must perform each sub-action in order, defaulting targets to the triggering message"
         );

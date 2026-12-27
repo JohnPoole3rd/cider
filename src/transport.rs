@@ -40,7 +40,8 @@ use tokio::sync::mpsc;
 
 use rustpush::{
     authenticate_apple, request_update_account, APSConnection, APSState, ArcAnisetteClient,
-    Attachment, ConversationData, EditMessage, IDSNGMIdentity, IMClient, IndexedMessagePart,
+    Attachment, ChangeParticipantMessage, ConversationData, EditMessage, IDSNGMIdentity,
+    IMClient, IndexedMessagePart,
     LoginClientInfo, LoginDelegate, LoginState, MMCSFile, Message, MessageInst, MessagePart,
     MessageParts, MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage,
     ReactMessageType, Reaction, RefreshOutcome, UnsendMessage, VerifyBody,
@@ -252,6 +253,11 @@ pub struct ChatEntry {
     pub chat_id: i64,
     pub participants: Vec<String>,
     pub chat_name: Option<String>,
+    /// Participant-change counter for this chat (bumped each time the bridge
+    /// adds/removes someone); goes out as the change message's group version.
+    /// Old registries without the field load as 0.
+    #[serde(default)]
+    pub group_version: u64,
 }
 
 impl ChatRegistry {
@@ -306,13 +312,34 @@ impl ChatRegistry {
         }
         let chat_id = self.next_id;
         self.next_id += 1;
-        self.entries.insert(key, ChatEntry { chat_id, participants, chat_name });
+        self.entries.insert(key, ChatEntry { chat_id, participants, chat_name, group_version: 0 });
         self.save();
         chat_id
     }
 
     pub fn lookup(&self, chat_id: i64) -> Option<&ChatEntry> {
         self.entries.values().find(|e| e.chat_id == chat_id)
+    }
+
+    /// Bump a chat's participant-change counter and return the new version
+    /// (each member change the bridge performs goes out under the next one).
+    pub fn bump_group_version(&mut self, chat_id: i64) -> u64 {
+        if let Some(e) = self.entries.values_mut().find(|e| e.chat_id == chat_id) {
+            e.group_version += 1;
+            let v = e.group_version;
+            self.save();
+            return v;
+        }
+        1
+    }
+
+    /// Replace a chat's participant list (after a member change succeeded),
+    /// so subsequent changes compute from the current membership.
+    pub fn set_participants(&mut self, chat_id: i64, participants: Vec<String>) {
+        if let Some(e) = self.entries.values_mut().find(|e| e.chat_id == chat_id) {
+            e.participants = participants;
+            self.save();
+        }
     }
 
     /// Persist the registry (no-op for in-memory registries). Best-effort: a
@@ -1778,21 +1805,53 @@ impl ImessageTransport {
         Ok(inst.id.clone())
     }
 
-    /// Create a poll in the chat. rustpush has no first-class poll type, so
-    /// this emulates one with a formatted text message (question + numbered
-    /// options) through the normal send path; a native poll UI would need a
-    /// new `Message` variant + serialization (a vendor patch).
-    pub async fn create_poll(
+    /// Add and/or remove people in a chat. Addresses are normalized to the
+    /// registry's participant URI form (`mailto:` / `tel:`); removals drop
+    /// matching participants and additions append those not yet present (both
+    /// matched format-insensitively). The change goes out as a
+    /// participant-change message (c=190) carrying the full new list; on
+    /// success the registry's participant list is updated so subsequent
+    /// changes compute from it.
+    pub async fn manage_members(
         &self,
         chat_id: i64,
-        question: &str,
-        options: &[String],
-    ) -> Result<String> {
-        let mut text = format!("📊 {}\n", question.trim());
-        for (i, opt) in options.iter().enumerate() {
-            text.push_str(&format!("\n{}. {}", i + 1, opt.trim()));
+        add: &[String],
+        remove: &[String],
+    ) -> Result<()> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+        // The change message carries source (current participants, in conv)
+        // -> target (the new full list).
+        let new_participants = apply_member_changes(&conv.participants, add, remove);
+        if new_participants.is_empty() {
+            return Err(anyhow::anyhow!("chat would have no participants"));
         }
-        self.send_reply(chat_id, text, &[]).await
+        if new_participants == conv.participants {
+            // Nothing actually changes (e.g. adding an existing member).
+            return Ok(());
+        }
+        // Bump the chat's group version; the change goes out under it.
+        let group_version = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.bump_group_version(chat_id)
+        };
+        // Keep a copy of the new list for the registry update after the send.
+        let registry_list = new_participants.clone();
+        let mut inst = MessageInst::new(
+            conv,
+            &sender,
+            Message::ChangeParticipants(ChangeParticipantMessage {
+                new_participants,
+                group_version,
+            }),
+        );
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("member change: {e}"))?;
+        // Keep the registry's participant list current for subsequent changes.
+        let mut registry = self.registry.lock().unwrap();
+        registry.set_participants(chat_id, registry_list);
+        Ok(())
     }
 
     /// Spawn the inbound pump: read APNs push, decode via `IMClient::handle`,
@@ -2013,6 +2072,35 @@ fn mention_uri(address: &str) -> String {
     } else {
         format!("tel:{a}")
     }
+}
+
+/// Compute a chat's new participant list after adding / removing addresses:
+/// removals drop matching participants and additions append those not yet
+/// present, both matched format-insensitively (the same `handle_key` the echo
+/// skip uses). Addresses are normalized to the registry's URI form
+/// (`mention_uri`); empty entries are ignored.
+fn apply_member_changes(current: &[String], add: &[String], remove: &[String]) -> Vec<String> {
+    let mut out = current.to_vec();
+    for r in remove {
+        let r = r.trim();
+        if r.is_empty() {
+            continue;
+        }
+        let key = handle_key(&mention_uri(r));
+        out.retain(|p| handle_key(p) != key);
+    }
+    for a in add {
+        let a = a.trim();
+        if a.is_empty() {
+            continue;
+        }
+        let uri = mention_uri(a);
+        let key = handle_key(&uri);
+        if !out.iter().any(|p| handle_key(p) == key) {
+            out.push(uri);
+        }
+    }
+    out
 }
 
 fn spawn_receipts(
@@ -2544,6 +2632,63 @@ mod tests {
         assert_eq!(mention_uri("john@example.com"), "mailto:john@example.com");
         assert_eq!(mention_uri("+15551234567"), "tel:+15551234567");
         assert_eq!(mention_uri("  jane@x.com  "), "mailto:jane@x.com");
+    }
+
+    /// Member changes compute the new participant list: additions are
+    /// normalized to URI form and appended (never duplicated), removals drop
+    /// matching participants — both matched format-insensitively (same
+    /// `handle_key` the echo skip uses); empty entries are ignored.
+    #[test]
+    fn apply_member_changes_adds_and_removes_format_insensitively() {
+        let current = vec![
+            "mailto:alice@example.com".to_string(),
+            "tel:+15551234567".to_string(),
+        ];
+
+        // Add an email and a phone number (bare form -> URI form, address
+        // kept as written but trimmed), remove one.
+        let out = apply_member_changes(
+            &current,
+            &["bob@example.com".into(), "  +1 (555) 987-6543 ".into()],
+            &["alice@example.com".into()],
+        );
+        assert_eq!(
+            out,
+            vec![
+                "tel:+15551234567".to_string(),
+                "mailto:bob@example.com".to_string(),
+                "tel:+1 (555) 987-6543".to_string(),
+            ]
+        );
+
+        // Removal matches regardless of format/case (`JOHN@example.com` drops
+        // the `mailto:john@example.com` participant); a subsequent add of the
+        // same person normalizes to URI form, keeping the casing as written.
+        let out = apply_member_changes(
+            &["mailto:john@example.com".to_string(), "tel:+15550001111".to_string()],
+            &["john@EXAMPLE.com".into()],
+            &["JOHN@example.com ".into()],
+        );
+        assert_eq!(
+            out,
+            vec![
+                "tel:+15550001111".to_string(),
+                "mailto:john@EXAMPLE.com".to_string(),
+            ]
+        );
+
+        // Phone-format variants key identically: `+15550001111` removes
+        // `tel:15550001111` (scheme stripped, punctuation/dots ignored).
+        let out = apply_member_changes(
+            &["tel:15550001111".to_string()],
+            &[],
+            &["+1 (555) 000-1111".into()],
+        );
+        assert!(out.is_empty(), "phone variants must match: {out:?}");
+
+        // Empty entries are ignored; removing someone absent is a no-op.
+        let out = apply_member_changes(&current, &["".to_string(), "  ".to_string()], &["nobody@x.com".into()]);
+        assert_eq!(out, current);
     }
 
     /// Edit/unsend pushes arrive without conversation data (Apple's payload
