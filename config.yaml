@@ -73,7 +73,7 @@ engagement:
   # Words that wake the bot in a group chat (whole-word match, e.g. "cider"
   # hits "cider, what time is it?" but not "aciderb").
   wake_words:
-    - cider
+    - bort
 
   # Match wake words regardless of casing.
   case_insensitive: true
@@ -116,11 +116,11 @@ vcard:
   enabled: true
 
   # Display name on the card (FN).
-  name: Cider
+  name: Bort
 
   # Optional photo file (JPEG/PNG/GIF) embedded in the card; empty = a
   # photo-less card. Read at send time — a missing file degrades gracefully.
-  photo: ""
+  photo: "/home/john/.local/share/cider/bot-photo.jpg"
 
 security:
   # Who may talk to the bot.
