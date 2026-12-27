@@ -67,7 +67,6 @@ commented template); env vars override the file. Key knobs, all with working def
 | `CIDER_HISTORY_CONTEXT` | `false` | attach recent messages to each webhook call |
 | `CIDER_CHAT_FILTER` | *(empty = all)* | comma-separated chat ids to limit the bridge |
 | `CIDER_GROUP_ONLY` | `true` | only reply inside group chats |
-| `CIDER_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
 
 Full list: [`setup-guide.md`](setup-guide.md#configuration).
 

@@ -47,6 +47,3 @@ security:
 receipts:
   delivery: true                          # send Delivered receipts back
   read: true                              # send Read receipts back
-
-resilience:
-  reconnect_delay_s: 5                    # retry delay after a failed sign-in

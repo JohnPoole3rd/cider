@@ -140,6 +140,11 @@ fn cmd_init(
     Ok(())
 }
 
+/// Seconds to wait before retrying a failed sign-in/registration. The retry
+/// loop is infinite and this only paces transient failures, so it's a fixed
+/// value rather than a config knob.
+const SIGNIN_RETRY_DELAY_S: u64 = 5;
+
 /// `run`: the daemon — sign in + register (background, retrying), then forward
 /// inbound messages to the agent webhook and send the replies back.
 async fn cmd_run() -> Result<()> {
@@ -203,7 +208,7 @@ async fn cmd_run() -> Result<()> {
     // below simply waits on the channel until the pump starts delivering.
     {
         let t = transport.clone();
-        let delay = cfg.resilience.reconnect_delay_s;
+        let delay = SIGNIN_RETRY_DELAY_S;
         tokio::spawn(async move {
             loop {
                 match t.connect().await {

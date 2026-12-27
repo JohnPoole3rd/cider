@@ -63,7 +63,7 @@ The module layout mirrors the responsibilities:
 
 | Failure | Handling |
 |---|---|
-| Sign-in / registration fails | The connector retries with backoff (`CIDER_RECONNECT_DELAY_S`); the daemon stays up. |
+| Sign-in / registration fails | The connector retries every 5 seconds; the daemon stays up. |
 | Agent webhook timeout/error | Log + skip that reply (don't crash the stream); optionally retry. |
 | Send outcome uncertain | Don't auto-retry (would duplicate); log for review. |
 | Apple changes the private protocol | Watch rustpush upstream for updates; the bot's separate identity keeps this low-stakes. |

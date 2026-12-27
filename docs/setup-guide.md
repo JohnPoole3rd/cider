@@ -112,7 +112,6 @@ Settings live in `config.yaml` (path via `CIDER_CONFIG`, default `./config.yaml`
 | `CIDER_VCARD_PHOTO` | *(empty)* | photo file embedded in the card |
 | `CIDER_OWNER_ADDRESSES` | *(empty)* | extra owner addresses (account addresses are automatic) |
 | `CIDER_ALLOWED_SENDERS` | *(empty = owners only)* | senders allowed to trigger the agent |
-| `CIDER_RECONNECT_DELAY_S` | `5` | seconds to wait before retrying a failed sign-in |
 
 ### Run as a service (systemd)
 

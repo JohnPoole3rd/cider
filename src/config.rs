@@ -30,7 +30,6 @@ pub struct SidecarConfig {
     pub vcard: VCardConfig,
     pub security: SecurityConfig,
     pub receipts: ReceiptsConfig,
-    pub resilience: ResilienceConfig,
 }
 
 /// What device am I? (identity + where state lives)
@@ -285,22 +284,6 @@ impl Default for ReceiptsConfig {
     }
 }
 
-/// Daemon resilience.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ResilienceConfig {
-    /// Seconds to wait before retrying a failed sign-in / registration.
-    pub reconnect_delay_s: u64,
-}
-
-impl Default for ResilienceConfig {
-    fn default() -> Self {
-        Self {
-            reconnect_delay_s: 5,
-        }
-    }
-}
-
 impl SidecarConfig {
     /// Load config: YAML file (if present) then env overrides on top.
     ///
@@ -423,10 +406,6 @@ impl SidecarConfig {
         if let Some(v) = env_bool("CIDER_READ_RECEIPT") {
             self.receipts.read = v;
         }
-
-        if let Some(v) = env_u64("CIDER_RECONNECT_DELAY_S") {
-            self.resilience.reconnect_delay_s = v;
-        }
     }
 }
 
@@ -512,9 +491,6 @@ security:
 
 receipts:
   read: false
-
-resilience:
-  reconnect_delay_s: 10
 "#;
         let cfg = SidecarConfig::from_yaml(yaml).expect("yaml parses");
         assert_eq!(cfg.device.name, "cider");
@@ -533,7 +509,6 @@ resilience:
         assert_eq!(cfg.security.allowed_senders, vec!["david@example.com"]);
         assert!(!cfg.receipts.read);
         assert!(cfg.receipts.delivery); // default kept
-        assert_eq!(cfg.resilience.reconnect_delay_s, 10);
         // Untouched sections keep their defaults.
         assert!(cfg.engagement.require_wake_word);
         assert!(cfg.engagement.dm_always_engages);
@@ -561,7 +536,6 @@ resilience:
         assert!(cfg.vcard.enabled);
         assert_eq!(cfg.vcard.name, "Cider");
         assert!(cfg.receipts.delivery && cfg.receipts.read);
-        assert_eq!(cfg.resilience.reconnect_delay_s, 5);
     }
 
     /// A typo'd key is a hard error (deny_unknown_fields) rather than being
