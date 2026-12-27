@@ -13,7 +13,7 @@ message to your agent's webhook.
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
-![Dependencies](https://img.shields.io/badge/deps-1%20binary-success.svg)
+![Dependencies](https://img.shields.io/badge/deps-single%20binary-success.svg)
 
 </div>
 
