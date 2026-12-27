@@ -18,8 +18,9 @@
 //! starting fresh: the keystore (device keys, `keystore.plist` — installed by
 //! `crate::keystore` before this runs), the GSA account session (tokens, dsid,
 //! adsid — `account.plist`), the IDS device identity (`ids-identity.bin`), the
-//! activated APS state (`aps-state.plist`), and the chat-id registry
-//! (`chats.json`). A restart that finds a matching session with a still-fresh
+//! activated APS state (`aps-state.plist`), the chat-id registry
+//! (`chats.json`), and the per-chat context window the agent's memory rides on
+//! (`history.json`). A restart that finds a matching session with a still-fresh
 //! PET *skips* the credential prompts and the GSA SRP + 2FA flow entirely (see
 //! `signin_attempt`'s resume fast-path); only a first run — or a session whose
 //! PET has aged past the grace window — prompts.
@@ -1035,7 +1036,8 @@ pub struct ImessageTransport {
     /// records received messages) and the send methods (which record the bot's
     /// own sends / edits / unsends / reactions), so the agent's context window
     /// always shows what the bot did — even when Apple never echoes a send
-    /// back as a push.
+    /// back as a push. Persisted under the state dir (`history.json`) so the
+    /// window — the bot's memory across restarts — survives them.
     history: Arc<Mutex<HashMap<i64, VecDeque<HistoryMessage>>>>,
 }
 
@@ -1044,6 +1046,10 @@ impl ImessageTransport {
         // Chat ids are part of the webhook contract, so the registry persists
         // under the state dir (restarts keep handing agents the same ids).
         let registry = ChatRegistry::persistent(cfg.device.state_dir.join("chats.json"));
+        // The context window persists too: without it every restart would
+        // hand the agent a blank-slate conversation (its memory is the window
+        // attached to each call, see `history:` config).
+        let history = load_history(&cfg.device.state_dir.join("history.json"));
         Self {
             os_config: Arc::new(os_config),
             cfg,
@@ -1052,7 +1058,7 @@ impl ImessageTransport {
             account_handles: Mutex::new(Vec::new()),
             tx,
             client: Mutex::new(None),
-            history: Arc::new(Mutex::new(HashMap::new())),
+            history: Arc::new(Mutex::new(history)),
         }
     }
 
@@ -1945,6 +1951,7 @@ impl ImessageTransport {
         let hist_context = self.cfg.history.context;
         let hist_lookback_s = self.cfg.history.lookback_s;
         let hist_max = self.cfg.history.max_messages;
+        let hist_path = self.cfg.device.state_dir.join("history.json");
         // Shared per-chat history: the pump records inbound messages into it,
         // and the send methods record the bot's own actions into it too.
         let history = self.history.clone();
@@ -1975,6 +1982,9 @@ impl ImessageTransport {
                                         hist_lookback_s,
                                         hist_max,
                                     );
+                                    // Persist the window (best-effort) so the
+                                    // bot's memory survives the next restart.
+                                    save_history(&hist_path, &history);
                                     if hist_context {
                                         inbound.history = window;
                                     }
@@ -2030,6 +2040,9 @@ impl ImessageTransport {
             self.cfg.history.lookback_s,
             self.cfg.history.max_messages,
         );
+        // Persist the window (best-effort) so the bot's own actions survive
+        // the next restart too.
+        save_history(&self.cfg.device.state_dir.join("history.json"), &history);
     }
 }
 
@@ -2212,6 +2225,40 @@ fn receipt_envelope_id(msg_guid: &str) -> String {
 /// Record `m` in the per-chat history and return the context window to attach
 /// to it: entries within `lookback_s` of `now_ms`, newest `max` kept, oldest
 /// first. A redelivered guid (APNs can repeat a push) is not recorded twice.
+/// Load the persisted context window from disk. A missing file (first run) or
+/// an unreadable one starts fresh — history is best-effort context, not
+/// contract data like the chat ids.
+fn load_history(path: &Path) -> HashMap<i64, VecDeque<HistoryMessage>> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<HashMap<i64, VecDeque<HistoryMessage>>>(&bytes)
+        {
+            Ok(h) => {
+                info!("loaded persisted chat history from {}", path.display());
+                h
+            }
+            Err(e) => {
+                log::warn!("chat history unreadable ({e}); starting fresh");
+                HashMap::new()
+            }
+        },
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Persist the context window (best-effort: a failed write only costs
+/// cross-restart memory, never the conversation itself). Called after every
+/// recorded message, same as the chat registry.
+fn save_history(path: &Path, history: &HashMap<i64, VecDeque<HistoryMessage>>) {
+    match serde_json::to_vec_pretty(history) {
+        Ok(bytes) => {
+            if let Err(e) = std::fs::write(path, bytes) {
+                log::warn!("could not persist chat history: {e}");
+            }
+        }
+        Err(e) => log::warn!("could not serialize chat history: {e}"),
+    }
+}
+
 fn push_history(
     history: &mut HashMap<i64, VecDeque<HistoryMessage>>,
     m: &InboundMessage,
@@ -3295,6 +3342,48 @@ mod tests {
             vec!["G7", "G8", "G9"],
             "cap must keep the newest messages"
         );
+    }
+
+    /// The context window persists across restarts: save → load round-trips
+    /// (the bot's memory is the window, so it must survive the daemon), and a
+    /// corrupt or missing file starts fresh instead of failing.
+    #[test]
+    fn history_persists_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("cider-history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+
+        let mut hist: HashMap<i64, VecDeque<HistoryMessage>> = HashMap::new();
+        hist.insert(
+            7,
+            VecDeque::from([HistoryMessage {
+                sender: Some("alice@x.com".into()),
+                text: Some("remember this".into()),
+                guid: "H-1".into(),
+                timestamp: Some(now_ms()),
+                is_from_me: false,
+                attachments: vec![],
+                reaction: None,
+                event: None,
+            }]),
+        );
+        save_history(&path, &hist);
+        assert!(path.exists(), "history.json was not written");
+
+        // "Restart": load from disk — the window and its chat id survive.
+        let loaded = load_history(&path);
+        assert_eq!(loaded.len(), 1);
+        let entries = &loaded[&7];
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].guid, "H-1");
+        assert_eq!(entries[0].text.as_deref(), Some("remember this"));
+        assert!(entries[0].timestamp.is_some());
+
+        // A corrupt file starts fresh rather than failing.
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(load_history(&path).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tapback reactions map to the agent's reaction vocabulary; the reacted-
