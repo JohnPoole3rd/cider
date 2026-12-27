@@ -66,15 +66,22 @@ group-chat messages to an AI agent webhook.
 - Apple credentials are **never** read from env — they're typed at `/dev/tty` during the
   one-time interactive sign-in. Later runs resume unattended from `CIDER_STATE_DIR`
   (default `~/.local/share/cider`: `account.plist`, `cider-handle`, `anisette/`, etc.).
-- The 2FA prompt is a blocking `/dev/tty` read with no timeout, but unattended restarts
-  normally avoid it: the resume gate admits any persisted session with credential material
-  (stored hashed password / valid HB token / fresh PET). `refresh_pet` keeps a still-valid
-  PET as-is; when stale it first mints a fresh one via the lightweight GSA `apptokens`
-  operation — one round trip reusing the session key / cookie / GsIdmsToken persisted in
-  `account.plist`, no SRP handshake, no 2FA. If that session material is missing or the mint
-  fails, it falls back to a silent credential re-login; a re-login that lands on a 2FA
-  challenge is driven through the same state machine (`drive_login_state`) instead of
-  forcing a full re-sign-in.
+- **Resume is three linear decisions**, each just the one invariant applied in order —
+  *the persisted session is only valid for the machine it was issued for; change the
+  machine and the session must be re-bound* (`signin_attempt` in `transport.rs`):
+  1. **Session exists?** No → full GSA SRP + 2FA sign-in. Yes → 2.
+  2. **Machine unchanged since it issued?** The session records the anisette machine
+     (`machine_id` = the ADI `mid` from `X-Apple-I-MD-M`) it was bound to; compare with
+     what the anisette client presents now. Changed (or never recorded) → re-bind via a
+     silent credential re-login (no password prompt; a 2FA code only if Apple asks).
+     Unchanged → 3.
+  3. **PET fresh?** Yes → use it (silent). No → mint one via the lightweight GSA
+     `apptokens` operation (one round trip reusing the session key / cookie /
+     GsIdmsToken persisted in `account.plist`, no SRP handshake, no 2FA); a mint that
+     fails falls back to the silent re-login. A re-login that lands on a 2FA challenge is
+     driven through the same state machine (`drive_login_state`).
+  The 2FA prompt itself is a blocking `/dev/tty` read with no timeout, but unattended
+  restarts normally avoid it entirely.
 - Identity invariant: exactly one user-selected address, persisted in the state dir's
   `cider-handle` file; re-prompt if the persisted selection becomes unreachable.
   IDS registration error `6009` → stop retrying and notify (account isn't iMessage-ready).

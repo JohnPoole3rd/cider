@@ -601,6 +601,23 @@ fn persisted_session_resumable(
     persisted_username == apple_id && !adsid.is_empty() && dsid != 0 && session_resumable
 }
 
+/// Decision 2 of the resume flow: has the machine changed since the session
+/// was issued? The session records the anisette machine (`mid`) it was bound
+/// to as `machine_id`; compare it with the machine the anisette client
+/// presents *now*. A re-provision (identity refusal) presents a fresh `mid`,
+/// so the recorded binding no longer matches and the session must be re-bound
+/// with a silent re-login. A session with no recorded binding (an
+/// `account.plist` persisted before machine-binding was recorded) — or a
+/// machine that can't be read — is treated as *changed*, the safe side of the
+/// invariant "the persisted session is only valid for the machine it was
+/// issued for": the first resume re-binds and records the binding.
+fn machine_unchanged(recorded: Option<&str>, current: Option<&str>) -> bool {
+    match (recorded, current) {
+        (Some(r), Some(c)) => r == c,
+        _ => false,
+    }
+}
+
 // ------------------------------------------------------------------ sign-in
 
 /// One sign-in attempt: construct an `AppleAccount` with session persistence
@@ -608,16 +625,30 @@ fn persisted_session_resumable(
 /// `AppleAccount::login_with_anisette` handles, with cider's best-effort
 /// delivery-trigger semantics).
 ///
+/// The resume flow is three linear decisions, each just the one invariant
+/// applied in order — *the persisted session is only valid for the machine it
+/// was issued for; change the machine and the session must be re-bound*:
+///
+///   1. Is there a persisted session to resume?  No → full GSA SRP + 2FA
+///      sign-in.  Yes → 2.
+///   2. Has the machine changed since it issued?  Yes → re-bind with a silent
+///      credential re-login (no password prompt; a 2FA code only if Apple
+///      asks).  No → 3.
+///   3. Is the PET fresh?  Yes → use it (silent).  No → mint a fresh one from
+///      the stored session material (one round trip, no prompt); a mint that
+///      fails falls back to the silent re-login.
+///
 /// Persistence: `persisted` (reloaded from `account.plist` by the caller, if
 /// any) seeds the account, and the `update_persist` callback writes the
-/// session material (tokens, dsid, adsid, hashed password) back to
-/// `account_path` as the login flow produces it — so a restart reuses the
-/// session instead of discarding it. 2FA codes are read from /dev/tty only.
+/// session material (tokens, dsid, adsid, hashed password, machine binding)
+/// back to `account_path` as the login flow produces it — so a restart reuses
+/// the session instead of discarding it. 2FA codes are read from /dev/tty
+/// only.
 ///
-/// `force_full` skips the resume fast-path and always runs the full GSA SRP +
-/// 2FA flow — used when the persisted session's PET has been rejected (e.g. the
-/// delegate step 401s on a stale PET), so a fresh PET is minted rather than
-/// reusing one the edge won't accept.
+/// `force_full` skips the resume decisions and always runs the full GSA SRP +
+/// 2FA flow — used when the persisted session's PET has been rejected (e.g.
+/// the delegate step 401s on a stale PET), so a fresh PET is minted rather
+/// than reusing one the edge won't accept.
 async fn signin_attempt<T: AnisetteProvider>(
     apple_id: &str,
     password_hash: Vec<u8>,
@@ -640,47 +671,66 @@ async fn signin_attempt<T: AnisetteProvider>(
         }),
     )?;
 
-    // Resume fast-path: reuse a persisted session (matching username, ADSID and
-    // DSID) instead of re-running the credential flow. The branch below skips the
-    // GSA SRP + 2FA flow and hands the account straight to post-login (delegates,
-    // IDS, APNs) — but first runs it through `refresh_pet`, which keeps a
-    // still-valid PET and mints a fresh one from the stored credentials when the
-    // old one has expired, so the idmsa edge never 401s on a stale PET. That is
-    // safe because post-login only needs the PET + persisted context + anisette
-    // (provisioned lazily), none of which `login_email_pass` uniquely provides.
-    // The resume gate decides resume-vs-full-flow: `RESUME_PET_GRACE` bounds how
-    // idle a session can get before a full re-sign-in is preferable, and the full
-    // flow reuses the stored username + hashed password, so only a 2FA code is
-    // re-entered, not the full credentials. This is what keeps a restart from
-    // re-prompting for 2FA on every test.
+    // --- Decision 1: is there a persisted session to resume? ----------------
+    // Resumable when it belongs to the account being signed in (matching
+    // username, ADSID, DSID) *and* carries material to get a fresh PET without
+    // re-entering credentials (a fresh PET, or stored credentials for a silent
+    // re-login). `RESUME_PET_GRACE` bounds how idle a session can get before a
+    // full re-sign-in is preferable. `force_full` skips resume entirely.
     let session_resumable = account.has_resumable_session(RESUME_PET_GRACE);
     let resumable = !force_full
         && account.persisted.as_ref().map_or(false, |p| {
             persisted_session_resumable(&p.username, apple_id, &p.adsid, p.dsid, session_resumable)
         });
+
     if resumable {
-        // A stored PET ages past its ~5-min TTL and 401s at the idmsa delegate
-        // step, so make sure the PET we hand to post-login is fresh before
-        // resuming. `refresh_pet` keeps a still-valid PET as-is and only mints a
-        // new one (from the stored credentials, no prompt) when it has expired —
-        // so a restart stays on the no-prompt fast path no matter how long the
-        // session was idle. If that silent re-login lands on a 2FA challenge the
-        // fresh tokens are already persisted, so the challenge is driven to
-        // completion through the shared state machine instead of discarding the
-        // session; only a transient refresh failure falls through to the full
-        // sign-in below.
+        // --- Decision 2: has the machine changed since the session issued? --
+        // The session records the anisette machine (`machine_id`) it was bound
+        // to; compare it with the machine the anisette client presents *now*.
+        // A re-provision (identity refusal) presents a fresh `mid`, so the
+        // recorded binding no longer matches. When the machine changed (or was
+        // never recorded), the session must be re-bound: a silent credential
+        // re-login re-establishes it against the current machine — no password
+        // prompt, and a 2FA code only if Apple asks.
+        let recorded = account
+            .persisted
+            .as_ref()
+            .and_then(|p| p.machine_id.as_deref());
+        let current = account
+            .get_anisette()
+            .await
+            .ok()
+            .and_then(|d| d.machine_identity().map(str::to_string));
+        if !machine_unchanged(recorded, current.as_deref()) {
+            log::info!(
+                "resuming persisted session for {apple_id}: machine changed \
+                 (recorded {recorded:?}, current {current:?}) — re-binding with a \
+                 silent re-login"
+            );
+            let initial = account.login_email_pass(apple_id, &password_hash).await?;
+            return drive_login_state(account, initial, apple_id, &password_hash).await;
+        }
+
+        // --- Decision 3: is the PET fresh? ----------------------------------
+        // Machine unchanged, so the stored session material is still valid
+        // here. `refresh_pet` keeps a still-valid PET as-is and mints a fresh
+        // one (from the stored session material, one round trip, no prompt)
+        // when it has expired, so the idmsa edge never 401s on a stale PET. A
+        // silent refresh that lands on a 2FA challenge is driven to completion
+        // through the shared state machine; only a transient refresh failure
+        // falls through to the full sign-in below.
         match account.refresh_pet().await {
             Ok(RefreshOutcome::Pet(_)) => {
                 log::info!(
-                    "resuming persisted session for {apple_id} (PET fresh, no 2FA prompt) — \
-                     skipping GSA + 2FA"
+                    "resuming persisted session for {apple_id} on the same machine \
+                     (PET fresh, no 2FA prompt) — skipping GSA + 2FA"
                 );
                 return Ok(account);
             }
             Ok(RefreshOutcome::Challenge(state)) => {
                 log::info!(
-                    "resuming persisted session for {apple_id}: silent refresh needs a 2FA \
-                     challenge — driving it to completion"
+                    "resuming persisted session for {apple_id}: silent refresh needs \
+                     a 2FA challenge — driving it to completion"
                 );
                 return drive_login_state(account, state, apple_id, &password_hash).await;
             }
@@ -692,6 +742,10 @@ async fn signin_attempt<T: AnisetteProvider>(
         }
     }
 
+    // Decision 1 "no" (no resumable session), or Decision 3's refresh failed:
+    // run the full GSA SRP + 2FA sign-in. The full flow reuses the stored
+    // username + hashed password, so only a 2FA code is re-entered, not the
+    // full credentials.
     let initial = account.login_email_pass(apple_id, &password_hash).await?;
     drive_login_state(account, initial, apple_id, &password_hash).await
 }
@@ -2135,10 +2189,29 @@ mod tests {
         assert!(!persisted_session_resumable("a@x.com", "a@x.com", "123", 456, false));
     }
 
+    /// Decision 2 of the resume flow: the session is only valid for the machine
+    /// it was issued for, so a changed (or unrecorded) machine binding reads as
+    /// "re-bind." Two reads of the same machine agree; a re-provisioned machine
+    /// (different `mid`) or a missing binding reads as changed.
+    #[test]
+    fn machine_change_detects_reprovision_and_missing_binding() {
+        // Same machine → unchanged (resume proceeds to the PET check).
+        assert!(machine_unchanged(Some("mid-aaa"), Some("mid-aaa")));
+        // Re-provisioned machine → changed (re-bind the session).
+        assert!(!machine_unchanged(Some("mid-aaa"), Some("mid-bbb")));
+        // No recorded binding (legacy session) → changed (re-bind, then record).
+        assert!(!machine_unchanged(None, Some("mid-aaa")));
+        // Machine can't be read → changed (safe side of the invariant).
+        assert!(!machine_unchanged(Some("mid-aaa"), None));
+        // Neither side known → changed.
+        assert!(!machine_unchanged(None, None));
+    }
+
     /// The resume fast-path is only as good as the session persistence behind
     /// it: `save_persisted_account` → `load_persisted_account` must round-trip
     /// the account context (username, ADSID, DSID, hashed password, session
-    /// material) so a restart can reuse the session instead of discarding it.
+    /// material, machine binding) so a restart can reuse the session instead of
+    /// discarding it.
     #[test]
     fn persisted_account_session_roundtrips() {
         let dir = std::env::temp_dir().join(format!("cider-acct-{}", uuid::Uuid::new_v4()));
@@ -2156,6 +2229,10 @@ mod tests {
         data.sk = (0..32u8).collect();
         data.session_cookie = vec![0xc0, 0xff, 0xee, 0x01];
         data.gs_idms_token = "gs-idms-session-token".to_string();
+        // The machine binding (which anisette machine the session was issued
+        // for) must survive the round trip too, or the resume flow would treat
+        // every restart as a machine change and needlessly re-bind.
+        data.machine_id = Some("mid-abc123".to_string());
 
         save_persisted_account(&path, &data).expect("save should succeed");
         let loaded = load_persisted_account(&path).expect("session should reload");
@@ -2167,6 +2244,7 @@ mod tests {
         assert_eq!(loaded.sk, data.sk);
         assert_eq!(loaded.session_cookie, data.session_cookie);
         assert_eq!(loaded.gs_idms_token, data.gs_idms_token);
+        assert_eq!(loaded.machine_id, data.machine_id);
         // The reloaded context is exactly what the resume gate checks.
         assert!(persisted_session_resumable(
             &loaded.username,
@@ -2227,6 +2305,10 @@ mod tests {
         assert!(loaded.sk.is_empty());
         assert!(loaded.session_cookie.is_empty());
         assert!(loaded.gs_idms_token.is_empty());
+        // The machine-binding key is serde-defaulted too: a legacy plist loads
+        // with no recorded binding, so the first resume re-binds (and records
+        // it) rather than failing.
+        assert_eq!(loaded.machine_id, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
