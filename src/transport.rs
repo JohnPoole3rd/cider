@@ -1833,17 +1833,25 @@ impl ImessageTransport {
                     Ok(aps_msg) => {
                         if let Ok(Some(inst)) = client.handle(aps_msg).await {
                             if let Some(mut inbound) =
-                                to_inbound(&inst, &registry, &my_handles, &conn).await
+                                to_inbound(&inst, &registry, &my_handles, &conn, &history).await
                             {
-                                if ctx_enabled {
+                                // Always record the message in the shared
+                                // history: edit/unsend events resolve their
+                                // chat by finding the target guid in it, and
+                                // the agent's context window (when
+                                // `context.enabled`) reads the same entries.
+                                {
                                     let mut history = history.lock().unwrap();
-                                    inbound.history = push_history(
+                                    let window = push_history(
                                         &mut history,
                                         &inbound,
                                         now_ms(),
                                         ctx_lookback_s,
                                         ctx_max,
                                     );
+                                    if ctx_enabled {
+                                        inbound.history = window;
+                                    }
                                 }
                                 // Acknowledge the message with delivery/read
                                 // receipts so senders see "Delivered"/"Read" —
@@ -2136,6 +2144,7 @@ async fn to_inbound(
     registry: &Arc<Mutex<ChatRegistry>>,
     my_handles: &[String],
     conn: &APSConnection,
+    history: &Mutex<HashMap<i64, VecDeque<HistoryMessage>>>,
 ) -> Option<InboundMessage> {
     let (text, reaction, attachments, participants, cv_name, reply_guid, event) =
         match &inst.message {
@@ -2169,19 +2178,21 @@ async fn to_inbound(
                 )
             }
             Message::Edit(e) => {
-                let conv = inst.conversation.as_ref()?;
                 // An edit event carries the message's *new* content as its
                 // text (so a wake word in it still matches, and the agent can
                 // read what it became); the reply target is the edited
                 // message, so the gate engages when one of the bot's own is
-                // changed.
+                // changed. The push may carry no conversation (only the target
+                // guid) — resolve the chat from the shared history then.
                 let text = e.new_parts.raw_text();
+                let (participants, cv_name) =
+                    event_conversation(inst, &e.tuuid, history, registry)?;
                 (
                     Some(text).filter(|t| !t.trim().is_empty()),
                     None,
                     Vec::new(),
-                    conv.participants.clone(),
-                    conv.cv_name.clone(),
+                    participants,
+                    cv_name,
                     Some(e.tuuid.clone()),
                     Some(MessageEventInfo {
                         kind: "edit".to_string(),
@@ -2190,15 +2201,17 @@ async fn to_inbound(
                 )
             }
             Message::Unsend(u) => {
-                let conv = inst.conversation.as_ref()?;
                 // An unsend event carries no content (the message is gone) —
-                // the event itself is the signal.
+                // the event itself is the signal. Same conversation fallback
+                // as the edit arm.
+                let (participants, cv_name) =
+                    event_conversation(inst, &u.tuuid, history, registry)?;
                 (
                     None,
                     None,
                     Vec::new(),
-                    conv.participants.clone(),
-                    conv.cv_name.clone(),
+                    participants,
+                    cv_name,
                     Some(u.tuuid.clone()),
                     Some(MessageEventInfo {
                         kind: "unsend".to_string(),
@@ -2250,6 +2263,34 @@ async fn to_inbound(
         // `context.enabled`; empty here so a disabled feature costs nothing.
         history: Vec::new(),
     })
+}
+
+/// Resolve the conversation an edit/unsend event belongs to. Apple's edit and
+/// unsend pushes carry only the target message's guid — no participants, no
+/// chat name — so when `inst.conversation` is absent, find the chat by
+/// scanning the shared history for the target guid (the edited/unsent message
+/// is already recorded there). An event whose guid can't be found (message
+/// older than the context window) is dropped — the push carries nothing to
+/// attribute it to.
+fn event_conversation(
+    inst: &MessageInst,
+    target_guid: &str,
+    history: &Mutex<HashMap<i64, VecDeque<HistoryMessage>>>,
+    registry: &Arc<Mutex<ChatRegistry>>,
+) -> Option<(Vec<String>, Option<String>)> {
+    if let Some(conv) = inst.conversation.as_ref() {
+        return Some((conv.participants.clone(), conv.cv_name.clone()));
+    }
+    // Find which chat holds the target message, then read its metadata back
+    // from the registry. The two locks are taken one at a time (never nested).
+    let found = history.lock().ok().and_then(|hist| {
+        hist.iter()
+            .find(|(_, entries)| entries.iter().any(|e| e.guid == target_guid))
+            .map(|(chat_id, _)| *chat_id)
+    })?;
+    let reg = registry.lock().ok()?;
+    let entry = reg.lookup(found)?;
+    Some((entry.participants.clone(), entry.chat_name.clone()))
 }
 
 /// Extract plain text from a `NormalMessage`: its `parts` are an ordered list of
@@ -2498,6 +2539,56 @@ mod tests {
         assert_eq!(mention_uri("john@example.com"), "mailto:john@example.com");
         assert_eq!(mention_uri("+15551234567"), "tel:+15551234567");
         assert_eq!(mention_uri("  jane@x.com  "), "mailto:jane@x.com");
+    }
+
+    /// Edit/unsend pushes arrive without conversation data (Apple's payload
+    /// carries only the target guid): the chat is resolved by finding the
+    /// target in the shared history; an unfindable guid drops the event.
+    #[test]
+    fn event_conversation_resolves_chat_without_conversation_data() {
+        let unsend = MessageInst {
+            id: "PUSH-1".into(),
+            sender: Some("tel:+16143183638".into()),
+            conversation: None, // what Apple's edit/unsend pushes actually carry
+            message: Message::Unsend(UnsendMessage {
+                tuuid: "MSG-GUID".into(),
+                edit_part: 0,
+            }),
+            sent_timestamp: 0,
+            target: None,
+            send_delivered: false,
+            verification_failed: false,
+            certified_context: None,
+        };
+        let registry = Arc::new(Mutex::new(ChatRegistry::new()));
+        let chat_id = registry.lock().unwrap().identify(
+            "group:a,b,c".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            Some("The Group".into()),
+        );
+        let history = Mutex::new(HashMap::new());
+        history.lock().unwrap().insert(
+            chat_id,
+            VecDeque::from([HistoryMessage {
+                sender: None,
+                text: None,
+                guid: "MSG-GUID".into(),
+                timestamp: None,
+                is_from_me: false,
+                attachments: Vec::new(),
+                reaction: None,
+                event: None,
+            }]),
+        );
+
+        // Guid found in history -> the chat's real participants and name.
+        let (participants, name) =
+            event_conversation(&unsend, "MSG-GUID", &history, &registry).unwrap();
+        assert_eq!(participants, vec!["a", "b", "c"]);
+        assert_eq!(name.as_deref(), Some("The Group"));
+
+        // Unknown guid -> dropped: the push carries nothing to attribute it to.
+        assert!(event_conversation(&unsend, "OLD-GUID", &history, &registry).is_none());
     }
 
     /// The persisted-handle check reuses a choice only while it is still one of
