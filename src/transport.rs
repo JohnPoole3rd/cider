@@ -28,7 +28,7 @@
 //! `vendor/RUSTPUSH_REV`); rustpush has no stable API, so re-check them when you
 //! bump the vendor pin.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -291,6 +291,11 @@ impl ChatRegistry {
     /// Assign (or reuse) an integer chat id for a conversation. `key` is a stable
     /// identifier (see [`chat_key`]). Existing entries have their display
     /// metadata refreshed (renames, participant changes) without the id moving.
+    ///
+    /// A membership change alters the group's key (groups are keyed by their
+    /// participant set), so on a key miss the entry that looks most like the
+    /// same chat is merged into — keeping its id — instead of minting a second
+    /// entry for the same conversation.
     pub fn identify(&mut self, key: String, participants: Vec<String>, chat_name: Option<String>) -> i64 {
         if let Some(e) = self.entries.get_mut(&key) {
             let mut changed = false;
@@ -310,11 +315,54 @@ impl ChatRegistry {
             }
             return chat_id;
         }
+        // Key miss: same conversation with drifted membership (someone joined
+        // or left)? Merge into the closest existing chat rather than splitting
+        // it into a second entry.
+        if let Some((old_key, chat_id)) = self.best_merge_candidate(&participants) {
+            let mut entry = self.entries.remove(&old_key).expect("candidate was just found");
+            entry.participants = participants;
+            if chat_name.is_some() {
+                entry.chat_name = chat_name;
+            }
+            // Re-key under the new membership so the next push hits the
+            // exact-key path directly.
+            self.entries.insert(key, entry);
+            self.save();
+            return chat_id;
+        }
+        // Genuinely new conversation.
         let chat_id = self.next_id;
         self.next_id += 1;
         self.entries.insert(key, ChatEntry { chat_id, participants, chat_name, group_version: 0 });
         self.save();
         chat_id
+    }
+
+    /// The existing entry that looks most like the same conversation as
+    /// `participants`: highest format-insensitive overlap (see
+    /// [`participant_overlap`]) at or above 0.5 — at least half the members
+    /// in common — with ties broken by the lower chat id (deterministic).
+    /// `None` when no entry reaches the threshold (a genuinely new chat).
+    fn best_merge_candidate(&self, participants: &[String]) -> Option<(String, i64)> {
+        let mut best: Option<(f64, String, i64)> = None;
+        for (key, e) in &self.entries {
+            let j = participant_overlap(participants, &e.participants);
+            if j < 0.5 {
+                continue;
+            }
+            let better = match &best {
+                Some((bj, _, bid)) => match j.partial_cmp(bj) {
+                    Some(std::cmp::Ordering::Greater) => true,
+                    Some(std::cmp::Ordering::Equal) => e.chat_id < *bid,
+                    _ => false,
+                },
+                None => true,
+            };
+            if better {
+                best = Some((j, key.clone(), e.chat_id));
+            }
+        }
+        best.map(|(_, key, chat_id)| (key, chat_id))
     }
 
     pub fn lookup(&self, chat_id: i64) -> Option<&ChatEntry> {
@@ -358,8 +406,10 @@ impl ChatRegistry {
 }
 
 /// A stable key for a conversation: groups are keyed by their sorted
-/// participant set — immutable, so the same group keeps the same id across
-/// renames and membership is display metadata only — and DMs by the peer.
+/// participant set and DMs by the peer. The key is derived from membership,
+/// which drifts as people join and leave — [`ChatRegistry::identify`] merges
+/// a drifted membership back into the existing chat (keeping its id) instead
+/// of treating it as a new conversation.
 fn chat_key(participants: &[String]) -> String {
     if participants.len() > 2 {
         let mut p = participants.to_vec();
@@ -368,6 +418,21 @@ fn chat_key(participants: &[String]) -> String {
     } else {
         format!("dm:{}", participants.first().cloned().unwrap_or_default())
     }
+}
+
+/// Format-insensitive Jaccard overlap of two participant lists — members are
+/// compared by [`handle_key`] (the same matching the echo skip uses), so
+/// `mailto:john@x.com` and `john@x.com` count as the same person:
+/// |shared| / |union|. 1.0 = identical membership, 0.0 = nobody in common.
+fn participant_overlap(a: &[String], b: &[String]) -> f64 {
+    let ka: HashSet<String> = a.iter().map(|p| handle_key(p)).collect();
+    let kb: HashSet<String> = b.iter().map(|p| handle_key(p)).collect();
+    if ka.is_empty() || kb.is_empty() {
+        return 0.0;
+    }
+    let shared = ka.intersection(&kb).count();
+    let union = ka.union(&kb).count();
+    shared as f64 / union as f64
 }
 
 // ------------------------------------------------------------------ TTY input
@@ -2843,6 +2908,125 @@ mod tests {
             assert_eq!(reg.identify(chat_key(&new), new, None), 3);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A membership change alters the group's key (groups are keyed by their
+    /// participant set) — `identify` must merge the drifted membership into
+    /// the existing chat (keeping its id) instead of minting a second entry
+    /// for the same conversation.
+    #[test]
+    fn identify_merges_membership_changes_into_the_same_chat() {
+        let mut reg = ChatRegistry::new();
+        let group = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+            "dave@x.com".to_string(),
+        ];
+        let gid = reg.identify(chat_key(&group), group, Some("Team".into()));
+        assert_eq!(reg.entries.len(), 1);
+
+        // Dave leaves: the key changes, but it's the same chat — the id
+        // holds, the membership updates, and no duplicate entry appears.
+        let shrunk = vec!["alice@x.com", "bob@x.com", "carol@x.com"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reg.identify(chat_key(&shrunk), shrunk.clone(), Some("Team".into())),
+            gid,
+            "a removal must keep the chat id"
+        );
+        assert_eq!(reg.entries.len(), 1, "a removal must not split the chat");
+        assert_eq!(reg.lookup(gid).unwrap().participants, shrunk);
+
+        // Erin joins (in bare form — matching is format-insensitive): same
+        // chat again, and `None` leaves the display name untouched.
+        let grown = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+            "erin@x.com".to_string(),
+        ];
+        assert_eq!(
+            reg.identify(chat_key(&grown), grown.clone(), None),
+            gid,
+            "an addition must keep the chat id"
+        );
+        assert_eq!(reg.entries.len(), 1, "an addition must not split the chat");
+        let entry = reg.lookup(gid).unwrap();
+        assert_eq!(entry.participants, grown);
+        assert_eq!(entry.chat_name.as_deref(), Some("Team"));
+
+        // A genuinely different group (nobody in common) is a new chat.
+        let other = vec!["x@y.com", "y@y.com", "z@y.com", "w@y.com"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let oid = reg.identify(chat_key(&other), other, Some("Other".into()));
+        assert_ne!(oid, gid, "an unrelated group must get its own id");
+        assert_eq!(reg.entries.len(), 2);
+
+        // The merge carries the group version forward (it belongs to the
+        // conversation, not to a membership snapshot).
+        let v = reg.bump_group_version(gid);
+        assert_eq!(v, 1);
+        assert_eq!(reg.lookup(gid).unwrap().group_version, 1);
+    }
+
+    /// Overlap is format-insensitive (the same `handle_key` matching the echo
+    /// skip uses): the same people in different address forms overlap fully.
+    #[test]
+    fn participant_overlap_is_format_insensitive() {
+        let a = vec![
+            "mailto:john@x.com".to_string(),
+            "tel:+15551234567".to_string(),
+        ];
+        let b = vec!["john@x.com".to_string(), "+1 (555) 123-4567".to_string()];
+        assert_eq!(participant_overlap(&a, &b), 1.0);
+
+        // Partial overlap: {john, jane} vs {john, bob} → shared {john},
+        // union {john, jane, bob} → 1/3.
+        let c = vec!["john@x.com".to_string(), "jane@x.com".to_string()];
+        let d = vec!["john@x.com".to_string(), "bob@x.com".to_string()];
+        assert_eq!(participant_overlap(&c, &d), 1.0 / 3.0);
+
+        // Nobody in common, and an empty list, overlap zero.
+        let e = vec!["someone@else.com".to_string()];
+        assert_eq!(participant_overlap(&a, &e), 0.0);
+        assert_eq!(participant_overlap(&[], &a), 0.0);
+        assert_eq!(participant_overlap(&[], &[]), 0.0);
+    }
+
+    /// The merge threshold holds at the boundary: a 3-person group with one
+    /// member swapped (overlap exactly 0.5) is still the same chat, while two
+    /// unrelated 3-person groups are not.
+    #[test]
+    fn identify_merge_threshold() {
+        let mut reg = ChatRegistry::new();
+        let g = vec!["a@x.com", "b@x.com", "c@x.com"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let gid = reg.identify(chat_key(&g), g, None);
+
+        // One swap: shared {a, b}, union {a, b, c, d} → 0.5 (exactly at the
+        // threshold) → merges.
+        let swapped = vec!["a@x.com", "b@x.com", "d@x.com"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        assert_eq!(reg.identify(chat_key(&swapped), swapped, None), gid);
+        assert_eq!(reg.entries.len(), 1);
+
+        // An unrelated group: shared 0 → below the threshold → a new chat.
+        let other = vec!["x@y.com", "y@y.com", "z@y.com"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let nid = reg.identify(chat_key(&other), other, None);
+        assert_ne!(nid, gid);
+        assert_eq!(reg.entries.len(), 2);
     }
 
     /// The keystore global must be initialized before any rustpush key
