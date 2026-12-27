@@ -2126,8 +2126,8 @@ mod tests {
 
     /// The resume fast-path is only as good as the session persistence behind
     /// it: `save_persisted_account` → `load_persisted_account` must round-trip
-    /// the account context (username, ADSID, DSID, hashed password) so a
-    /// restart can reuse the session instead of discarding it.
+    /// the account context (username, ADSID, DSID, hashed password, session
+    /// material) so a restart can reuse the session instead of discarding it.
     #[test]
     fn persisted_account_session_roundtrips() {
         let dir = std::env::temp_dir().join(format!("cider-acct-{}", uuid::Uuid::new_v4()));
@@ -2139,6 +2139,12 @@ mod tests {
         data.adsid = "12345".to_string();
         data.dsid = 67890;
         data.hashed_password = vec![0xde, 0xad, 0xbe, 0xef];
+        // Session material for the lightweight apptokens refresh path must
+        // survive the round trip too, or a restart would fall back to a full
+        // SRP re-login (and possibly a 2FA prompt).
+        data.sk = (0..32u8).collect();
+        data.session_cookie = vec![0xc0, 0xff, 0xee, 0x01];
+        data.gs_idms_token = "gs-idms-session-token".to_string();
 
         save_persisted_account(&path, &data).expect("save should succeed");
         let loaded = load_persisted_account(&path).expect("session should reload");
@@ -2147,6 +2153,9 @@ mod tests {
         assert_eq!(loaded.adsid, data.adsid);
         assert_eq!(loaded.dsid, data.dsid);
         assert_eq!(loaded.hashed_password, data.hashed_password);
+        assert_eq!(loaded.sk, data.sk);
+        assert_eq!(loaded.session_cookie, data.session_cookie);
+        assert_eq!(loaded.gs_idms_token, data.gs_idms_token);
         // The reloaded context is exactly what the resume gate checks.
         assert!(persisted_session_resumable(
             &loaded.username,
@@ -2155,6 +2164,58 @@ mod tests {
             loaded.dsid,
             true
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An account.plist written before the session-material fields existed
+    /// (the upgrade path for every already-running cider install) must still
+    /// load: the new `sk` / `session_cookie` / `gs_idms_token` keys are
+    /// serde-defaulted, so a legacy plist deserializes with empty session
+    /// material — the refresh path then falls back to a full silent re-login
+    /// (which repopulates the fields) instead of failing the resume.
+    #[test]
+    fn persisted_account_legacy_plist_loads_with_session_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("cider-acct-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account.plist");
+
+        // Legacy format: every pre-session-material field, none of the new ones.
+        let legacy = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>username</key>
+	<string>legacy@icloud.com</string>
+	<key>first_name</key>
+	<string>Legacy</string>
+	<key>last_name</key>
+	<string>User</string>
+	<key>hashed_password</key>
+	<data>aGVsbG8=</data>
+	<key>postdata_done</key>
+	<true/>
+	<key>tokens</key>
+	<dict/>
+	<key>adsid</key>
+	<string>111</string>
+	<key>dsid</key>
+	<integer>222</integer>
+	<key>acname</key>
+	<string>legacy@icloud.com</string>
+</dict>
+</plist>
+"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let loaded = load_persisted_account(&path).expect("legacy plist should load");
+        assert_eq!(loaded.username, "legacy@icloud.com");
+        assert_eq!(loaded.adsid, "111");
+        assert_eq!(loaded.dsid, 222);
+        // Missing session-material keys default to empty rather than failing.
+        assert!(loaded.sk.is_empty());
+        assert!(loaded.session_cookie.is_empty());
+        assert!(loaded.gs_idms_token.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,3 +1,15 @@
+diff --git a/icloud-auth/Cargo.toml b/icloud-auth/Cargo.toml
+index d033701..c9971d3 100644
+--- a/icloud-auth/Cargo.toml
++++ b/icloud-auth/Cargo.toml
+@@ -24,6 +24,7 @@ hmac = "0.12.1"
+ num-bigint = "0.4.3"
+ cbc = { version = "0.1.2", features = ["std"] }
+ aes = "0.8.2"
++aes-gcm = "0.10"
+ pkcs7 = "0.3.0"
+ reqwest = { version = "0.11.14", features = ["blocking", "json", "default-tls", "cookies"] }
+ omnisette = {path = "../omnisette"}
 diff --git a/icloud-auth/src/anisette.rs b/icloud-auth/src/anisette.rs
 index d1ed4fb..501cd75 100644
 --- a/icloud-auth/src/anisette.rs
@@ -34,7 +46,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/icloud-auth/src/client.rs b/icloud-auth/src/client.rs
-index 34591f0..1304793 100644
+index 34591f0..b61adc9 100644
 --- a/icloud-auth/src/client.rs
 +++ b/icloud-auth/src/client.rs
 @@ -104,7 +104,7 @@ where
@@ -46,7 +58,27 @@ index 34591f0..1304793 100644
  pub struct PersistAccountData {
      pub username: String,
      pub first_name: Option<String>,
-@@ -132,10 +132,10 @@ impl PersistAccountData {
+@@ -118,6 +118,19 @@ pub struct PersistAccountData {
+     pub adsid: String,
+     pub dsid: u64,
+     pub acname: String,
++
++    // Session material for the lightweight `apptokens` refresh path (see
++    // `mint_token_from_session`): the 32-byte session key, the session
++    // cookie, and the GsIdmsToken — all of which otherwise only live in the
++    // in-memory spd. Persisting them lets a restart mint a fresh PET without
++    // a full SRP re-login (and thus without a 2FA prompt). serde-default so
++    // account.plists persisted before this change still load.
++    #[serde(serialize_with = "bin_serialize", deserialize_with = "bin_deserialize", default)]
++    pub sk: Vec<u8>,
++    #[serde(serialize_with = "bin_serialize", deserialize_with = "bin_deserialize", default)]
++    pub session_cookie: Vec<u8>,
++    #[serde(default)]
++    pub gs_idms_token: String,
+ }
+ 
+ impl PersistAccountData {
+@@ -132,10 +145,10 @@ impl PersistAccountData {
      }
  }
  
@@ -60,7 +92,7 @@ index 34591f0..1304793 100644
  }
  
  pub struct AppleAccount<T: AnisetteProvider> {
-@@ -180,6 +180,19 @@ pub enum LoginState {
+@@ -180,6 +193,19 @@ pub enum LoginState {
      NeedsLogin,
  }
  
@@ -80,7 +112,7 @@ index 34591f0..1304793 100644
  #[derive(Serialize, Debug, Clone)]
  struct VerifyCode {
      code: String,
-@@ -201,6 +214,19 @@ pub struct VerifyBody {
+@@ -201,6 +227,19 @@ pub struct VerifyBody {
      security_code: Option<VerifyCode>
  }
  
@@ -100,7 +132,7 @@ index 34591f0..1304793 100644
  #[derive(Serialize)]
  #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
  pub enum GenerateVerificationTokenRequest {
-@@ -229,6 +255,11 @@ pub struct TrustedPhoneNumber {
+@@ -229,6 +268,11 @@ pub struct TrustedPhoneNumber {
  pub struct AuthenticationExtras {
      #[serde(default)]
      pub trusted_phone_numbers: Vec<TrustedPhoneNumber>,
@@ -112,7 +144,7 @@ index 34591f0..1304793 100644
      pub recovery_url: Option<String>,
      pub cant_use_phone_number_url: Option<String>,
      pub dont_have_access_url: Option<String>,
-@@ -239,6 +270,17 @@ pub struct AuthenticationExtras {
+@@ -239,6 +283,17 @@ pub struct AuthenticationExtras {
      pub new_state: Option<LoginState>,
  }
  
@@ -130,7 +162,7 @@ index 34591f0..1304793 100644
  // impl Send2FAToDevices {
  //     pub fn send_2fa_to_devices(&self) -> LoginResponse {
  //         self.account.send_2fa_to_devices().unwrap()
-@@ -264,14 +306,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
+@@ -264,14 +319,27 @@ async fn parse_response(res: Result<Response, reqwest::Error>) -> Result<plist::
  impl<T: AnisetteProvider> AppleAccount<T> {
  
      pub fn new_with_anisette(client_info: LoginClientInfo, anisette:  ArcAnisetteClient<T>, persisted: Option<PersistAccountData>, update_persist: Box<dyn FnMut(&PersistAccountData) + Send + Sync>) -> Result<Self, crate::Error> {
@@ -160,7 +192,7 @@ index 34591f0..1304793 100644
  
          Ok(AppleAccount {
              client,
-@@ -345,8 +400,45 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -345,8 +413,45 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                      response = _self.verify_2fa(tfa_closure()).await?
                  }
                  LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
@@ -208,7 +240,7 @@ index 34591f0..1304793 100644
                  }
                  LoginState::NeedsSMS2FAVerification(body) => {
                      response = _self.verify_sms_2fa(tfa_closure(), body).await?
-@@ -370,6 +462,68 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -370,6 +475,68 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          self.persisted.as_ref()?.tokens.get("com.apple.gs.idms.pet").map(|t| &t.token).cloned()
      }
  
@@ -277,7 +309,7 @@ index 34591f0..1304793 100644
      pub fn get_name(&self) -> (String, String) {
          (
              self.persisted.as_ref().unwrap().first_name.clone().unwrap(),
-@@ -377,30 +531,57 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -377,30 +544,308 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          )
      }
  
@@ -290,7 +322,17 @@ index 34591f0..1304793 100644
 -        } else {
 -            false
 -        };
-+    /// Fetch `token`, minting it via a silent credential re-login when stale.
++    /// Fetch `token`, minting it when stale. Two tiers, cheapest first:
++    ///
++    /// 1. **Lightweight mint** — [`Self::mint_token_from_session`] posts a GSA
++    ///    `apptokens` request reusing the existing session's material (session
++    ///    key, session cookie, GsIdmsToken): one round trip, no SRP handshake,
++    ///    and no chance of landing on a 2FA challenge.
++    /// 2. **Full silent re-login** — when the session material is missing (e.g.
++    ///    an account.plist persisted before session material was stored) or the
++    ///    mint fails, fall back to `login_email_pass` with the stored username
++    ///    + hashed password — still no password prompt.
++    ///
 +    /// Returns [`RefreshOutcome::Pet`] when the token is ready (kept or freshly
 +    /// minted), or [`RefreshOutcome::Challenge`] when the silent re-login
 +    /// landed on a 2FA challenge the caller must resolve — the re-login has
@@ -298,30 +340,41 @@ index 34591f0..1304793 100644
 +    /// Transient errors propagate as [`Error`] so callers can retry rather
 +    /// than treat a network blip as an auth failure.
 +    pub async fn get_token(&mut self, token: &str) -> Result<RefreshOutcome, Error> {
-+        let persisted = self.persisted.as_ref().ok_or(Error::AuthSrp)?;
-+        let has_valid_token = persisted
-+            .tokens
-+            .get(token)
++        let has_valid_token = self
++            .persisted
++            .as_ref()
++            .and_then(|p| p.tokens.get(token))
 +            .is_some_and(|data| data.expiration.elapsed().is_err());
          if !has_valid_token {
-             // we've elapsed, get new tokens...
-             let username = persisted.username.clone();
-             let hashed_password = persisted.hashed_password.clone();
+-            // we've elapsed, get new tokens...
+-            let username = persisted.username.clone();
+-            let hashed_password = persisted.hashed_password.clone();
 -            match self.login_email_pass(&username, hashed_password.as_ref()).await {
 -                Ok(LoginState::LoggedIn) => {},
 -                _err => {
 -                    error!("Failed to refresh tokens, state {_err:?}");
 -                    return None
-+            match self
-+                .login_email_pass(&username, hashed_password.as_ref())
-+                .await?
-+            {
-+                LoginState::LoggedIn => {}
-+                // A challenge is not a failure: hand it back so the caller can
-+                // drive it through the verification machinery.
-+                state => {
-+                    info!("silent token refresh for {token} landed on a 2FA challenge");
-+                    return Ok(RefreshOutcome::Challenge(state));
++            // Lightweight path first: mint via `apptokens` from the existing
++            // session. Fall back to a full silent credential re-login when the
++            // session material is missing or the mint itself fails.
++            if let Err(e) = self.mint_token_from_session(token).await {
++                warn!(
++                    "apptokens mint of {token} failed ({e}); falling back to a full silent re-login"
++                );
++                let persisted = self.persisted.as_ref().ok_or(Error::AuthSrp)?;
++                let username = persisted.username.clone();
++                let hashed_password = persisted.hashed_password.clone();
++                match self
++                    .login_email_pass(&username, hashed_password.as_ref())
++                    .await?
++                {
++                    LoginState::LoggedIn => {}
++                    // A challenge is not a failure: hand it back so the caller can
++                    // drive it through the verification machinery.
++                    state => {
++                        info!("silent token refresh for {token} landed on a 2FA challenge");
++                        return Ok(RefreshOutcome::Challenge(state));
++                    }
                  }
              }
          }
@@ -330,8 +383,7 @@ index 34591f0..1304793 100644
 +        let t = persisted.tokens.get(token).ok_or(Error::AuthSrp)?;
 +        Ok(RefreshOutcome::Pet(t.token.clone()))
 +    }
- 
--        Some(persisted.tokens.get(token)?.token.to_string())
++
 +    /// Fetch `token` as a bare string for header purposes, flattening the
 +    /// [`RefreshOutcome`] so the internal GSA helpers don't each have to drive
 +    /// a challenge: on [`RefreshOutcome::Challenge`] the silent re-login has
@@ -348,10 +400,244 @@ index 34591f0..1304793 100644
 +                .map(|t| t.token.clone())
 +                .ok_or(err),
 +        }
++    }
++
++    /// Gather the session material the `apptokens` operation needs: the
++    /// account id (u), the session token (t), the 32-byte session key
++    /// (checksum HMAC key + AES-GCM key), and the session cookie (c).
++    /// Prefers the in-memory spd (authoritative right after a login); falls
++    /// back to the persisted copy so a restart can mint tokens without
++    /// re-running the SRP handshake. `None` when neither source carries
++    /// usable material (e.g. an account.plist persisted before session
++    /// material was stored).
++    fn session_material(&self) -> Option<(String, String, Vec<u8>, Vec<u8>)> {
++        if let Some(spd) = self.spd.as_ref() {
++            let dsid = spd.get("adsid").and_then(|v| v.as_string())?.to_string();
++            let auth_token = spd
++                .get("GsIdmsToken")
++                .and_then(|v| v.as_string())?
++                .to_string();
++            let session_key = spd.get("sk").and_then(|v| v.as_data())?.to_vec();
++            let cookie = spd.get("c").and_then(|v| v.as_data())?.to_vec();
++            return Some((dsid, auth_token, session_key, cookie));
++        }
++        let p = self.persisted.as_ref()?;
++        if p.sk.is_empty() || p.gs_idms_token.is_empty() {
++            return None;
++        }
++        Some((
++            p.adsid.clone(),
++            p.gs_idms_token.clone(),
++            p.sk.clone(),
++            p.session_cookie.clone(),
++        ))
++    }
++
++    /// Mint `token` (e.g. `com.apple.gs.idms.pet`) via the GSA `apptokens`
++    /// operation — the lightweight refresh path. Instead of a full SRP
++    /// re-login (which can land on a 2FA challenge), this reuses the
++    /// existing session's material: the session key signs a checksum and
++    /// decrypts the response, and the session cookie + GsIdmsToken
++    /// authenticate the request — all in one POST to the same GSA endpoint
++    /// as the sign-in flow. No password, no 2FA.
++    ///
++    /// The minted token (and any sibling services Apple returns alongside
++    /// it) is persisted into the session. Any failure — missing session
++    /// material, a refused request, or an undecryptable response — comes
++    /// back as [`Error`] so the caller can fall back to a full silent
++    /// re-login.
++    async fn mint_token_from_session(&mut self, token: &str) -> Result<(), Error> {
++        // Normalize the service name the way GSA expects it.
++        let app = if token.contains("com.apple.gs.") {
++            token.to_string()
++        } else {
++            format!("com.apple.gs.{token}")
++        };
++
++        let (dsid, auth_token, session_key, cookie) =
++            self.session_material().ok_or(Error::AuthSrp)?;
++
++        // The checksum binds the request to this session: HMAC-SHA256 over
++        // "apptokens" + adsid + app name, keyed by the session key.
++        let checksum = Self::create_checksum(&session_key, &dsid, &app);
++
++        let valid_anisette = self.get_anisette().await?;
++
++        let mut gsa_headers = HeaderMap::new();
++        gsa_headers.insert(
++            "Content-Type",
++            HeaderValue::from_str("text/x-xml-plist").unwrap(),
++        );
++        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
++        gsa_headers.extend(
++            valid_anisette
++                .get_gsservice_headers()
++                .into_iter()
++                .map(|(a, b)| {
++                    (
++                        HeaderName::from_str(&a).unwrap(),
++                        HeaderValue::from_str(&b).unwrap(),
++                    )
++                }),
++        );
++
++        let request_id = Uuid::new_v4().to_string().to_uppercase();
++        let packet = AuthTokenRequest {
++            header: RequestHeader {
++                version: "1.0.1".to_string(),
++            },
++            request: AuthTokenRequestBody {
++                app: vec![app.clone()],
++                c: plist::Value::Data(cookie.into()),
++                cpd: valid_anisette.get_cpd_data(&request_id),
++                operation: "apptokens".to_string(),
++                t: auth_token,
++                u: dsid,
++                checksum: plist::Value::Data(checksum.into()),
++            },
++        };
++
++        let mut buffer = Vec::new();
++        plist::to_writer_xml(&mut buffer, &packet)?;
++        let buffer = String::from_utf8(buffer).unwrap();
++
++        let res = self
++            .client
++            .post(GSA_ENDPOINT)
++            .headers(gsa_headers)
++            .body(buffer)
++            .send()
++            .await;
++
++        let res = parse_response(res).await?;
++        Self::check_error(&res)?;
++
++        // The minted tokens arrive as an AES-256-GCM blob (`et`) keyed by
++        // the session key: "XYZ" || 16-byte IV || ciphertext || tag.
++        let et = res
++            .get("et")
++            .and_then(|v| v.as_data())
++            .ok_or(Error::Parse)?;
++        let decrypted = Self::decrypt_et(et, &session_key)?;
++        let token_plist: plist::Dictionary = plist::from_bytes(&decrypted)?;
++
++        if let Some(sc) = token_plist
++            .get("status-code")
++            .and_then(|v| v.as_signed_integer())
++        {
++            if sc != 200 {
++                return Err(Error::AuthSrpWithMessage(
++                    sc,
++                    format!("apptokens mint of {app} refused (status {sc})"),
++                ));
++            }
++        }
++
++        let t = token_plist
++            .get("t")
++            .and_then(|v| v.as_dictionary())
++            .ok_or(Error::Parse)?;
++
++        let current_persist = self.persisted.get_or_insert_default();
++        let mut minted = false;
++        for (service, value) in t {
++            let Some(dict) = value.as_dictionary() else {
++                continue;
++            };
++            let Some(tok) = dict.get("token").and_then(|v| v.as_string()) else {
++                continue;
++            };
++            // Apple's token dicts carry `expiry` (ms since epoch); the
++            // magnitude guard also keeps a seconds-unit value sane, and
++            // `duration` (secs) is the fallback when expiry is absent.
++            let expiration = dict
++                .get("expiry")
++                .and_then(|v| {
++                    v.as_unsigned_integer()
++                        .or_else(|| v.as_signed_integer().and_then(|i| u64::try_from(i).ok()))
++                })
++                .map(|exp| {
++                    if exp > 1_000_000_000_000 {
++                        SystemTime::UNIX_EPOCH + Duration::from_millis(exp)
++                    } else {
++                        SystemTime::UNIX_EPOCH + Duration::from_secs(exp)
++                    }
++                })
++                .unwrap_or_else(|| {
++                    SystemTime::now()
++                        + Duration::from_secs(
++                            dict.get("duration")
++                                .and_then(|v| v.as_unsigned_integer())
++                                .unwrap_or(300),
++                        )
++                });
++            current_persist.tokens.insert(
++                service.clone(),
++                FetchedToken {
++                    token: tok.to_string(),
++                    expiration,
++                },
++            );
++            if service == &app {
++                minted = true;
++            }
++        }
++        (self.update_persist)(current_persist);
++
++        if !minted {
++            return Err(Error::AuthSrpWithMessage(
++                -1,
++                format!("apptokens response did not include {app}"),
++            ));
++        }
++        debug!("apptokens mint of {app} succeeded");
++        Ok(())
++    }
+ 
+-        Some(persisted.tokens.get(token)?.token.to_string())
++    /// Decrypt the GSA `et` (encrypted token) blob: an AES-256-GCM payload
++    /// keyed by the session key, framed as "XYZ" || 16-byte IV ||
++    /// ciphertext || 16-byte tag, with the "XYZ" framing header doubling as
++    /// the GCM associated data (matching the reference implementations).
++    fn decrypt_et(data: &[u8], key: &[u8]) -> Result<Vec<u8>, Error> {
++        use aes::cipher::consts::U16;
++        use aes_gcm::{AeadInPlace, AesGcm, Key, KeyInit, Nonce};
++
++        // "XYZ" || 16-byte IV || ciphertext || 16-byte tag.
++        if data.len() < 3 + 16 + 16 {
++            return Err(Error::Parse);
++        }
++        let header = &data[..3];
++        if header != b"XYZ" {
++            return Err(Error::Parse);
++        }
++        let iv = &data[3..19];
++        let ciphertext_and_tag = &data[19..];
++
++        if key.len() != 32 {
++            return Err(Error::BadSpd(format!(
++                "session key is {} bytes, expected 32",
++                key.len()
++            )));
++        }
++
++        // AesGcm is generic over the nonce size; the built-in aliases use a
++        // 12-byte nonce, but GSA's `et` blobs carry a 16-byte IV.
++        type Aes256GcmU16 = AesGcm<aes::Aes256, U16>;
++        let cipher = Aes256GcmU16::new(Key::<Aes256GcmU16>::from_slice(key));
++        let nonce = Nonce::<U16>::from_slice(iv);
++
++        // Ciphertext + trailing tag; decrypt_in_place verifies the tag and
++        // truncates the buffer to the plaintext.
++        let mut buf = ciphertext_and_tag.to_vec();
++        cipher
++            .decrypt_in_place(&nonce, header, &mut buf)
++            .map_err(|_| Error::Parse)?;
++        Ok(buf)
      }
  
      pub async fn generate_verification_token(&mut self, request: GenerateVerificationTokenRequest) -> Result<String, Error> {
-@@ -411,7 +592,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -411,7 +856,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
          gsa_headers.extend(valid_anisette.get_generate_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
          
@@ -360,7 +646,7 @@ index 34591f0..1304793 100644
          gsa_headers.insert("X-Apple-HB-Token", HeaderValue::from_str(&base64::encode(format!("{}:{}", self.persisted.as_ref().unwrap().adsid, token))).unwrap());
          gsa_headers.insert("X-Apple-I-UrlSwitch-Info", HeaderValue::from_str(&base64::encode(format!("{}:generateVerificationToken", self.persisted.as_ref().unwrap().adsid))).unwrap());
          
-@@ -464,7 +645,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -464,7 +909,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              let identity_token = base64::encode(format!("{}:{}", dsid, token));
              gsa_headers.insert("X-Apple-Identity-Token", HeaderValue::from_str(&identity_token).unwrap());
          } else {
@@ -369,7 +655,7 @@ index 34591f0..1304793 100644
              gsa_headers.insert("X-Apple-HB-Token", HeaderValue::from_str(&base64::encode(format!("{}:{}", self.persisted.as_ref().unwrap().adsid, token))).unwrap());
          }
          
-@@ -529,7 +710,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -529,7 +974,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              HeaderValue::from_str("text/x-xml-plist").unwrap(),
          );
  
@@ -378,7 +664,7 @@ index 34591f0..1304793 100644
  
          gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
          gsa_headers.extend(valid_anisette.get_postdata_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
-@@ -636,7 +817,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -636,7 +1081,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              HeaderValue::from_str("text/x-xml-plist").unwrap(),
          );
  
@@ -387,7 +673,7 @@ index 34591f0..1304793 100644
  
          gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
          gsa_headers.extend(valid_anisette.get_takedown_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
-@@ -698,6 +879,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -698,6 +1143,22 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
          gsa_headers.extend(valid_anisette.get_gsservice_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
  
@@ -410,7 +696,7 @@ index 34591f0..1304793 100644
          let request_id = Uuid::new_v4().to_string().to_uppercase();
  
          let header = RequestHeader {
-@@ -720,8 +917,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -720,8 +1181,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -426,7 +712,7 @@ index 34591f0..1304793 100644
  
          let res = self
              .client
-@@ -784,14 +986,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -784,14 +1250,38 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          plist::to_writer_xml(&mut buffer, &packet)?;
          let buffer = String::from_utf8(buffer).unwrap();
  
@@ -472,7 +758,32 @@ index 34591f0..1304793 100644
          let err_check = Self::check_error(&res);
          if err_check.is_err() {
              return Err(err_check.err().unwrap());
-@@ -846,6 +1072,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -834,6 +1324,24 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+         current_persist.adsid = decoded_spd.get("adsid").ok_or(Error::BadSpd("No adsid!".to_string()))?.as_string().unwrap().to_string();
+         current_persist.first_name = decoded_spd.get("fn").and_then(|i| i.as_string()).map(|i| i.to_string());
+         current_persist.last_name = decoded_spd.get("ln").and_then(|i| i.as_string()).map(|i| i.to_string());
++        // Session material for the apptokens refresh path (see
++        // mint_token_from_session): these live in the spd and must be
++        // persisted so a restart can mint tokens without a full SRP re-login.
++        current_persist.sk = decoded_spd
++            .get("sk")
++            .and_then(|v| v.as_data())
++            .map(|d| d.to_vec())
++            .unwrap_or_default();
++        current_persist.session_cookie = decoded_spd
++            .get("c")
++            .and_then(|v| v.as_data())
++            .map(|d| d.to_vec())
++            .unwrap_or_default();
++        current_persist.gs_idms_token = decoded_spd
++            .get("GsIdmsToken")
++            .and_then(|v| v.as_string())
++            .map(|s| s.to_string())
++            .unwrap_or_default();
+         (self.update_persist)(&current_persist);
+         self.spd = Some(decoded_spd);
+         debug!("Got spd {:?}", spd);
+@@ -846,6 +1354,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              }
          }
  
@@ -494,7 +805,7 @@ index 34591f0..1304793 100644
          Ok(LoginState::LoggedIn)
      }
  
-@@ -870,28 +1111,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -870,28 +1393,56 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      pub async fn send_2fa_to_devices(&self) -> Result<LoginState, crate::Error> {
@@ -569,7 +880,7 @@ index 34591f0..1304793 100644
          let body = VerifyBody {
              phone_number: PhoneNumber {
                  id: phone_id
-@@ -900,19 +1169,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -900,19 +1451,51 @@ impl<T: AnisetteProvider> AppleAccount<T> {
              security_code: None
          };
  
@@ -629,7 +940,7 @@ index 34591f0..1304793 100644
      }
  
      pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
-@@ -932,13 +1233,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -932,13 +1515,13 @@ impl<T: AnisetteProvider> AppleAccount<T> {
          let resp = req.bytes().await?;
          info!("Got gsa auth extras {:?}", str::from_utf8(&resp).unwrap());
          let mut new_state: AuthenticationExtras = serde_json::from_slice(&resp)?;
@@ -645,7 +956,7 @@ index 34591f0..1304793 100644
                  },
                  mode: "sms".to_string(),
                  security_code: None
-@@ -1110,6 +1411,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
+@@ -1110,6 +1693,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
      }
  
      fn check_error(res: &plist::Dictionary) -> Result<(), Error> {

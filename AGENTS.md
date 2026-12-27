@@ -65,9 +65,13 @@ group-chat messages to an AI agent webhook.
   (default `~/.local/share/cider`: `account.plist`, `cider-handle`, `anisette/`, etc.).
 - The 2FA prompt is a blocking `/dev/tty` read with no timeout, but unattended restarts
   normally avoid it: the resume gate admits any persisted session with credential material
-  (stored hashed password / valid HB token / fresh PET), and `refresh_pet` silently
-  re-logins to mint a fresh PET — a silent refresh that lands on a 2FA challenge is driven
-  through the same state machine (`drive_login_state`) instead of forcing a full re-sign-in.
+  (stored hashed password / valid HB token / fresh PET). `refresh_pet` keeps a still-valid
+  PET as-is; when stale it first mints a fresh one via the lightweight GSA `apptokens`
+  operation — one round trip reusing the session key / cookie / GsIdmsToken persisted in
+  `account.plist`, no SRP handshake, no 2FA. If that session material is missing or the mint
+  fails, it falls back to a silent credential re-login; a re-login that lands on a 2FA
+  challenge is driven through the same state machine (`drive_login_state`) instead of
+  forcing a full re-sign-in.
 - Identity invariant: exactly one user-selected address, persisted in the state dir's
   `cider-handle` file; re-prompt if the persisted selection becomes unreachable.
   IDS registration error `6009` → stop retrying and notify (account isn't iMessage-ready).
