@@ -86,6 +86,14 @@ pub struct AgentConfig {
     /// uses its default).
     #[serde(default)]
     pub model: String,
+    /// Free-form standing instructions appended to *every* agent call —
+    /// persistent guidance the agent should always see (personality, rules,
+    /// context) typed once here instead of repeated per message. For the
+    /// `openai` provider it is appended to the system message; for `generic`
+    /// it rides along as the `extra_context` field of every webhook POST.
+    /// Empty = nothing extra is sent.
+    #[serde(default)]
+    pub extra_context: String,
 }
 
 impl Default for AgentConfig {
@@ -96,6 +104,7 @@ impl Default for AgentConfig {
             timeout_s: 60,
             provider: "generic".to_string(),
             model: String::new(),
+            extra_context: String::new(),
         }
     }
 }
@@ -357,6 +366,9 @@ impl SidecarConfig {
         if let Some(v) = env::var("CIDER_AGENT_MODEL").ok() {
             self.agent.model = v;
         }
+        if let Some(v) = env::var("CIDER_AGENT_EXTRA_CONTEXT").ok() {
+            self.agent.extra_context = v;
+        }
 
         if let Some(v) = env_list("CIDER_CHAT_FILTER") {
             self.filtering.chat_filter = v.iter().filter_map(|s| s.trim().parse::<i64>().ok()).collect();
@@ -485,6 +497,7 @@ device:
 agent:
   webhook_url: "http://localhost:8088/imessage"
   timeout_s: 90
+  extra_context: "keep it terse"
 
 filtering:
   group_only: false
@@ -516,6 +529,7 @@ resilience:
         assert_eq!(cfg.device.name, "cider");
         assert_eq!(cfg.agent.webhook_url, "http://localhost:8088/imessage");
         assert_eq!(cfg.agent.timeout_s, 90);
+        assert_eq!(cfg.agent.extra_context, "keep it terse");
         assert!(!cfg.filtering.group_only);
         assert_eq!(cfg.engagement.wake_words, vec!["cider", "hey cider"]);
         assert_eq!(cfg.engagement.window_s, 600);

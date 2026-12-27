@@ -43,6 +43,13 @@ agent:
   model: qwen4-ab
   #  model: qwen4-ab
 
+  # Standing instructions sent to the agent on EVERY call — personality,
+  # rules, standing context. Typed once here instead of repeated per message.
+  # openai provider: appended to the system message; generic provider: the
+  # "extra_context" field of every webhook POST. Empty = nothing extra.
+  extra_context: ""
+  #  extra_context: "You are Bort, a helpful bot in an iMessage group chat. Keep replies short."
+
   # Extra headers added to the webhook POST (e.g. an auth token).
   webhook_headers: {}
   #  webhook_headers:

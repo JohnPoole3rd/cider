@@ -167,6 +167,7 @@ async fn cmd_run() -> Result<()> {
         cfg.agent.timeout_s,
         cfg.agent.provider.clone(),
         cfg.agent.model.clone(),
+        cfg.agent.extra_context.clone(),
     ));
 
     if !agent.enabled() {

@@ -41,7 +41,8 @@ bridge**.
       "reaction": null,
       "attachments": []
     }
-  ]
+  ],
+  "extra_context": "You are Bort — keep replies short and friendly."
 }
 ```
 
@@ -51,6 +52,12 @@ present when the `context:` config section is enabled — each entry carries its
 It's empty when the feature is off. Context entries can also be attachment-only
 messages or tapback reactions (`reaction` set, `text` null); their attachment
 metadata is included but the base64 bytes ride only on the triggering message.
+
+**`extra_context`** carries the standing instructions from `agent.extra_context`
+in config.yaml (or `CIDER_AGENT_EXTRA_CONTEXT`) — typed once, sent on *every*
+call. Empty string when unset. With `agent.provider: openai` the same text is
+appended to the system message instead (after the action contract), since
+chat-completions endpoints have no per-field convention.
 
 ### Reactions and attachments
 
@@ -107,7 +114,8 @@ The bridge sends the resulting action(s) back over iMessage (to the same
 Extra headers (e.g. an auth token) can be set via `CIDER_AGENT_WEBHOOK_HEADERS`
 (a JSON object). With `agent.provider: openai`, the bridge speaks the
 OpenAI chat-completions shape instead (system prompt carries the action
-contract; the user prompt carries the message + recent context). When an
+contract + any standing `agent.extra_context` instructions; the user prompt
+carries the message + recent context). When an
 attachment has inline bytes, the user message becomes a multimodal content
 array: the text prompt first, then one `image_url` data-URL part per image and
 one `input_audio` part per audio attachment — so a vision/audio-capable

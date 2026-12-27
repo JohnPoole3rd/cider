@@ -59,6 +59,7 @@ pub struct AgentClient {
     timeout: Duration,
     provider: String,
     model: String,
+    extra_context: String,
 }
 
 impl AgentClient {
@@ -68,6 +69,7 @@ impl AgentClient {
         timeout_s: u64,
         provider: String,
         model: String,
+        extra_context: String,
     ) -> Self {
         Self {
             http: reqwest::Client::new(),
@@ -76,6 +78,7 @@ impl AgentClient {
             timeout: Duration::from_secs(timeout_s),
             provider,
             model,
+            extra_context,
         }
     }
 
@@ -95,9 +98,9 @@ impl AgentClient {
         }
 
         let payload = if self.provider == "openai" {
-            openai_payload(m, &self.model)
+            openai_payload(m, &self.model, &self.extra_context)
         } else {
-            generic_payload(m)
+            generic_payload(m, &self.extra_context)
         };
 
         let mut req = self
@@ -141,8 +144,9 @@ impl AgentClient {
 /// guid) when the `context:` feature is enabled — empty when it's off.
 /// `reaction` is set when the trigger is a tapback (text is then null);
 /// `attachments` carries the message's images/files (image/audio ones include
-/// base64 bytes in `data_base64`).
-fn generic_payload(m: &InboundMessage) -> Value {
+/// base64 bytes in `data_base64`); `extra_context` carries the config's
+/// standing instructions (empty string when unset).
+fn generic_payload(m: &InboundMessage, extra_context: &str) -> Value {
     json!({
         "chat_id": m.chat_id,
         "chat_name": m.chat_name,
@@ -157,6 +161,7 @@ fn generic_payload(m: &InboundMessage) -> Value {
         "context": history_context(m),
         "reaction": m.reaction,
         "attachments": m.attachments,
+        "extra_context": extra_context,
     })
 }
 
@@ -185,13 +190,20 @@ fn history_context(m: &InboundMessage) -> Vec<Value> {
 }
 
 /// OpenAI-compatible chat-completions shape: a system message carrying the
-/// action contract + one user message with the iMessage context, so the bridge
-/// can point straight at an OpenAI-style endpoint (`/v1/chat/completions`)
-/// with no intermediary.
-fn openai_payload(m: &InboundMessage, model: &str) -> Value {
+/// action contract + the config's standing `extra_context` (when set) + one
+/// user message with the iMessage context, so the bridge can point straight
+/// at an OpenAI-style endpoint (`/v1/chat/completions`) with no intermediary.
+fn openai_payload(m: &InboundMessage, model: &str, extra_context: &str) -> Value {
+    // Standing instructions ride in the system message after the action
+    // contract, so every call sees them without the caller repeating them.
+    let mut system = String::from(openai_system());
+    if !extra_context.trim().is_empty() {
+        system.push_str("\n\n");
+        system.push_str(extra_context.trim());
+    }
     let mut payload = json!({
         "messages": [
-            {"role": "system", "content": openai_system()},
+            {"role": "system", "content": system},
             {"role": "user", "content": openai_user_content(m)},
         ],
     });
@@ -852,7 +864,7 @@ mod tests {
             target_guid: "TARGET-GUID".into(),
             target_text: Some("the message".into()),
         });
-        let p = generic_payload(&m);
+        let p = generic_payload(&m, "");
         assert_eq!(p["text"], Value::Null);
         assert_eq!(p["reaction"]["reaction"], "love");
         assert_eq!(p["reaction"]["target_guid"], "TARGET-GUID");
@@ -868,7 +880,7 @@ mod tests {
             size: 240_000,
             data_base64: Some("aGVsbG8=".into()),
         }];
-        let p = generic_payload(&m);
+        let p = generic_payload(&m, "");
         assert!(p["reaction"].is_null());
         assert_eq!(p["attachments"][0]["mime"], "image/jpeg");
         assert_eq!(p["attachments"][0]["name"], "photo.jpg");
@@ -908,7 +920,7 @@ mod tests {
                 data_base64: None,
             },
         ];
-        let p = openai_payload(&m, "test-model");
+        let p = openai_payload(&m, "test-model", "");
         assert_eq!(p["model"], "test-model");
         let content = &p["messages"][1]["content"];
         let parts = content
@@ -932,9 +944,30 @@ mod tests {
         // Nothing inline → the plain-string content shape.
         let mut m2 = inbound("TEXT-GUID");
         m2.attachments = vec![];
-        let p2 = openai_payload(&m2, "");
+        let p2 = openai_payload(&m2, "", "");
         assert!(p2["messages"][1]["content"].is_string());
         assert!(p2.get("model").is_none(), "empty model must be omitted");
+    }
+
+    /// The `extra_context` knob reaches the model on every call: for the
+    /// openai provider it is appended to the system message after the action
+    /// contract; for the generic provider it rides as a top-level field.
+    #[test]
+    fn extra_context_reaches_every_call() {
+        let p = openai_payload(&inbound("CTX-1"), "m", "Always sign replies with a 🍎");
+        let system = p["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("Always sign replies with a 🍎"),
+            "system message must carry the standing instructions"
+        );
+        // The action contract is still there too.
+        assert!(system.contains(openai_system()));
+
+        let g = generic_payload(&inbound("CTX-2"), "keep it terse");
+        assert_eq!(g["extra_context"], "keep it terse");
+        // Unset: the field is present but empty (stable payload shape).
+        let g2 = generic_payload(&inbound("CTX-3"), "");
+        assert_eq!(g2["extra_context"], "");
     }
 
     /// The OpenAI prompt renders a reaction trigger (what was reacted to +
