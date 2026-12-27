@@ -88,14 +88,21 @@ def call_hermes_http(prompt: str, msg: dict) -> str:
 
 
 def describe(msg):
-    """What the sender did: wrote text, reacted with a tapback, or sent an
-    attachment (or some mix). Reactions carry `reaction` (text is null);
-    attachments carry `attachments` (image/audio ones include base64 bytes)."""
+    """What the sender did: wrote text, reacted with a tapback, edited or
+    unsent a message, or sent an attachment (or some mix). Reactions carry
+    `reaction` (text is null); events carry `event` (kind edit|unsend +
+    target_guid); attachments carry `attachments` (image/audio ones include
+    base64 bytes)."""
     r = msg.get("reaction")
     if r:
         verb = "reacted" if r.get("added", True) else "removed a reaction"
         target = (r.get("target_text") or "a message").strip()
         return f'{verb} {r.get("reaction", "?")} to "{target}"'
+    ev = msg.get("event")
+    if ev:
+        if ev.get("kind") == "edit":
+            return f'edited a message to "{(msg.get("text") or "").strip()}"'
+        return "unsent a message"
     text = (msg.get("text") or "").strip()
     atts = msg.get("attachments") or []
     names = ", ".join(

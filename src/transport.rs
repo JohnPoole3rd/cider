@@ -40,10 +40,10 @@ use tokio::sync::mpsc;
 
 use rustpush::{
     authenticate_apple, request_update_account, APSConnection, APSState, ArcAnisetteClient,
-    Attachment, ConversationData, IDSNGMIdentity, IMClient, IndexedMessagePart, LoginClientInfo,
-    LoginDelegate, LoginState, MMCSFile, Message, MessageInst, MessagePart, MessageParts,
-    MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage, ReactMessageType,
-    Reaction, RefreshOutcome, VerifyBody,
+    Attachment, ConversationData, EditMessage, IDSNGMIdentity, IMClient, IndexedMessagePart,
+    LoginClientInfo, LoginDelegate, LoginState, MMCSFile, Message, MessageInst, MessagePart,
+    MessageParts, MessageType, NormalMessage, OSConfig, PersistAccountData, ReactMessage,
+    ReactMessageType, Reaction, RefreshOutcome, UnsendMessage, VerifyBody,
 };
 
 use crate::config::SidecarConfig;
@@ -103,6 +103,33 @@ pub struct ReactionInfo {
     pub target_text: Option<String>,
 }
 
+/// An @mention in an outgoing message: the literal substring to highlight
+/// (e.g. "@John") plus the mentioned person's handle. On the wire each becomes
+/// a `MessagePart::Mention` (`<mention uri="…">text</mention>`), which Apple
+/// clients render as a tappable mention.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mention {
+    /// The literal text appearing in the message that gets highlighted (e.g.
+    /// "@John"). It must occur verbatim in the message text.
+    pub text: String,
+    /// The mentioned person's handle — a participant's address, with or
+    /// without a `mailto:`/`tel:` scheme (e.g. "john@example.com").
+    pub address: String,
+}
+
+/// A message *event* as an inbound event: someone edited or unsent a message
+/// instead of writing a new one. `reply_guid` carries the edited/unsent
+/// message's guid, so the engagement gate's reply-to-bot rule engages when
+/// one of the bot's own messages is changed or removed. For edits, the
+/// message's new content rides in the inbound `text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageEventInfo {
+    /// "edit" or "unsend".
+    pub kind: String,
+    /// guid of the message that was edited or unsent.
+    pub target_guid: String,
+}
+
 /// One recent message in a chat's history — the conversation context the pump
 /// attaches to each inbound message when `context.enabled` (see `agent.rs` for
 /// how it reaches the webhook payload / prompt).
@@ -130,6 +157,11 @@ pub struct HistoryMessage {
     /// Set when the history entry is a tapback reaction rather than a message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionInfo>,
+    /// Set when the history entry is a message event (an edit or unsend)
+    /// rather than a plain message; `guid` is then the edited/unsent
+    /// message's guid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<MessageEventInfo>,
 }
 
 /// An inbound iMessage, shaped for the agent webhook payload (see `agent.rs`).
@@ -175,6 +207,12 @@ pub struct InboundMessage {
     /// reacted-to message's guid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ReactionInfo>,
+    /// Set when this inbound is a message event (someone editing or unsending
+    /// a message) rather than a new message; `reply_guid` then carries the
+    /// edited/unsent message's guid. For edits, `text` carries the message's
+    /// new content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<MessageEventInfo>,
     /// Whether the sender is one of the bot's owner addresses (set by the
     /// forwarder before webhook delivery, so the agent can weigh whose
     /// instructions to trust).
@@ -1400,21 +1438,68 @@ impl ImessageTransport {
         Ok((client, conv, sender))
     }
 
-    /// Send a plain text reply to a chat.
-    pub async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
+    /// Send a plain text reply to a chat, with optional @mentions: each
+    /// mention's `text` is found in `text` (first exact occurrence) and
+    /// becomes a highlighted mention part; the rest stays plain text.
+    pub async fn send_reply(
+        &self,
+        chat_id: i64,
+        text: String,
+        mentions: &[Mention],
+    ) -> Result<String> {
         let (client, conv, sender) = self.send_context(chat_id)?;
-        // Plain text iMessage: NormalMessage::new wraps the text in a single
-        // MessagePart::Text; MessageType::IMessage routes it over iMessage.
-        let mut inst = MessageInst::new(
-            conv,
-            &sender,
-            Message::Message(NormalMessage::new(text, MessageType::IMessage)),
-        );
+        // Plain text iMessage: the parts are the text with mentions
+        // highlighted (see `build_text_parts`); MessageType::IMessage routes
+        // it over iMessage.
+        let mut nm = NormalMessage::new(String::new(), MessageType::IMessage);
+        nm.parts = build_text_parts(&text, mentions);
+        let mut inst = MessageInst::new(conv, &sender, Message::Message(nm));
         client
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("send: {e}"))?;
         Ok(inst.id.clone())
+    }
+
+    /// Edit a message in place: replace its content with new text (and
+    /// optional @mentions). The message keeps its guid — it's an update, not
+    /// a new send.
+    pub async fn edit_message(
+        &self,
+        chat_id: i64,
+        target_guid: &str,
+        text: String,
+        mentions: &[Mention],
+    ) -> Result<()> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+        let msg = EditMessage {
+            tuuid: target_guid.to_string(),
+            // The part index being edited: 0 = the message's text part.
+            edit_part: 0,
+            new_parts: build_text_parts(&text, mentions),
+        };
+        let mut inst = MessageInst::new(conv, &sender, Message::Edit(msg));
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("edit: {e}"))?;
+        Ok(())
+    }
+
+    /// Unsend (remove) a message from the chat.
+    pub async fn unsend_message(&self, chat_id: i64, target_guid: &str) -> Result<()> {
+        let (client, conv, sender) = self.send_context(chat_id)?;
+        let msg = UnsendMessage {
+            tuuid: target_guid.to_string(),
+            // The part index being unsent: 0 = the whole (single-part) message.
+            edit_part: 0,
+        };
+        let mut inst = MessageInst::new(conv, &sender, Message::Unsend(msg));
+        client
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("unsend: {e}"))?;
+        Ok(())
     }
 
     /// Share the bot's generated contact card (vCard) in a chat: a small
@@ -1430,7 +1515,7 @@ impl ImessageTransport {
         // the bot's address.
         if !self.cfg.vcard.enabled {
             return self
-                .send_reply(chat_id, format!("You can reach me at {sender}."))
+                .send_reply(chat_id, format!("You can reach me at {sender}."), &[])
                 .await;
         }
 
@@ -1556,11 +1641,13 @@ impl ImessageTransport {
         &self,
         chat_id: i64,
         text: String,
+        mentions: &[Mention],
         target_guid: &str,
         target_text: &str,
     ) -> Result<String> {
         let (client, conv, sender) = self.send_context(chat_id)?;
-        let mut nm = NormalMessage::new(text, MessageType::IMessage);
+        let mut nm = NormalMessage::new(String::new(), MessageType::IMessage);
+        nm.parts = build_text_parts(&text, mentions);
         let (part, guid) = quoted_reply_fields(target_text, target_guid);
         nm.reply_part = Some(part);
         nm.reply_guid = Some(guid);
@@ -1586,7 +1673,7 @@ impl ImessageTransport {
         for (i, opt) in options.iter().enumerate() {
             text.push_str(&format!("\n{}. {}", i + 1, opt.trim()));
         }
-        self.send_reply(chat_id, text).await
+        self.send_reply(chat_id, text, &[]).await
     }
 
     /// Spawn the inbound pump: read APNs push, decode via `IMClient::handle`,
@@ -1707,6 +1794,80 @@ fn quoted_reply_fields(target_text: &str, target_guid: &str) -> (String, String)
     ("0".to_string(), format!("0:{}:{}", length, target_guid))
 }
 
+/// Build a text message's parts, highlighting @mentions: scanning `text`
+/// left-to-right, each mention whose `text` occurs next (exact match, first
+/// occurrence wins) becomes a `MessagePart::Mention` carrying the address as
+/// its uri; everything between stays plain `MessagePart::Text`. Mentions
+/// whose text never appears are silently skipped, so a sloppy `mentions` list
+/// degrades to a plain message rather than failing the send.
+fn build_text_parts(text: &str, mentions: &[Mention]) -> MessageParts {
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut rest = text;
+    let mut used = vec![false; mentions.len()];
+    while !rest.is_empty() {
+        // Does any unused mention start right here?
+        let matched = mentions
+            .iter()
+            .enumerate()
+            .find(|(idx, m)| !used[*idx] && !m.text.is_empty() && rest.starts_with(&m.text))
+            .map(|(idx, _)| idx);
+        match matched {
+            Some(idx) => {
+                used[idx] = true;
+                if !buf.is_empty() {
+                    parts.push(text_part(std::mem::take(&mut buf)));
+                }
+                parts.push(IndexedMessagePart {
+                    part: MessagePart::Mention(
+                        mention_uri(&mentions[idx].address),
+                        mentions[idx].text.clone(),
+                    ),
+                    idx: None,
+                    ext: None,
+                });
+                rest = &rest[mentions[idx].text.len()..];
+            }
+            None => {
+                let ch = rest.chars().next().expect("non-empty rest");
+                buf.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+    }
+    if !buf.is_empty() {
+        parts.push(text_part(buf));
+    }
+    if parts.is_empty() {
+        parts.push(text_part(String::new()));
+    }
+    MessageParts(parts)
+}
+
+/// A plain-text message part (the same shape `NormalMessage::new` produces).
+fn text_part(text: String) -> IndexedMessagePart {
+    IndexedMessagePart {
+        part: MessagePart::Text(text, Default::default()),
+        idx: None,
+        ext: None,
+    }
+}
+
+/// The uri for a mention: keep an existing scheme (`mailto:`/`tel:`/`sms:`),
+/// else default to `mailto:` for addresses containing '@' and `tel:` for bare
+/// numbers — the same handle conventions the rest of the bridge uses.
+fn mention_uri(address: &str) -> String {
+    let a = address.trim();
+    let lower = a.to_lowercase();
+    if lower.starts_with("mailto:") || lower.starts_with("tel:") || lower.starts_with("sms:") {
+        a.to_string()
+    } else if a.contains('@') {
+        format!("mailto:{a}")
+    } else {
+        format!("tel:{a}")
+    }
+}
+
 fn spawn_receipts(
     client: Arc<IMClient>,
     conversation: ConversationData,
@@ -1759,29 +1920,53 @@ fn push_history(
     max: usize,
 ) -> Vec<HistoryMessage> {
     let entries = history.entry(m.chat_id).or_default();
-    if let Some(guid) = &m.guid {
-        if !entries.iter().any(|e| e.guid.eq_ignore_ascii_case(guid)) {
-            entries.push_back(HistoryMessage {
-                sender: m.sender.clone(),
-                text: m.text.clone(),
-                guid: guid.clone(),
-                timestamp: m.timestamp,
-                is_from_me: m.is_from_me,
-                // Context entries keep attachment *metadata* (base64 data
-                // stripped) so a day of pictures can't bloat the window; the
-                // triggering message carries the full data.
-                attachments: m
-                    .attachments
-                    .iter()
-                    .map(|a| AttachmentInfo {
-                        data_base64: None,
-                        ..a.clone()
-                    })
-                    .collect(),
-                reaction: m.reaction.clone(),
-            });
-        }
+    // An edit/unsend event is *about* an existing message, so its history
+    // entry carries the target's guid (what the agent should target later),
+    // not the event envelope's own — and it's always recorded (dedup would
+    // hide the edit behind the original message it updates).
+    let (guid, dedupe) = match &m.event {
+        Some(ev) => (ev.target_guid.clone(), false),
+        None => match &m.guid {
+            Some(g) => (g.clone(), true),
+            None => {
+                // No guid and no event: nothing to key a history entry on.
+                return attach_history(entries, now_ms, lookback_s, max);
+            }
+        },
+    };
+    if !dedupe || !entries.iter().any(|e| e.guid.eq_ignore_ascii_case(&guid)) {
+        entries.push_back(HistoryMessage {
+            sender: m.sender.clone(),
+            text: m.text.clone(),
+            guid,
+            timestamp: m.timestamp,
+            is_from_me: m.is_from_me,
+            // Context entries keep attachment *metadata* (base64 data
+            // stripped) so a day of pictures can't bloat the window; the
+            // triggering message carries the full data.
+            attachments: m
+                .attachments
+                .iter()
+                .map(|a| AttachmentInfo {
+                    data_base64: None,
+                    ..a.clone()
+                })
+                .collect(),
+            reaction: m.reaction.clone(),
+            event: m.event.clone(),
+        });
     }
+    attach_history(entries, now_ms, lookback_s, max)
+}
+
+/// Age out and cap a chat's history entries, returning the context window
+/// (oldest first) to attach to the triggering message.
+fn attach_history(
+    entries: &mut VecDeque<HistoryMessage>,
+    now_ms: u64,
+    lookback_s: u64,
+    max: usize,
+) -> Vec<HistoryMessage> {
     // Age out anything older than the lookback window (entries with no
     // timestamp can't be aged — they stay), then cap the count.
     if lookback_s > 0 {
@@ -1805,36 +1990,77 @@ async fn to_inbound(
     my_handles: &[String],
     conn: &APSConnection,
 ) -> Option<InboundMessage> {
-    let (text, reaction, attachments, participants, cv_name, reply_guid) = match &inst.message {
-        Message::Message(nm) => {
-            let text = normal_message_text(nm);
-            let attachments = extract_attachments(nm, conn).await;
-            let conv = inst.conversation.as_ref()?;
-            (
-                text,
-                None,
-                attachments,
-                conv.participants.clone(),
-                conv.cv_name.clone(),
-                nm.reply_guid.clone(),
-            )
-        }
-        Message::React(rm) => {
-            let conv = inst.conversation.as_ref()?;
-            // A reaction's "reply target" is the message it reacted to — the
-            // gate's inline-reply rule then engages when someone taps back on
-            // one of the bot's own messages.
-            (
-                None,
-                Some(reaction_info(rm)),
-                Vec::new(),
-                conv.participants.clone(),
-                conv.cv_name.clone(),
-                Some(rm.to_uuid.clone()),
-            )
-        }
-        _ => return None, // skip typing / receipts / errors
-    };
+    let (text, reaction, attachments, participants, cv_name, reply_guid, event) =
+        match &inst.message {
+            Message::Message(nm) => {
+                let text = normal_message_text(nm);
+                let attachments = extract_attachments(nm, conn).await;
+                let conv = inst.conversation.as_ref()?;
+                (
+                    text,
+                    None,
+                    attachments,
+                    conv.participants.clone(),
+                    conv.cv_name.clone(),
+                    nm.reply_guid.clone(),
+                    None,
+                )
+            }
+            Message::React(rm) => {
+                let conv = inst.conversation.as_ref()?;
+                // A reaction's "reply target" is the message it reacted to — the
+                // gate's inline-reply rule then engages when someone taps back on
+                // one of the bot's own messages.
+                (
+                    None,
+                    Some(reaction_info(rm)),
+                    Vec::new(),
+                    conv.participants.clone(),
+                    conv.cv_name.clone(),
+                    Some(rm.to_uuid.clone()),
+                    None,
+                )
+            }
+            Message::Edit(e) => {
+                let conv = inst.conversation.as_ref()?;
+                // An edit event carries the message's *new* content as its
+                // text (so a wake word in it still matches, and the agent can
+                // read what it became); the reply target is the edited
+                // message, so the gate engages when one of the bot's own is
+                // changed.
+                let text = e.new_parts.raw_text();
+                (
+                    Some(text).filter(|t| !t.trim().is_empty()),
+                    None,
+                    Vec::new(),
+                    conv.participants.clone(),
+                    conv.cv_name.clone(),
+                    Some(e.tuuid.clone()),
+                    Some(MessageEventInfo {
+                        kind: "edit".to_string(),
+                        target_guid: e.tuuid.clone(),
+                    }),
+                )
+            }
+            Message::Unsend(u) => {
+                let conv = inst.conversation.as_ref()?;
+                // An unsend event carries no content (the message is gone) —
+                // the event itself is the signal.
+                (
+                    None,
+                    None,
+                    Vec::new(),
+                    conv.participants.clone(),
+                    conv.cv_name.clone(),
+                    Some(u.tuuid.clone()),
+                    Some(MessageEventInfo {
+                        kind: "unsend".to_string(),
+                        target_guid: u.tuuid.clone(),
+                    }),
+                )
+            }
+            _ => return None, // skip typing / receipts / errors
+        };
 
     let is_group = participants.len() > 2;
     let key = chat_key(&participants);
@@ -1868,6 +2094,7 @@ async fn to_inbound(
         timestamp: (inst.sent_timestamp > 0).then_some(inst.sent_timestamp),
         attachments,
         reaction,
+        event,
         // Owner context is filled in by the forwarder (main.rs) once the
         // access policy is resolved; the transport doesn't know it yet.
         is_owner: false,
@@ -2046,6 +2273,85 @@ fn reaction_info(rm: &ReactMessage) -> ReactionInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mentions split a message's text into highlighted mention parts and
+    /// plain text; a mention whose text never appears is skipped, and empty
+    /// text still yields one (empty) part rather than zero.
+    #[test]
+    fn build_text_parts_highlights_mentions() {
+        // No mentions -> one plain text part.
+        let parts = build_text_parts("hey there", &[]);
+        assert_eq!(parts.0.len(), 1);
+        assert!(matches!(&parts.0[0].part, MessagePart::Text(t, _) if t == "hey there"));
+
+        // With mentions -> alternating text / mention parts, the mention uri
+        // derived from the address.
+        let mentions = vec![
+            Mention {
+                text: "@John".into(),
+                address: "john@example.com".into(),
+            },
+            Mention {
+                text: "@bob".into(),
+                address: "tel:+15551234567".into(),
+            },
+        ];
+        let parts = build_text_parts("hey @John and @bob, ok?", &mentions);
+        let shapes: Vec<String> = parts
+            .0
+            .iter()
+            .map(|p| match &p.part {
+                MessagePart::Text(t, _) => format!("text:{t}"),
+                MessagePart::Mention(uri, t) => format!("mention:{uri}:{t}"),
+                _ => "other".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            vec![
+                "text:hey ",
+                "mention:mailto:john@example.com:@John",
+                "text: and ",
+                "mention:tel:+15551234567:@bob",
+                "text:, ok?",
+            ]
+        );
+
+        // A mention whose text never appears is skipped (plain text remains).
+        let parts = build_text_parts(
+            "hey there",
+            &[Mention {
+                text: "@Nobody".into(),
+                address: "x@y.com".into(),
+            }],
+        );
+        assert_eq!(parts.0.len(), 1);
+        assert!(matches!(&parts.0[0].part, MessagePart::Text(t, _) if t == "hey there"));
+
+        // Empty text with mentions -> a single (empty) part, never zero.
+        let parts = build_text_parts(
+            "",
+            &[Mention {
+                text: "@John".into(),
+                address: "john@x.com".into(),
+            }],
+        );
+        assert_eq!(parts.0.len(), 1);
+    }
+
+    /// Mention uris keep an existing scheme; bare addresses get the default
+    /// scheme by shape (email -> mailto:, number -> tel:).
+    #[test]
+    fn mention_uri_defaults_by_address_shape() {
+        assert_eq!(
+            mention_uri("mailto:john@example.com"),
+            "mailto:john@example.com"
+        );
+        assert_eq!(mention_uri("TEL:+15551234567"), "TEL:+15551234567");
+        assert_eq!(mention_uri("john@example.com"), "mailto:john@example.com");
+        assert_eq!(mention_uri("+15551234567"), "tel:+15551234567");
+        assert_eq!(mention_uri("  jane@x.com  "), "mailto:jane@x.com");
+    }
 
     /// The persisted-handle check reuses a choice only while it is still one of
     /// the account's reachable addresses, so the comparison must ignore the
@@ -2381,6 +2687,7 @@ mod tests {
             timestamp: Some(now - age_s * 1000),
             attachments: Vec::new(),
             reaction: None,
+            event: None,
             is_owner: false,
             owner_addresses: vec![],
             history: vec![],

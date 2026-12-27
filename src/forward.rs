@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::{AgentAction, AgentClient};
 use crate::engagement::EngagementGate;
-use crate::transport::{ImessageTransport, InboundMessage};
+use crate::transport::{ImessageTransport, InboundMessage, Mention};
 
 /// Re-emit the typing indicator this often while waiting on the agent, so a
 /// long (e.g. reasoning) generation doesn't leave the indicator expired
@@ -47,19 +47,28 @@ pub trait Agent: Send + Sync {
 /// iMessage and record that the bot talked.
 #[async_trait]
 pub trait ReplySink: Send + Sync {
-    /// Send a plain text message to the chat; returns the sent message's guid.
-    async fn send_reply(&self, chat_id: i64, text: String) -> Result<String>;
-    /// Record that the bot sent a message to this chat. Keeps the engagement
-    /// gate's conversation window open and enables inline-reply-to-bot
-    /// detection on the next inbound message.
+    /// Send a plain text message to the chat, with optional @mentions
+    /// (each mention's `text` is highlighted in `text` as a tappable
+    /// mention); returns the sent message's guid.
+    async fn send_reply(
+        &self,
+        chat_id: i64,
+        text: String,
+        mentions: &[Mention],
+    ) -> Result<String>;
+    /// Record that the bot acted in this chat (sent, edited, or unsent a
+    /// message). Keeps the engagement gate's conversation window open and
+    /// enables inline-reply-to-bot detection on the next inbound message.
     fn note_bot_send(&self, chat_id: i64, guid: &str, when: Instant);
-    /// Send a quoted / inline reply to `target_guid`. `target_text` is the
-    /// quoted message's text — its length goes into the quote's wire format
-    /// so Apple's clients render the quote preview.
+    /// Send a quoted / inline reply to `target_guid`, with optional
+    /// @mentions. `target_text` is the quoted message's text — its length
+    /// goes into the quote's wire format so Apple's clients render the quote
+    /// preview.
     async fn send_quoted_reply(
         &self,
         chat_id: i64,
         text: String,
+        mentions: &[Mention],
         target_guid: &str,
         target_text: &str,
     ) -> Result<String>;
@@ -73,6 +82,17 @@ pub trait ReplySink: Send + Sync {
         reaction: &str,
         target_text: &str,
     ) -> Result<()>;
+    /// Edit a message in place: replace `target_guid`'s content with new
+    /// text (and optional @mentions). The message keeps its guid.
+    async fn edit_message(
+        &self,
+        chat_id: i64,
+        target_guid: &str,
+        text: String,
+        mentions: &[Mention],
+    ) -> Result<()>;
+    /// Unsend (remove) `target_guid` from the chat.
+    async fn unsend_message(&self, chat_id: i64, target_guid: &str) -> Result<()>;
     /// Create a poll (question + options) in the chat.
     async fn create_poll(
         &self,
@@ -146,8 +166,8 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
 
                     for action in flatten_actions(action) {
                         match action {
-                            AgentAction::Send { text } => {
-                                match sink.send_reply(m.chat_id, text).await {
+                            AgentAction::Send { text, mentions } => {
+                                match sink.send_reply(m.chat_id, text, &mentions).await {
                                     Ok(guid) => {
                                         log::info!("replied to {}", chat);
                                         sink.note_bot_send(m.chat_id, &guid, Instant::now());
@@ -157,6 +177,7 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                             }
                             AgentAction::Reply {
                                 text,
+                                mentions,
                                 target_guid,
                             } => {
                                 // Default the quote target to the triggering
@@ -166,7 +187,7 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                                 let (target, target_text) =
                                     resolve_target(&m, target_guid);
                                 match sink
-                                    .send_quoted_reply(m.chat_id, text, &target, &target_text)
+                                    .send_quoted_reply(m.chat_id, text, &mentions, &target, &target_text)
                                     .await
                                 {
                                     Ok(guid) => {
@@ -189,6 +210,41 @@ impl<A: Agent + 'static, S: ReplySink + 'static> Forwarder<A, S> {
                                     sink.react(m.chat_id, &target, &reaction, &target_text).await
                                 {
                                     log::error!("reaction failed: {e:#}");
+                                }
+                            }
+                            AgentAction::Edit {
+                                text,
+                                mentions,
+                                target_guid,
+                            } => {
+                                // Default the edit target to the triggering
+                                // message (e.g. an edit event's target); an
+                                // explicit target is looked up in history. The
+                                // edited message keeps its guid, so the gate
+                                // keeps tracking it for reply detection.
+                                let (target, _) = resolve_target(&m, target_guid);
+                                match sink
+                                    .edit_message(m.chat_id, &target, text, &mentions)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        log::info!("edited a message in {}", chat);
+                                        sink.note_bot_send(m.chat_id, &target, Instant::now());
+                                    }
+                                    Err(e) => log::error!("edit failed: {e:#}"),
+                                }
+                            }
+                            AgentAction::Unsend { target_guid } => {
+                                // Default the unsend target to the triggering
+                                // message (e.g. an unsend event's target); an
+                                // explicit target is looked up in history.
+                                let (target, _) = resolve_target(&m, target_guid);
+                                match sink.unsend_message(m.chat_id, &target).await {
+                                    Ok(()) => {
+                                        log::info!("unsent a message in {}", chat);
+                                        sink.note_bot_send(m.chat_id, &target, Instant::now());
+                                    }
+                                    Err(e) => log::error!("unsend failed: {e:#}"),
                                 }
                             }
                             AgentAction::Poll { question, options } => {
@@ -291,6 +347,15 @@ fn inbound_summary(m: &InboundMessage) -> String {
             Some(t) => format!("{verb} {} to \"{t}\"", r.reaction),
             None => format!("{verb} {} to a message", r.reaction),
         }
+    } else if let Some(ev) = &m.event {
+        if ev.kind == "edit" {
+            format!(
+                "edited a message to \"{}\"",
+                m.text.as_deref().unwrap_or("").trim()
+            )
+        } else {
+            "unsent a message".to_string()
+        }
     } else if let Some(t) = m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         t.chars().take(80).collect()
     } else if !m.attachments.is_empty() {
@@ -305,19 +370,20 @@ fn inbound_summary(m: &InboundMessage) -> String {
     }
 }
 
-/// Resolve a react/reply target: no `target_guid` (or a guid matching the
-/// default target) targets the triggering message — or, when the trigger is
-/// a tapback reaction, the message it reacted to (replying to / reacting back
-/// on the reaction event itself is rarely what the agent wants). Any other
-/// guid is looked up in the message's recent-context history, so the action
-/// carries the *target's* text (for the quote preview / tapback summary). A
-/// guid that matches no history entry still targets that guid, falling back
-/// to the triggering message's text.
+/// Resolve a react/reply/edit/unsend target: no `target_guid` (or a guid
+/// matching the default target) targets the triggering message — or, when the
+/// trigger is a tapback reaction / message event, the message it reacted to /
+/// edited / unsent (acting on the reaction or event envelope itself is rarely
+/// what the agent wants). Any other guid is looked up in the message's
+/// recent-context history, so the action carries the *target's* text (for the
+/// quote preview / tapback summary). A guid that matches no history entry
+/// still targets that guid, falling back to the triggering message's text.
 fn resolve_target(m: &InboundMessage, target_guid: Option<String>) -> (String, String) {
     let default_target = m
         .reaction
         .as_ref()
         .map(|r| r.target_guid.clone())
+        .or_else(|| m.event.as_ref().map(|e| e.target_guid.clone()))
         .or_else(|| m.guid.clone())
         .unwrap_or_default();
     let fallback_text = m
@@ -363,8 +429,13 @@ impl TransportSink {
 
 #[async_trait]
 impl ReplySink for TransportSink {
-    async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
-        self.transport.send_reply(chat_id, text).await
+    async fn send_reply(
+        &self,
+        chat_id: i64,
+        text: String,
+        mentions: &[Mention],
+    ) -> Result<String> {
+        self.transport.send_reply(chat_id, text, mentions).await
     }
 
     fn note_bot_send(&self, chat_id: i64, guid: &str, when: Instant) {
@@ -375,11 +446,12 @@ impl ReplySink for TransportSink {
         &self,
         chat_id: i64,
         text: String,
+        mentions: &[Mention],
         target_guid: &str,
         target_text: &str,
     ) -> Result<String> {
         self.transport
-            .send_quoted_reply(chat_id, text, target_guid, target_text)
+            .send_quoted_reply(chat_id, text, mentions, target_guid, target_text)
             .await
     }
 
@@ -393,6 +465,22 @@ impl ReplySink for TransportSink {
         self.transport
             .send_reaction(chat_id, target_guid, reaction, target_text)
             .await
+    }
+
+    async fn edit_message(
+        &self,
+        chat_id: i64,
+        target_guid: &str,
+        text: String,
+        mentions: &[Mention],
+    ) -> Result<()> {
+        self.transport
+            .edit_message(chat_id, target_guid, text, mentions)
+            .await
+    }
+
+    async fn unsend_message(&self, chat_id: i64, target_guid: &str) -> Result<()> {
+        self.transport.unsend_message(chat_id, target_guid).await
     }
 
     async fn create_poll(&self, chat_id: i64, question: &str, options: &[String]) -> Result<String> {
@@ -438,12 +526,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             Some(AgentAction::Send {
                 text: format!("re: {text}"),
+                mentions: vec![],
             })
         }
     }
 
     /// Mock agent that returns a different action per message, so each dispatch
-    /// path (send / none / react / reply / poll / vcard / multi) can be asserted.
+    /// path (send / none / react / reply / edit / unsend / poll / vcard /
+    /// multi) can be asserted.
     struct ActionAgent;
 
     #[async_trait]
@@ -452,6 +542,7 @@ mod tests {
             Some(match m.text.as_deref().unwrap_or("") {
                 "send me" => AgentAction::Send {
                     text: "hello".into(),
+                    mentions: vec![],
                 },
                 "silence" => AgentAction::None,
                 "react" => AgentAction::React {
@@ -460,7 +551,21 @@ mod tests {
                 },
                 "quote" => AgentAction::Reply {
                     text: "quoted".into(),
+                    mentions: vec![],
                     target_guid: None,
+                },
+                "edit" => AgentAction::Edit {
+                    text: "corrected".into(),
+                    mentions: vec![],
+                    target_guid: None,
+                },
+                "unsend" => AgentAction::Unsend { target_guid: None },
+                "mention" => AgentAction::Send {
+                    text: "hey @john, you around?".into(),
+                    mentions: vec![Mention {
+                        text: "@john".into(),
+                        address: "john@example.com".into(),
+                    }],
                 },
                 "poll" => AgentAction::Poll {
                     question: "Q?".into(),
@@ -474,6 +579,7 @@ mod tests {
                     },
                     AgentAction::Send {
                         text: "and a message".into(),
+                        mentions: vec![],
                     },
                     AgentAction::Poll {
                         question: "P?".into(),
@@ -482,6 +588,7 @@ mod tests {
                 ]),
                 _ => AgentAction::Send {
                     text: m.text.clone().unwrap_or_default(),
+                    mentions: vec![],
                 },
             })
         }
@@ -491,9 +598,11 @@ mod tests {
     /// dispatch sequence deterministically (no sleeps).
     #[derive(Debug, Clone, PartialEq)]
     enum SinkEvent {
-        Send(i64, String),
-        QuotedReply(i64, String, String, String),
+        Send(i64, String, Vec<Mention>),
+        QuotedReply(i64, String, Vec<Mention>, String, String),
         React(i64, String, String, String),
+        Edit(i64, String, String, Vec<Mention>),
+        Unsend(i64, String),
         Poll(i64, String, Vec<String>),
         VCard(i64),
         TypingStart(i64),
@@ -506,9 +615,16 @@ mod tests {
 
     #[async_trait]
     impl ReplySink for RecordingSink {
-        async fn send_reply(&self, chat_id: i64, text: String) -> Result<String> {
+        async fn send_reply(
+            &self,
+            chat_id: i64,
+            text: String,
+            mentions: &[Mention],
+        ) -> Result<String> {
             let guid = format!("guid-send-{}-{}", chat_id, text.len());
-            let _ = self.tx.send(SinkEvent::Send(chat_id, text));
+            let _ = self
+                .tx
+                .send(SinkEvent::Send(chat_id, text, mentions.to_vec()));
             Ok(guid)
         }
 
@@ -518,6 +634,7 @@ mod tests {
             &self,
             chat_id: i64,
             text: String,
+            mentions: &[Mention],
             target_guid: &str,
             target_text: &str,
         ) -> Result<String> {
@@ -525,6 +642,7 @@ mod tests {
             let _ = self.tx.send(SinkEvent::QuotedReply(
                 chat_id,
                 text,
+                mentions.to_vec(),
                 target_guid.to_string(),
                 target_text.to_string(),
             ));
@@ -544,6 +662,29 @@ mod tests {
                 target_guid.to_string(),
                 target_text.to_string(),
             ));
+            Ok(())
+        }
+
+        async fn edit_message(
+            &self,
+            chat_id: i64,
+            target_guid: &str,
+            text: String,
+            mentions: &[Mention],
+        ) -> Result<()> {
+            let _ = self.tx.send(SinkEvent::Edit(
+                chat_id,
+                target_guid.to_string(),
+                text,
+                mentions.to_vec(),
+            ));
+            Ok(())
+        }
+
+        async fn unsend_message(&self, chat_id: i64, target_guid: &str) -> Result<()> {
+            let _ = self
+                .tx
+                .send(SinkEvent::Unsend(chat_id, target_guid.to_string()));
             Ok(())
         }
 
@@ -590,6 +731,7 @@ mod tests {
             timestamp: None,
             attachments: Vec::new(),
             reaction: None,
+            event: None,
             is_owner: false,
             owner_addresses: vec![],
             history: vec![],
@@ -633,7 +775,7 @@ mod tests {
         let texts: Vec<String> = got
             .iter()
             .map(|e| match e {
-                SinkEvent::Send(_, t) => t.clone(),
+                SinkEvent::Send(_, t, _) => t.clone(),
                 _ => panic!("expected sends, got {e:?}"),
             })
             .collect();
@@ -644,7 +786,7 @@ mod tests {
         );
         assert!(
             got.iter()
-                .all(|e| matches!(e, SinkEvent::Send(42, _) )),
+                .all(|e| matches!(e, SinkEvent::Send(42, _, _) )),
             "every reply must route back to the originating chat"
         );
     }
@@ -672,14 +814,14 @@ mod tests {
         let chat1: Vec<String> = got
             .iter()
             .filter_map(|e| match e {
-                SinkEvent::Send(1, t) => Some(t.clone()),
+                SinkEvent::Send(1, t, _) => Some(t.clone()),
                 _ => None,
             })
             .collect();
         let chat2: Vec<String> = got
             .iter()
             .filter_map(|e| match e {
-                SinkEvent::Send(2, t) => Some(t.clone()),
+                SinkEvent::Send(2, t, _) => Some(t.clone()),
                 _ => None,
             })
             .collect();
@@ -688,26 +830,47 @@ mod tests {
     }
 
     /// Each action type is dispatched to the right sink method: send / none
-    /// (silent) / react / quoted reply / poll / vcard.
+    /// (silent) / react / quoted reply / edit / unsend / poll / vcard /
+    /// mention.
     #[tokio::test]
     async fn each_action_type_is_dispatched_to_the_right_sink_method() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut fwd = Forwarder::new(Arc::new(ActionAgent), Arc::new(RecordingSink { tx }));
 
-        for text in ["send me", "silence", "react", "quote", "poll", "vcard"] {
+        for text in [
+            "send me",
+            "silence",
+            "react",
+            "quote",
+            "edit",
+            "unsend",
+            "poll",
+            "vcard",
+            "mention",
+        ] {
             fwd.dispatch(msg(7, text));
         }
 
-        // "silence" produces no sink event, so exactly five actions arrive.
-        let got = drain(&mut rx, 5).await;
+        // "silence" produces no sink event, so the other eight arrive.
+        let got = drain(&mut rx, 8).await;
         assert_eq!(
             got,
             vec![
-                SinkEvent::Send(7, "hello".into()),
+                SinkEvent::Send(7, "hello".into(), vec![]),
                 SinkEvent::React(7, "love".into(), "guid-7-react".into(), "react".into()),
-                SinkEvent::QuotedReply(7, "quoted".into(), "guid-7-quote".into(), "quote".into()),
+                SinkEvent::QuotedReply(7, "quoted".into(), vec![], "guid-7-quote".into(), "quote".into()),
+                SinkEvent::Edit(7, "guid-7-edit".into(), "corrected".into(), vec![]),
+                SinkEvent::Unsend(7, "guid-7-unsend".into()),
                 SinkEvent::Poll(7, "Q?".into(), vec!["a".into(), "b".into()]),
                 SinkEvent::VCard(7),
+                SinkEvent::Send(
+                    7,
+                    "hey @john, you around?".into(),
+                    vec![Mention {
+                        text: "@john".into(),
+                        address: "john@example.com".into(),
+                    }],
+                ),
             ],
             "each action must map to its sink method, targeting the triggering message"
         );
@@ -727,7 +890,7 @@ mod tests {
             got,
             vec![
                 SinkEvent::React(8, "like".into(), "guid-8-multi".into(), "multi".into()),
-                SinkEvent::Send(8, "and a message".into()),
+                SinkEvent::Send(8, "and a message".into(), vec![]),
                 SinkEvent::Poll(8, "P?".into(), vec!["x".into()]),
             ],
             "a Multi action must perform each sub-action in order, defaulting targets to the triggering message"
@@ -750,6 +913,7 @@ mod tests {
                 is_from_me: false,
                 attachments: vec![],
                 reaction: None,
+                event: None,
             },
             crate::transport::HistoryMessage {
                 sender: None,
@@ -759,6 +923,7 @@ mod tests {
                 is_from_me: true,
                 attachments: vec![],
                 reaction: None,
+                event: None,
             },
         ];
 
@@ -827,10 +992,41 @@ mod tests {
             is_from_me: false,
             attachments: vec![],
             reaction: None,
+            event: None,
         }];
         assert_eq!(
             resolve_target(&m, Some("HIST-1".into())),
             ("HIST-1".into(), "earlier message".into())
+        );
+    }
+
+    /// An edit/unsend event's default target is the message that was
+    /// edited/unsent (not the event envelope itself), so an edit or unsend
+    /// without an explicit target_guid acts on the right message.
+    #[test]
+    fn resolve_target_on_an_event_targets_the_changed_message() {
+        let mut m = msg(9, "");
+        m.text = None;
+        m.guid = Some("EVENT-ENVELOPE".into());
+        m.event = Some(crate::transport::MessageEventInfo {
+            kind: "unsend".into(),
+            target_guid: "UNSNT-MSG".into(),
+        });
+        // No target -> the unsent message.
+        assert_eq!(
+            resolve_target(&m, None),
+            ("UNSNT-MSG".into(), String::new())
+        );
+        // The target guid explicitly -> same.
+        assert_eq!(
+            resolve_target(&m, Some("UNSNT-MSG".into())),
+            ("UNSNT-MSG".into(), String::new())
+        );
+        // A different guid -> targets it (history lookup falls back to the
+        // event's text, empty here).
+        assert_eq!(
+            resolve_target(&m, Some("OTHER-MSG".into())),
+            ("OTHER-MSG".into(), String::new())
         );
     }
 
@@ -859,7 +1055,7 @@ mod tests {
             seen,
             vec![
                 SinkEvent::TypingStart(3),
-                SinkEvent::Send(3, "re: one".into()),
+                SinkEvent::Send(3, "re: one".into(), vec![]),
                 SinkEvent::TypingStop(3),
             ],
             "typing must start before and stop after the agent call"

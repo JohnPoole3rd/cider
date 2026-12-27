@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::transport::{AttachmentInfo, HistoryMessage, InboundMessage};
+use crate::transport::{AttachmentInfo, HistoryMessage, InboundMessage, Mention};
 
 /// What the agent wants to do in response to an inbound message. The webhook
 /// response maps to one of these; the forwarder then performs the matching
@@ -16,8 +16,13 @@ use crate::transport::{AttachmentInfo, HistoryMessage, InboundMessage};
 /// from [`AgentAction::None`], which is an explicit "stay silent" decision.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentAction {
-    /// Send a normal message to the chat.
-    Send { text: String },
+    /// Send a normal message to the chat. `mentions` highlight @substrings of
+    /// the text as tappable mentions (each becomes a wire-level mention part
+    /// carrying the person's address); empty = a plain message.
+    Send {
+        text: String,
+        mentions: Vec<Mention>,
+    },
     /// The agent considered the message and deliberately chose not to respond
     /// (delivery/read receipts still go out from the pump — this only
     /// suppresses the reply itself).
@@ -29,9 +34,24 @@ pub enum AgentAction {
         target_guid: Option<String>,
     },
     /// Quoted / inline reply to a message. `target_guid: None` = reply to the
-    /// inbound message that triggered this action.
+    /// inbound message that triggered this action. `mentions` works as on
+    /// [`AgentAction::Send`].
     Reply {
         text: String,
+        mentions: Vec<Mention>,
+        target_guid: Option<String>,
+    },
+    /// Edit a message in place: replace its content with new text (and
+    /// optional @mentions). The message keeps its guid. `target_guid: None` =
+    /// edit the message that triggered this action.
+    Edit {
+        text: String,
+        mentions: Vec<Mention>,
+        target_guid: Option<String>,
+    },
+    /// Unsend (remove) a message from the chat. `target_guid: None` = unsend
+    /// the message that triggered this action.
+    Unsend {
         target_guid: Option<String>,
     },
     /// Create a poll in the chat.
@@ -143,6 +163,9 @@ impl AgentClient {
 /// `context` carries the chat's recent messages (oldest first, each with its
 /// guid) when the `context:` feature is enabled — empty when it's off.
 /// `reaction` is set when the trigger is a tapback (text is then null);
+/// `event` is set when the trigger is a message event (someone editing or
+/// unsending a message): `kind` is "edit"|"unsend", `target_guid` the guid of
+/// the changed message, and for edits `text` carries its new content;
 /// `attachments` carries the message's images/files (image/audio ones include
 /// base64 bytes in `data_base64`); `extra_context` carries the config's
 /// standing instructions (empty string when unset).
@@ -160,6 +183,7 @@ fn generic_payload(m: &InboundMessage, extra_context: &str) -> Value {
         "owner_addresses": m.owner_addresses,
         "context": history_context(m),
         "reaction": m.reaction,
+        "event": m.event,
         "attachments": m.attachments,
         "extra_context": extra_context,
     })
@@ -183,6 +207,7 @@ fn history_context(m: &InboundMessage) -> Vec<Value> {
                 "guid": h.guid,
                 "is_from_me": h.is_from_me,
                 "reaction": h.reaction,
+                "event": h.event,
                 "attachments": h.attachments,
             })
         })
@@ -269,25 +294,36 @@ fn openai_system() -> &'static str {
      Respond with EITHER plain text (sent as a normal message) OR JSON. \
      One action is a single JSON object; several actions in one turn are a JSON \
      ARRAY of those objects (e.g. react to a message AND reply to it):\n\
-     {\"action\":\"send\",\"text\":\"...\"} — send a plain message (the default — prefer this)\n\
+     {\"action\":\"send\",\"text\":\"...\",\"mentions\":[{\"text\":\"@John\",\"address\":\"john@example.com\"}]} \
+     — send a plain message (the default — prefer this); \"mentions\" optionally \
+     highlights @substrings of the text as tappable mentions (each entry: the \
+     literal \"text\" to highlight + the person's \"address\" from the \
+     participant list)\n\
      {\"action\":\"none\"} — deliberately stay silent (no reply)\n\
      {\"action\":\"react\",\"reaction\":\"...\"} — tapback-react to a message: one of \
      love|like|dislike|laugh|emphasize|question, or any emoji (e.g. 👍, 🔥, ❤️)\n\
      {\"action\":\"reply\",\"text\":\"...\"} — a QUOTED reply; use it only when quoting \
      the target adds clarity (answering one specific message in a busy group, or the \
      sender asked for a quote) — in a 1:1 chat a plain send is almost always better\n\
+     {\"action\":\"edit\",\"text\":\"...\"} — edit a message in place (replace its \
+     content with new text); use it to fix or improve a message you already sent \
+     — the message keeps its guid\n\
+     {\"action\":\"unsend\"} — remove a message from the chat (e.g. one you sent \
+     that no longer fits)\n\
      {\"action\":\"poll\",\"question\":\"...\",\"options\":[\"...\"]} — create a poll\n\
      {\"action\":\"vcard\"} — share the bot's contact card (vCard) so the sender can save it; use when someone asks who or what the bot is, or how to reach it\n\
-     For react and reply you may add \"target_guid\":\"...\" to act on a specific \
-     message: the prompt lists the recent conversation with each message's guid, \
-     so you can target any of them; omit target_guid to act on the message you \
-     are replying to.\n\
+     For react, reply, edit, and unsend you may add \"target_guid\":\"...\" to act \
+     on a specific message: the prompt lists the recent conversation with each \
+     message's guid, so you can target any of them; omit target_guid to act on \
+     the message you are replying to.\n\
      The triggering message may also be a tapback reaction (someone reacting to a \
-     message instead of writing one) — the prompt says what was reacted to; you may \
-     react back, reply to that message, or stay silent. Images and voice messages \
-     arrive with their bytes inline (image_url / input_audio content parts) — look \
-     at them before replying; other attachments (files, oversized media) are \
-     described in the text by name, type, and size.\n\
+     message instead of writing one) or a message event (someone EDITING or \
+     UNSENDING a message) — the prompt says what happened and to which message; \
+     you may act on it (react / reply / edit / unsend) or stay silent. Images \
+     and voice messages arrive with their bytes inline (image_url / \
+     input_audio content parts) — look at them before replying; other \
+     attachments (files, oversized media) are described in the text by name, \
+     type, and size.\n\
      Keep replies concise — this is a chat, not an essay."
 }
 
@@ -344,6 +380,15 @@ fn history_body(h: &HistoryMessage) -> String {
             Some(t) => format!("{verb} {} to \"{t}\"", r.reaction),
             None => format!("{verb} {} to a message", r.reaction),
         }
+    } else if let Some(ev) = &h.event {
+        if ev.kind == "edit" {
+            format!(
+                "edited a message to \"{}\"",
+                h.text.as_deref().unwrap_or("").trim()
+            )
+        } else {
+            "unsent a message".to_string()
+        }
     } else if let Some(text) = h.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         text.to_string()
     } else if !h.attachments.is_empty() {
@@ -375,8 +420,8 @@ fn openai_prompt(m: &InboundMessage) -> String {
         (true, None) => format!("[iMessage] group chat from {} ({})", sender, owner),
         _ => format!("[iMessage] DM from {} ({})", sender, owner),
     };
-    // What the sender did: a reaction, a message with text, or an
-    // attachment-only message.
+    // What the sender did: a reaction, a message event (edit/unsend), a
+    // message with text, or an attachment-only message.
     let what = match &m.reaction {
         Some(r) => {
             let verb = if r.added { "reacted" } else { "removed reaction" };
@@ -385,12 +430,19 @@ fn openai_prompt(m: &InboundMessage) -> String {
                 None => format!("{header}: {verb} {} to a message\n", r.reaction),
             }
         }
-        None => match m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            Some(t) => format!("{header}: {t}\n"),
-            None if !m.attachments.is_empty() => {
-                format!("{header}: sent an attachment\n")
-            }
-            None => format!("{header}: (no text)\n"),
+        None => match &m.event {
+            Some(ev) if ev.kind == "edit" => format!(
+                "{header}: edited a message to \"{}\"\n",
+                m.text.as_deref().unwrap_or("").trim()
+            ),
+            Some(_) => format!("{header}: unsent a message\n"),
+            None => match m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => format!("{header}: {t}\n"),
+                None if !m.attachments.is_empty() => {
+                    format!("{header}: sent an attachment\n")
+                }
+                None => format!("{header}: (no text)\n"),
+            },
         },
     };
     let mut s = what;
@@ -404,12 +456,19 @@ fn openai_prompt(m: &InboundMessage) -> String {
             s.push_str(&format!("Attachment: {}\n", attachment_desc(a)));
         }
     }
-    match &m.reaction {
-        Some(r) => s.push_str(&format!(
+    match (&m.reaction, &m.event) {
+        (Some(r), _) => s.push_str(&format!(
             "Message guid: {guid}\nReacted-to message guid: {} (actions without a target_guid apply to it)",
             r.target_guid
         )),
-        None => s.push_str(&format!("Message guid: {guid}")),
+        (None, Some(ev)) => {
+            let verb = if ev.kind == "edit" { "Edited" } else { "Unsent" };
+            s.push_str(&format!(
+                "Message guid: {guid}\n{verb} message guid: {} (actions without a target_guid apply to it)",
+                ev.target_guid
+            ))
+        }
+        (None, None) => s.push_str(&format!("Message guid: {guid}")),
     }
     // Recent conversation (oldest first), minus the triggering message (it's
     // the lines above). Each entry keeps the guid the model should target —
@@ -435,6 +494,7 @@ fn openai_prompt(m: &InboundMessage) -> String {
                 .reaction
                 .as_ref()
                 .map(|r| r.target_guid.clone())
+                .or_else(|| h.event.as_ref().map(|e| e.target_guid.clone()))
                 .unwrap_or_else(|| h.guid.clone());
             format!("[{when}{who}]: {body} (guid: {target})")
         })
@@ -455,7 +515,10 @@ fn openai_prompt(m: &InboundMessage) -> String {
 /// `{"actions": [...]}` object.
 fn parse_generic_reply(body: Value) -> Option<AgentAction> {
     match body {
-        Value::String(s) if !s.trim().is_empty() => Some(AgentAction::Send { text: s }),
+        Value::String(s) if !s.trim().is_empty() => Some(AgentAction::Send {
+            text: s,
+            mentions: vec![],
+        }),
         Value::Object(_) => actions_to_action(parse_actions(body)?),
         _ => None,
     }
@@ -490,6 +553,7 @@ fn parse_openai_reply(body: Value) -> Option<AgentAction> {
     }
     Some(AgentAction::Send {
         text: trimmed.to_string(),
+        mentions: vec![],
     })
 }
 
@@ -554,6 +618,15 @@ fn parse_action(body: Value) -> Option<AgentAction> {
             .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
             .map(String::from)
     };
+    // Optional @mentions: an array of {text, address} objects (see
+    // `parse_mention`); absent or malformed entries degrade to a plain
+    // message rather than failing the action.
+    let mentions = || {
+        obj.get("mentions")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(parse_mention).collect())
+            .unwrap_or_default()
+    };
     let action = obj
         .get("action")
         .and_then(|v| v.as_str())
@@ -563,7 +636,10 @@ fn parse_action(body: Value) -> Option<AgentAction> {
     match action.as_str() {
         "" | "send" | "message" | "say" | "text" => {
             let text = text()?;
-            Some(AgentAction::Send { text })
+            Some(AgentAction::Send {
+                text,
+                mentions: mentions(),
+            })
         }
         "none" | "silence" | "skip" | "no_reply" | "noreply" => Some(AgentAction::None),
         "react" | "reaction" | "tapback" => {
@@ -582,6 +658,23 @@ fn parse_action(body: Value) -> Option<AgentAction> {
             let text = text()?;
             Some(AgentAction::Reply {
                 text,
+                mentions: mentions(),
+                target_guid: target(),
+            })
+        }
+        "edit" | "modify" | "amend" => match text() {
+            Some(text) => Some(AgentAction::Edit {
+                text,
+                mentions: mentions(),
+                target_guid: target(),
+            }),
+            None => {
+                log::warn!("edit action with no text: {obj:?}");
+                None
+            }
+        },
+        "unsend" | "delete" | "recall" | "remove_message" => {
+            Some(AgentAction::Unsend {
                 target_guid: target(),
             })
         }
@@ -619,9 +712,38 @@ fn parse_action(body: Value) -> Option<AgentAction> {
             // Unknown action: fall back to a plain send when text is present,
             // otherwise treat it as "stay silent".
             log::warn!("unknown agent action '{other}'; falling back to send/none");
-            text().map(|text| AgentAction::Send { text })
+            text().map(|text| AgentAction::Send {
+                text,
+                mentions: mentions(),
+            })
         }
     }
+}
+
+/// Parse one @mention entry from a `mentions` array: `{text|name,
+/// address|email|handle}` — both fields required; malformed entries are
+/// skipped (a sloppy mention list degrades to plain text, not a failed
+/// action).
+fn parse_mention(v: &Value) -> Option<Mention> {
+    let obj = v.as_object()?;
+    let text = obj
+        .get("text")
+        .or_else(|| obj.get("name"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    let address = obj
+        .get("address")
+        .or_else(|| obj.get("email"))
+        .or_else(|| obj.get("handle"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if text.is_empty() || address.is_empty() {
+        return None;
+    }
+    Some(Mention {
+        text: text.to_string(),
+        address: address.to_string(),
+    })
 }
 
 /// Map reaction aliases (including emoji) to the six canonical iMessage
@@ -663,6 +785,7 @@ mod tests {
             timestamp: None,
             attachments: Vec::new(),
             reaction: None,
+            event: None,
             is_owner: false,
             owner_addresses: vec![],
             history: vec![],
@@ -697,6 +820,7 @@ mod tests {
                 is_from_me: false,
                 attachments: vec![],
                 reaction: None,
+                event: None,
             },
             crate::transport::HistoryMessage {
                 sender: Some("alice@example.com".into()),
@@ -706,6 +830,7 @@ mod tests {
                 is_from_me: false,
                 attachments: vec![],
                 reaction: None,
+                event: None,
             },
             // The bot's own send (an echo), and the triggering message itself
             // (must not be duplicated in the context block).
@@ -717,6 +842,7 @@ mod tests {
                 is_from_me: true,
                 attachments: vec![],
                 reaction: None,
+                event: None,
             },
             crate::transport::HistoryMessage {
                 sender: Some("alice@example.com".into()),
@@ -726,6 +852,7 @@ mod tests {
                 is_from_me: false,
                 attachments: vec![],
                 reaction: None,
+                event: None,
             },
         ];
         let p = openai_prompt(&m);
@@ -807,7 +934,8 @@ mod tests {
         assert_eq!(
             actions_to_action(parse_actions(wrapped).unwrap()),
             Some(AgentAction::Send {
-                text: "hi".into()
+                text: "hi".into(),
+                mentions: vec![]
             }),
             "a one-element action list collapses to the plain action"
         );
@@ -816,7 +944,8 @@ mod tests {
         assert_eq!(
             actions_to_action(parse_actions(single).unwrap()),
             Some(AgentAction::Send {
-                text: "hello".into()
+                text: "hello".into(),
+                mentions: vec![]
             })
         );
         // An openai reply that is a bare array of actions parses end-to-end.
@@ -831,7 +960,8 @@ mod tests {
             parse_openai_reply(body),
             Some(AgentAction::Multi(vec![
                 AgentAction::Send {
-                    text: "one".into()
+                    text: "one".into(),
+                    mentions: vec![]
                 },
                 AgentAction::React {
                     reaction: "laugh".into(),
@@ -846,8 +976,154 @@ mod tests {
         assert_eq!(
             parse_openai_reply(body),
             Some(AgentAction::Send {
-                text: "just words".into()
+                text: "just words".into(),
+                mentions: vec![]
             })
+        );
+    }
+
+    /// @mentions parse from a `mentions` array on send / reply / edit: each
+    /// entry carries the literal substring to highlight and the person's
+    /// address. Malformed entries are skipped, not fatal.
+    #[test]
+    fn mention_actions_parse_with_mentions() {
+        let body = serde_json::json!({
+            "action": "send",
+            "text": "hey @John and @bob, thoughts?",
+            "mentions": [
+                {"text": "@John", "address": "john@example.com"},
+                {"text": "@bob", "address": "bob@example.com"},
+                {"text": "@nobody"},              // no address -> skipped
+                "just a string"                    // not an object -> skipped
+            ]
+        });
+        assert_eq!(
+            parse_action(body),
+            Some(AgentAction::Send {
+                text: "hey @John and @bob, thoughts?".into(),
+                mentions: vec![
+                    Mention {
+                        text: "@John".into(),
+                        address: "john@example.com".into()
+                    },
+                    Mention {
+                        text: "@bob".into(),
+                        address: "bob@example.com".into()
+                    },
+                ],
+            })
+        );
+        // Alias keys (name / email) parse the same.
+        let body = serde_json::json!({
+            "action": "reply",
+            "text": "@Jane look",
+            "mentions": [{"name": "@Jane", "email": "jane@example.com"}]
+        });
+        match parse_action(body) {
+            Some(AgentAction::Reply { text, mentions, .. }) => {
+                assert_eq!(text, "@Jane look");
+                assert_eq!(mentions.len(), 1);
+                assert_eq!(mentions[0].address, "jane@example.com");
+            }
+            other => panic!("expected a Reply action, got {other:?}"),
+        }
+        // No mentions key -> an empty list (plain message).
+        let body = serde_json::json!({"action": "send", "text": "plain"});
+        assert_eq!(
+            parse_action(body),
+            Some(AgentAction::Send {
+                text: "plain".into(),
+                mentions: vec![]
+            })
+        );
+    }
+
+    /// The edit / unsend actions parse with their aliases; edit requires
+    /// text (the new content), unsend does not.
+    #[test]
+    fn edit_and_unsend_actions_parse() {
+        // Edit with an explicit target.
+        let body = serde_json::json!({
+            "action": "edit",
+            "text": "corrected wording",
+            "target_guid": "MSG-GUID"
+        });
+        assert_eq!(
+            parse_action(body),
+            Some(AgentAction::Edit {
+                text: "corrected wording".into(),
+                mentions: vec![],
+                target_guid: Some("MSG-GUID".into()),
+            })
+        );
+        // Edit aliases.
+        for name in ["edit", "modify", "amend"] {
+            let body = serde_json::json!({"action": name, "text": "x"});
+            assert!(
+                matches!(parse_action(body), Some(AgentAction::Edit { .. })),
+                "alias {name} should parse as the edit action"
+            );
+        }
+        // Edit without text is skipped (no content to edit it to).
+        let body = serde_json::json!({"action": "edit"});
+        assert_eq!(parse_action(body), None);
+        // Unsend with and without a target.
+        let body = serde_json::json!({"action": "unsend", "target_guid": "MSG-GUID"});
+        assert_eq!(
+            parse_action(body),
+            Some(AgentAction::Unsend {
+                target_guid: Some("MSG-GUID".into())
+            })
+        );
+        for name in ["unsend", "delete", "recall", "remove_message"] {
+            let body = serde_json::json!({"action": name});
+            assert_eq!(
+                parse_action(body),
+                Some(AgentAction::Unsend { target_guid: None }),
+                "alias {name} should parse as the unsend action"
+            );
+        }
+    }
+
+    /// Message events (edit / unsend) reach the webhook payload as `event`,
+    /// and the OpenAI prompt says what happened and to which message.
+    #[test]
+    fn event_triggers_reach_payload_and_prompt() {
+        // Generic payload: an unsend trigger carries the event.
+        let mut m = inbound("EVENT-ENV");
+        m.text = None;
+        m.event = Some(crate::transport::MessageEventInfo {
+            kind: "unsend".into(),
+            target_guid: "TARGET-GUID".into(),
+        });
+        let p = generic_payload(&m, "");
+        assert_eq!(p["event"]["kind"], "unsend");
+        assert_eq!(p["event"]["target_guid"], "TARGET-GUID");
+        assert!(p["text"].is_null());
+
+        // OpenAI prompt: the unsend line + the target guid line.
+        let pr = openai_prompt(&m);
+        assert!(pr.contains("unsent a message"), "{pr}");
+        assert!(
+            pr.contains("Unsent message guid: TARGET-GUID"),
+            "{pr}"
+        );
+
+        // An edit trigger: text carries the new content, prompt says so.
+        let mut m = inbound("EVENT-ENV2");
+        m.text = Some("the new wording".into());
+        m.event = Some(crate::transport::MessageEventInfo {
+            kind: "edit".into(),
+            target_guid: "TARGET-GUID2".into(),
+        });
+        let pr = openai_prompt(&m);
+        assert!(
+            pr.contains("edited a message to \"the new wording\""),
+            "{pr}"
+        );
+        assert!(
+            pr.contains("Edited message guid: TARGET-GUID2"),
+            "{pr}"
         );
     }
 
@@ -1027,6 +1303,7 @@ mod tests {
                     target_guid: "H-TARGET".into(),
                     target_text: Some("hi there".into()),
                 }),
+                event: None,
             },
             HistoryMessage {
                 sender: Some("bob@example.com".into()),
@@ -1042,6 +1319,7 @@ mod tests {
                     data_base64: None,
                 }],
                 reaction: None,
+                event: None,
             },
         ];
         let p = openai_prompt(&m);

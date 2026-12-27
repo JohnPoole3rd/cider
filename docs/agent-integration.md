@@ -22,6 +22,7 @@ bridge**.
   "is_owner": true,
   "owner_addresses": ["+14155551234"],
   "reaction": null,
+  "event": null,
   "attachments": [
     {
       "mime": "image/jpeg",
@@ -39,6 +40,7 @@ bridge**.
       "guid": "1AA...",
       "is_from_me": false,
       "reaction": null,
+      "event": null,
       "attachments": []
     }
   ],
@@ -59,7 +61,7 @@ call. Empty string when unset. With `agent.provider: openai` the same text is
 appended to the system message instead (after the action contract), since
 chat-completions endpoints have no per-field convention.
 
-### Reactions and attachments
+### Reactions, attachments, and message events
 
 - **`reaction`** — set when the trigger is a *tapback* (someone reacting to a
   message instead of writing one); `text` is then null. Fields: `reaction`
@@ -70,6 +72,14 @@ chat-completions endpoints have no per-field convention.
   engage the bot like any message: a tapback on one of the bot's messages (or
   inside an open conversation window / DM) is forwarded, and the agent decides
   whether to say something again or stay silent (`none`).
+- **`event`** — set when the trigger is a *message event*: someone **editing**
+  or **unsending** a message. Fields: `kind` (`"edit"` | `"unsend"`) and
+  `target_guid` (the guid of the changed message — the natural `target_guid`
+  for an `edit`/`unsend`/`reply`/`react` action). For edits, `text` carries
+  the message's **new** content; unsends carry no text. Events engage the bot
+  like any message (an event on one of the bot's own messages wakes it even
+  after the conversation window lapsed), so the agent can decide whether to
+  act on the change or stay silent.
 - **`attachments`** — the message's images/video/audio/files (empty array for
   plain text). Each carries `mime`, `uti`, `name` (when the sender's client
   provided one), and `size` in bytes. Image and audio attachments (up to 25 MB
@@ -99,15 +109,24 @@ Recognized actions: `send` (the default — plain text), `none` (deliberately
 stay silent), `react` (tapback: `love`/`like`/`dislike`/`laugh`/`emphasize`/
 `question` or an emoji), `reply` (quoted reply — use only when quoting the
 target adds clarity, e.g. answering one specific message in a busy group; in a
-1:1 chat `send` is almost always better), `poll`
-(`question` + `options`), and `vcard` (share the bot's generated contact
-card — configured under `vcard:` in config.yaml; the card carries the bot's
-name, its iMessage address, and an optional photo, and lands as a tappable
-"Add to Contacts" card). `react`/`reply` accept an optional `target_guid` —
-any guid from `context`, or omit it to act on the message that triggered this
-call (for a reaction trigger, the reacted-to message). **Several actions in one turn**: return a JSON array of action objects
-(or `{"actions": [...]}`) and they're performed in order — e.g. react to a
-message *and* reply to it.
+1:1 chat `send` is almost always better), `edit` (replace a message's content
+in place — it keeps its guid; `text` is the new content), `unsend` (remove a
+message from the chat), `poll` (`question` + `options`), and `vcard` (share
+the bot's generated contact card — configured under `vcard:` in config.yaml;
+the card carries the bot's name, its iMessage address, and an optional photo,
+and lands as a tappable "Add to Contacts" card). `react`/`reply`/`edit`/
+`unsend` accept an optional `target_guid` — any guid from `context`, or omit it
+to act on the message that triggered this call (for a reaction trigger, the
+reacted-to message; for an edit/unsend event trigger, the changed message).
+
+**@mentions**: `send`, `reply`, and `edit` accept an optional `mentions` array
+— each entry `{"text": "@John", "address": "john@example.com"}` highlights
+every occurrence of `text` in the message as a tappable iMessage mention
+carrying `address` (a mail or phone handle; `mailto:`/`tel:` prefixes are
+optional, and alias keys `name`/`email`/`handle` also parse). Mentions whose
+`text` never appears in the message are silently skipped. **Several actions in
+one turn**: return a JSON array of action objects (or `{"actions": [...]}`) and
+they're performed in order — e.g. react to a message *and* reply to it.
 
 The bridge sends the resulting action(s) back over iMessage (to the same
 `chat_id`), and keeps the chat's typing indicator lit while the agent works.

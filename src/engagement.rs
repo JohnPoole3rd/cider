@@ -6,7 +6,8 @@
 //!   1. a whole-word **wake word** ("cider, what time is it?"),
 //!   2. an **inline reply** to one of the bot's own messages — including a
 //!      **tapback reaction** on one (a reaction carries the reacted-to
-//!      message's guid as its reply target),
+//!      message's guid as its reply target) or an **edit / unsend** of one
+//!      (the event carries the changed message's guid as its target),
 //!   3. any **1:1 DM** (the sender is already talking directly to it),
 //!
 //! and once woken in a chat, it stays engaged for a **sliding conversation
@@ -14,9 +15,9 @@
 //! wake word again, so a conversation can continue naturally ("what about
 //! tomorrow?" needs no name). Every engaging message extends the window.
 //!
-//! Text, attachments (images/files), and reactions all count as message
-//! content — an image-only or reaction-only message engages like a written
-//! one would.
+//! Text, attachments (images/files), reactions, and message events (edits /
+//! unsends) all count as message content — an image-only, reaction-only, or
+//! event-only message engages like a written one would.
 //!
 //! Messages that don't engage are silently dropped — no webhook call, no
 //! reply — but the bot's device still acknowledges them (receipts, see
@@ -124,11 +125,14 @@ impl EngagementGate {
             }
         }
 
-        // A message has *content* if it carries text, attachments, or is a
-        // tapback reaction — an image-only or reaction-only message still
-        // engages (a photo is a message; so is a ❤️ on one of the bot's).
+        // A message has *content* if it carries text, attachments, is a
+        // tapback reaction, or is a message event (edit / unsend) — an
+        // image-only, reaction-only, or event-only message still engages (a
+        // photo is a message; so is a ❤️ on one of the bot's; so is someone
+        // changing or removing one).
         let has_text = m.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
-        let has_content = has_text || !m.attachments.is_empty() || m.reaction.is_some();
+        let has_content =
+            has_text || !m.attachments.is_empty() || m.reaction.is_some() || m.event.is_some();
 
         // 1. Conversation window already open for this chat? Keep it open
         //    (sliding) and engage — no wake word needed.
@@ -222,6 +226,7 @@ mod tests {
             timestamp: None,
             attachments: Vec::new(),
             reaction: None,
+            event: None,
             is_owner: false,
             owner_addresses: Vec::new(),
             history: Vec::new(),
@@ -515,6 +520,63 @@ mod tests {
             g.decide_at(&rx, t0),
             Engagement::Engage,
             "reaction to a bot message must engage"
+        );
+    }
+
+    /// Message events (edit / unsend) count as content and engage via the
+    /// inline-reply rule when they target one of the bot's own messages —
+    /// even with no text at all (unsend), and even after the conversation
+    /// window has lapsed.
+    #[test]
+    fn edit_and_unsend_events_are_wakeable() {
+        let t0 = Instant::now();
+        let expired = t0 + Duration::from_secs(301); // note_bot_send's window lapsed
+
+        // An edit of one of the bot's messages engages.
+        let mut g = gate(&["cider"]);
+        g.note_bot_send(1, "BOT-MSG", t0);
+        let mut edit = msg(1, true, "corrected text");
+        edit.event = Some(crate::transport::MessageEventInfo {
+            kind: "edit".into(),
+            target_guid: "BOT-MSG".into(),
+        });
+        edit.reply_guid = Some("BOT-MSG".into()); // transport sets this for events
+        assert_eq!(
+            g.decide_at(&edit, expired),
+            Engagement::Engage,
+            "an edit of a bot message must engage"
+        );
+
+        // An unsend of one of the bot's messages — no text at all — engages
+        // too: the event itself is the content.
+        let mut g = gate(&["cider"]);
+        g.note_bot_send(2, "BOT-MSG2", t0);
+        let mut un = msg(2, true, "");
+        un.text = None;
+        un.event = Some(crate::transport::MessageEventInfo {
+            kind: "unsend".into(),
+            target_guid: "BOT-MSG2".into(),
+        });
+        un.reply_guid = Some("BOT-MSG2".into());
+        assert_eq!(
+            g.decide_at(&un, expired),
+            Engagement::Engage,
+            "an unsend of a bot message must engage"
+        );
+
+        // An edit of *someone else's* message, with no window open and no
+        // wake word in the new text, stays quiet.
+        let mut g = gate(&["cider"]);
+        let mut other = msg(3, true, "minor typo fix");
+        other.event = Some(crate::transport::MessageEventInfo {
+            kind: "edit".into(),
+            target_guid: "SOMEONE-ELSES-GUID".into(),
+        });
+        other.reply_guid = Some("SOMEONE-ELSES-GUID".into());
+        assert_eq!(
+            g.decide_at(&other, t0),
+            Engagement::Skip,
+            "an edit of a non-bot message must not engage"
         );
     }
 }

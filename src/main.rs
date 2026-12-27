@@ -281,9 +281,9 @@ async fn cmd_run() -> Result<()> {
 
 /// The bridge's basic filtering policy: skip the bot's own
 /// echo, honor group_only + chat_filter, and require *some* content — text,
-/// attachments, or a tapback reaction (an image-only or reaction-only
-/// message is still a message). (Security + engagement gating happens after
-/// this, in the forwarder.)
+/// attachments, a tapback reaction, or a message event (edit / unsend; an
+/// image-only, reaction-only, or event-only message is still a message).
+/// (Security + engagement gating happens after this, in the forwarder.)
 fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
     if cfg.filtering.skip_from_me && m.is_from_me {
         return false;
@@ -295,7 +295,7 @@ fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
         return false;
     }
     let has_text = m.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
-    has_text || !m.attachments.is_empty() || m.reaction.is_some()
+    has_text || !m.attachments.is_empty() || m.reaction.is_some() || m.event.is_some()
 }
 
 #[cfg(test)]
@@ -318,15 +318,17 @@ mod tests {
             timestamp: None,
             attachments: Vec::new(),
             reaction: None,
+            event: None,
             is_owner: false,
             owner_addresses: Vec::new(),
             history: Vec::new(),
         }
     }
 
-    /// The basic filter passes anything with *content*: text, attachments, or
-    /// a tapback reaction — an image-only or reaction-only message must reach
-    /// the security + engagement gates like a written one would.
+    /// The basic filter passes anything with *content*: text, attachments, a
+    /// tapback reaction, or a message event (edit / unsend) — an image-only,
+    /// reaction-only, or event-only message must reach the security +
+    /// engagement gates like a written one would.
     #[test]
     fn should_forward_accepts_text_attachments_and_reactions() {
         let mut cfg = SidecarConfig::default();
@@ -351,6 +353,13 @@ mod tests {
             target_text: None,
         });
         assert!(should_forward(&cfg, &rx), "reaction-only message must pass");
+        // Event-only (no text): an unsend is still an event.
+        let mut ev = msg(None);
+        ev.event = Some(crate::transport::MessageEventInfo {
+            kind: "unsend".into(),
+            target_guid: "TARGET".into(),
+        });
+        assert!(should_forward(&cfg, &ev), "event-only message must pass");
         // Nothing at all: drop.
         assert!(!should_forward(&cfg, &msg(None)), "contentless message must drop");
         // Blank text only: drop.
