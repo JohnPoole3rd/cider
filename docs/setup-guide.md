@@ -127,7 +127,6 @@ Wants=network-online.target
 Type=simple
 User=john
 Environment=CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage
-Environment=CIDER_HW_IDENTITY=/home/john/imessage-bridge/hardware-identity.json
 ExecStart=/home/john/imessage-bridge/target/release/cider run
 Restart=on-failure
 RestartSec=5

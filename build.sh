@@ -189,6 +189,6 @@ echo
 echo "Built: $BIN"
 echo
 echo "Next:"
-echo "  1. fabricate a device identity:  $BIN init --seed mybot --out hardware-identity.json"
-echo "  2. sign in + run:                CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage \\"
-echo "                                     CIDER_HW_IDENTITY=hardware-identity.json $BIN run"
+echo "  sign in + run (the FIRST run prompts at the TTY for Apple ID + password +"
+echo "  2FA; the device identity is fabricated automatically into the state dir):"
+echo "    CIDER_AGENT_WEBHOOK_URL=http://localhost:8080/imessage $BIN run"

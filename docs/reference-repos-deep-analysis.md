@@ -342,9 +342,10 @@ log-and-drop), and a seen-`guid` set (hermes keeps `MAX_SEEN_KEYS = 16_384` for 
 `to_inbound` (`transport.rs`, ~line 585) always sets `is_from_me: false`, so
 `should_forward`'s `cfg.skip_from_me` check (`main.rs:204`) can never fire. If the bot's own
 sent messages echo back over APNs (they can — the device is registered), the agent will see the
-bot talking to itself and may reply to its own message → loop risk in a busy group. Fix: set the
-flag from the message's own metadata (compare `inst.sender` against `my_handles`, or use
-rustpush's from-me indication if present in `MessageInst`).
+bot talking to itself and may reply to its own message → loop risk in a busy group. Fix
+(implemented): flag from-me from the message's own metadata (compare `inst.sender` against
+`my_handles`), and drop own-message echoes unconditionally in `should_forward` — not a
+config knob.
 
 ### P2-10 — Retryable-error list misses the documented GSA throttle family
 
