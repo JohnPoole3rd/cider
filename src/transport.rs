@@ -1811,6 +1811,7 @@ impl ImessageTransport {
         // engages — engagement is decided downstream in the forwarder).
         let send_delivery = self.cfg.receipts.delivery;
         let send_read = self.cfg.receipts.read;
+        let receipts_in_groups = self.cfg.receipts.groups;
         let group_only = self.cfg.filtering.group_only;
         let chat_filter = self.cfg.filtering.chat_filter.clone();
         // History snapshot (config `history:`): the pump keeps a per-chat
@@ -1856,10 +1857,12 @@ impl ImessageTransport {
                                 }
                                 // Acknowledge the message with delivery/read
                                 // receipts so senders see "Delivered"/"Read" —
-                                // proof the daemon actually got it. Echoes of
-                                // the bot's own sends are not acknowledged.
+                                // proof the daemon actually got it. Group
+                                // acks are gated by `receipts.groups`; echoes
+                                // of the bot's own sends are not acknowledged.
                                 if (send_delivery || send_read)
                                     && !inbound.is_from_me
+                                    && (receipts_in_groups || !inbound.is_group)
                                     && (!group_only || inbound.is_group)
                                     && (chat_filter.is_empty()
                                         || chat_filter.contains(&inbound.chat_id))

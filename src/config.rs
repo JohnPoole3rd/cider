@@ -273,6 +273,10 @@ pub struct ReceiptsConfig {
     pub delivery: bool,
     /// Send a read receipt (c=102) for received messages.
     pub read: bool,
+    /// Also acknowledge group-chat messages; when false, receipts go out
+    /// for 1:1 chats only (group receipts are barely visible to members
+    /// anyway).
+    pub groups: bool,
 }
 
 impl Default for ReceiptsConfig {
@@ -280,6 +284,7 @@ impl Default for ReceiptsConfig {
         Self {
             delivery: true,
             read: true,
+            groups: true,
         }
     }
 }
@@ -406,6 +411,9 @@ impl SidecarConfig {
         if let Some(v) = env_bool("CIDER_READ_RECEIPT") {
             self.receipts.read = v;
         }
+        if let Some(v) = env_bool("CIDER_GROUP_RECEIPTS") {
+            self.receipts.groups = v;
+        }
     }
 }
 
@@ -491,6 +499,7 @@ security:
 
 receipts:
   read: false
+  groups: false
 "#;
         let cfg = SidecarConfig::from_yaml(yaml).expect("yaml parses");
         assert_eq!(cfg.device.name, "cider");
@@ -509,6 +518,7 @@ receipts:
         assert_eq!(cfg.security.allowed_senders, vec!["david@example.com"]);
         assert!(!cfg.receipts.read);
         assert!(cfg.receipts.delivery); // default kept
+        assert!(!cfg.receipts.groups);
         // Untouched sections keep their defaults.
         assert!(cfg.engagement.require_wake_word);
         assert!(cfg.engagement.dm_always_engages);
@@ -536,6 +546,9 @@ receipts:
         assert!(cfg.vcard.enabled);
         assert_eq!(cfg.vcard.name, "Cider");
         assert!(cfg.receipts.delivery && cfg.receipts.read);
+        // Group acks ship on by default; set `receipts.groups: false` for
+        // 1:1-only receipts.
+        assert!(cfg.receipts.groups);
     }
 
     /// A typo'd key is a hard error (deny_unknown_fields) rather than being

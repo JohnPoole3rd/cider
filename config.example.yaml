@@ -47,3 +47,4 @@ security:
 receipts:
   delivery: true                          # send Delivered receipts back
   read: true                              # send Read receipts back
+  groups: true                            # also ack group chats; false = 1:1 only
