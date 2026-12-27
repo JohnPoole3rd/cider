@@ -26,7 +26,7 @@ pub struct SidecarConfig {
     pub agent: AgentConfig,
     pub filtering: FilteringConfig,
     pub engagement: EngagementConfig,
-    pub context: ContextConfig,
+    pub history: HistoryConfig,
     pub vcard: VCardConfig,
     pub security: SecurityConfig,
     pub receipts: ReceiptsConfig,
@@ -175,26 +175,28 @@ impl Default for EngagementConfig {
     }
 }
 
-/// Recent-conversation context: when enabled, each webhook POST also carries
-/// the chat's recent messages (oldest first, each with its guid) so the agent
-/// knows what was said before — and can react to / quote-reply to specific
-/// past messages instead of only the one that triggered it.
+/// The chat's recent-message history: recorded always (edit/unsend events
+/// resolve their chat from it), and — when `context` is on — attached to each
+/// webhook POST (oldest first, each entry with its guid) so the agent knows
+/// what was said before and can react to / quote-reply to specific past
+/// messages instead of only the one that triggered it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ContextConfig {
-    /// Include recent chat history in the agent payload (default false —
-    /// off means the agent only ever sees the triggering message).
-    pub enabled: bool,
+pub struct HistoryConfig {
+    /// Include the recent-message history in the agent payload (default false
+    /// — off means the agent only ever sees the triggering message; the
+    /// history is still recorded for edit/unsend resolution either way).
+    pub context: bool,
     /// How far back to look, in seconds (e.g. 86400 = the past day).
     pub lookback_s: u64,
-    /// Cap on how many recent messages are included; the newest are kept.
+    /// Cap on how many recent messages are kept; the newest are kept.
     pub max_messages: usize,
 }
 
-impl Default for ContextConfig {
+impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            context: false,
             lookback_s: 3600,
             max_messages: 50,
         }
@@ -396,14 +398,14 @@ impl SidecarConfig {
             self.engagement.respond_to_replies = v;
         }
 
-        if let Some(v) = env_bool("CIDER_CONTEXT_ENABLED") {
-            self.context.enabled = v;
+        if let Some(v) = env_bool("CIDER_HISTORY_CONTEXT") {
+            self.history.context = v;
         }
-        if let Some(v) = env_u64("CIDER_CONTEXT_LOOKBACK_S") {
-            self.context.lookback_s = v;
+        if let Some(v) = env_u64("CIDER_HISTORY_LOOKBACK_S") {
+            self.history.lookback_s = v;
         }
-        if let Some(v) = env::var("CIDER_CONTEXT_MAX_MESSAGES").ok().and_then(|v| v.trim().parse().ok()) {
-            self.context.max_messages = v;
+        if let Some(v) = env::var("CIDER_HISTORY_MAX_MESSAGES").ok().and_then(|v| v.trim().parse().ok()) {
+            self.history.max_messages = v;
         }
 
         if let Some(v) = env_bool("CIDER_VCARD_ENABLED") {
@@ -506,8 +508,8 @@ engagement:
   wake_words: ["cider", "hey cider"]
   window_s: 600
 
-context:
-  enabled: true
+history:
+  context: true
   lookback_s: 86400
   max_messages: 100
 
@@ -533,9 +535,9 @@ resilience:
         assert!(!cfg.filtering.group_only);
         assert_eq!(cfg.engagement.wake_words, vec!["cider", "hey cider"]);
         assert_eq!(cfg.engagement.window_s, 600);
-        assert!(cfg.context.enabled);
-        assert_eq!(cfg.context.lookback_s, 86400);
-        assert_eq!(cfg.context.max_messages, 100);
+        assert!(cfg.history.context);
+        assert_eq!(cfg.history.lookback_s, 86400);
+        assert_eq!(cfg.history.max_messages, 100);
         assert!(cfg.vcard.enabled);
         assert_eq!(cfg.vcard.name, "Cider Bot");
         assert_eq!(cfg.security.owner_addresses, vec!["john@example.com"]);
@@ -562,10 +564,11 @@ resilience:
         assert!(cfg.filtering.skip_from_me);
         assert_eq!(cfg.engagement.wake_words, vec!["cider"]);
         assert_eq!(cfg.engagement.window_s, 300);
-        // Context is opt-in: off by default, with a 1h window / 50-message cap.
-        assert!(!cfg.context.enabled);
-        assert_eq!(cfg.context.lookback_s, 3600);
-        assert_eq!(cfg.context.max_messages, 50);
+        // Attaching the history to the payload is opt-in: off by default,
+        // with a 1h window / 50-message cap.
+        assert!(!cfg.history.context);
+        assert_eq!(cfg.history.lookback_s, 3600);
+        assert_eq!(cfg.history.max_messages, 50);
         // The contact card ships enabled under a default name.
         assert!(cfg.vcard.enabled);
         assert_eq!(cfg.vcard.name, "Cider");

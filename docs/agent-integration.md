@@ -49,9 +49,10 @@ bridge**.
 ```
 
 `context` is the chat's recent messages (oldest first, unix-seconds timestamps),
-present when the `context:` config section is enabled — each entry carries its
+present when `history.context` is on in the config — each entry carries its
 `guid` so the agent can react to or quote-reply to a *specific past message*.
-It's empty when the feature is off. Context entries can also be attachment-only
+It's empty when the toggle is off (the history is still recorded either way —
+edit/unsend events resolve their chat from it). Context entries can also be attachment-only
 messages or tapback reactions (`reaction` set, `text` null); their attachment
 metadata is included but the base64 bytes ride only on the triggering message.
 The bot's **own** actions are recorded too — its sends, edits, unsends, and

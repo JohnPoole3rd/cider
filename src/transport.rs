@@ -132,8 +132,8 @@ pub struct MessageEventInfo {
 }
 
 /// One recent message in a chat's history — the conversation context the pump
-/// attaches to each inbound message when `context.enabled` (see `agent.rs` for
-/// how it reaches the webhook payload / prompt).
+/// attaches to each inbound message when `history.context` is on (see
+/// `agent.rs` for how it reaches the webhook payload / prompt).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryMessage {
     /// The sender's handle (email or phone); None for synthetic events.
@@ -224,8 +224,8 @@ pub struct InboundMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_addresses: Vec<String>,
     /// The chat's recent messages (oldest first), attached by the pump when
-    /// `context.enabled` — the agent's conversation context. Empty when the
-    /// context feature is off.
+    /// `history.context` is on — the agent's conversation context. Empty when
+    /// the context feature is off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryMessage>,
 }
@@ -1814,12 +1814,13 @@ impl ImessageTransport {
         let skip_from_me = self.cfg.filtering.skip_from_me;
         let group_only = self.cfg.filtering.group_only;
         let chat_filter = self.cfg.filtering.chat_filter.clone();
-        // Conversation-context snapshot (config `context:`): the pump keeps a
-        // per-chat recent-message history and attaches the window to each
-        // inbound message, so the agent sees what was said before.
-        let ctx_enabled = self.cfg.context.enabled;
-        let ctx_lookback_s = self.cfg.context.lookback_s;
-        let ctx_max = self.cfg.context.max_messages;
+        // History snapshot (config `history:`): the pump keeps a per-chat
+        // recent-message history and — when `history.context` is on — attaches
+        // the window to each inbound message, so the agent sees what was said
+        // before.
+        let hist_context = self.cfg.history.context;
+        let hist_lookback_s = self.cfg.history.lookback_s;
+        let hist_max = self.cfg.history.max_messages;
         // Shared per-chat history: the pump records inbound messages into it,
         // and the send methods record the bot's own actions into it too.
         let history = self.history.clone();
@@ -1839,17 +1840,18 @@ impl ImessageTransport {
                                 // history: edit/unsend events resolve their
                                 // chat by finding the target guid in it, and
                                 // the agent's context window (when
-                                // `context.enabled`) reads the same entries.
+                                // `history.context` is on) reads the same
+                                // entries.
                                 {
                                     let mut history = history.lock().unwrap();
                                     let window = push_history(
                                         &mut history,
                                         &inbound,
                                         now_ms(),
-                                        ctx_lookback_s,
-                                        ctx_max,
+                                        hist_lookback_s,
+                                        hist_max,
                                     );
-                                    if ctx_enabled {
+                                    if hist_context {
                                         inbound.history = window;
                                     }
                                 }
@@ -1899,8 +1901,8 @@ impl ImessageTransport {
         trim_history(
             entries,
             now,
-            self.cfg.context.lookback_s,
-            self.cfg.context.max_messages,
+            self.cfg.history.lookback_s,
+            self.cfg.history.max_messages,
         );
     }
 }
@@ -2260,7 +2262,8 @@ async fn to_inbound(
         is_owner: false,
         owner_addresses: Vec::new(),
         // Conversation context is attached by the pump (see spawn_pump) when
-        // `context.enabled`; empty here so a disabled feature costs nothing.
+        // `history.context` is on; empty here so a disabled feature costs
+        // nothing.
         history: Vec::new(),
     })
 }
