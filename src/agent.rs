@@ -140,10 +140,19 @@ impl AgentClient {
                 return None;
             }
         };
-        let body: Value = match resp.json().await {
-            Ok(v) => v,
+        let text = match resp.text().await {
+            Ok(t) => t,
             Err(e) => {
-                log::error!("agent returned bad JSON: {e}");
+                log::error!("agent webhook error: {e}");
+                return None;
+            }
+        };
+        // Lenient parse: a webhook reply may carry raw newlines inside its
+        // JSON strings, which strict parsing rejects.
+        let body = match parse_json_lenient(&text) {
+            Some(v) => v,
+            None => {
+                log::error!("agent reply is not valid JSON");
                 return None;
             }
         };
@@ -332,6 +341,8 @@ fn openai_system() -> &'static str {
      input_audio content parts) — look at them before replying; other \
      attachments (files, oversized media) are described in the text by name, \
      type, and size.\n\
+     - In JSON strings, escape line breaks as \\n — a literal newline makes \
+     the JSON invalid.\n\
      Keep replies concise — this is a chat, not an essay."
 }
 
@@ -521,6 +532,51 @@ fn openai_prompt(m: &InboundMessage) -> String {
 /// optional `action` key (falling back to the legacy `text`/`reply`/`message`
 /// keys = a plain send), or several actions at once via a JSON array or an
 /// `{"actions": [...]}` object.
+/// Parse `s` as JSON, tolerating raw control characters inside strings:
+/// LLMs frequently emit literal newlines (or tabs) inside `text` values,
+/// which strict JSON rejects. On a first-pass failure, escape the raw control
+/// characters inside strings (`\n`, `\t`, `\r`, `\uXXXX`) and retry once — so
+/// a sloppily-formatted action still parses as an action instead of falling
+/// back to sending the raw JSON blob as the message.
+fn parse_json_lenient(s: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        return Some(v);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in s.chars() {
+        if escaped {
+            // The character after a backslash is part of an escape sequence;
+            // pass it through untouched.
+            out.push(c);
+            escaped = false;
+        } else if in_string {
+            match c {
+                '\\' => {
+                    out.push(c);
+                    escaped = true;
+                }
+                '"' => {
+                    out.push(c);
+                    in_string = false;
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        } else if c == '"' {
+            out.push(c);
+            in_string = true;
+        } else {
+            out.push(c);
+        }
+    }
+    serde_json::from_str::<Value>(&out).ok()
+}
+
 fn parse_generic_reply(body: Value) -> Option<AgentAction> {
     match body {
         Value::String(s) if !s.trim().is_empty() => Some(AgentAction::Send {
@@ -537,7 +593,8 @@ fn parse_generic_reply(body: Value) -> Option<AgentAction> {
 /// Accept an OpenAI chat-completions reply: `choices[0].message.content`. The
 /// content may be plain text (sent as-is) or JSON — a single action object, a
 /// JSON array of action objects, or an `{"actions": [...]}` wrapper (sometimes
-/// wrapped in a ```json fence) — try JSON first, fall back to plain text.
+/// wrapped in a ```json fence) — try JSON first (leniently: raw newlines inside
+/// strings are repaired), fall back to plain text.
 fn parse_openai_reply(body: Value) -> Option<AgentAction> {
     let content = body
         .get("choices")?
@@ -554,7 +611,7 @@ fn parse_openai_reply(body: Value) -> Option<AgentAction> {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+    if let Some(v) = parse_json_lenient(candidate) {
         if let Some(actions) = parse_actions(v) {
             if let Some(action) = actions_to_action(actions) {
                 return Some(action);
@@ -902,6 +959,54 @@ mod tests {
             }
             other => panic!("expected a React action, got {other:?}"),
         }
+    }
+
+    /// A reply whose JSON carries a literal newline inside `text` (the classic
+    /// LLM quirk) still parses — the raw newline becomes a paragraph break
+    /// instead of the whole blob being sent as the message.
+    #[test]
+    fn parse_openai_reply_repairs_raw_newlines_in_json() {
+        let content = "{\"action\":\"send\",\"text\":\"step 1: find something alive.\nhonestly the boring half\"}";
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": content
+                }
+            }]
+        });
+        assert_eq!(
+            parse_openai_reply(body),
+            Some(AgentAction::Send {
+                text: "step 1: find something alive.\nhonestly the boring half".into(),
+                mentions: vec![]
+            })
+        );
+    }
+
+    /// `parse_json_lenient` leaves valid JSON untouched, repairs raw control
+    /// characters inside strings, and does not disturb escape sequences.
+    #[test]
+    fn parse_json_lenient_escapes_raw_control_chars() {
+        // Valid JSON: unchanged.
+        assert_eq!(
+            parse_json_lenient(r#"{"action":"send","text":"hi"}"#),
+            Some(serde_json::json!({"action": "send", "text": "hi"}))
+        );
+        // Raw newline + tab inside a string: repaired.
+        let raw = "{\n  \"text\": \"a\nb\tc\"\n}";
+        assert_eq!(
+            parse_json_lenient(raw),
+            Some(serde_json::json!({"text": "a\nb\tc"}))
+        );
+        // An escaped quote does not end the string, so a later raw newline is
+        // still repaired.
+        let escaped_quote = "{\"text\": \"say \\\"hi\\\"\nbye\"}";
+        assert_eq!(
+            parse_json_lenient(escaped_quote),
+            Some(serde_json::json!({"text": "say \"hi\"\nbye"}))
+        );
+        // Garbage stays garbage.
+        assert_eq!(parse_json_lenient("not json at all"), None);
     }
 
     /// The vcard action parses from its aliases, carrying no fields.
