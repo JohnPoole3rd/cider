@@ -1,3 +1,789 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 8fca5fc..3774f60 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,15 +2,6 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
+-[[package]]
+-name = "addr2line"
+-version = "0.24.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dfbe277e56a376000877090da837660b4427aad530e3028d44e0bffe4f89a1c1"
+-dependencies = [
+- "gimli",
+-]
+-
+ [[package]]
+ name = "adler2"
+ version = "2.0.0"
+@@ -268,21 +259,6 @@ dependencies = [
+  "tokio",
+ ]
+ 
+-[[package]]
+-name = "backtrace"
+-version = "0.3.74"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8d82cb332cdfaed17ae235a638438ac4d4839913cc2af585c3c6746e8f8bee1a"
+-dependencies = [
+- "addr2line",
+- "cfg-if",
+- "libc",
+- "miniz_oxide",
+- "object",
+- "rustc-demangle",
+- "windows-targets 0.52.6",
+-]
+-
+ [[package]]
+ name = "base16ct"
+ version = "0.2.0"
+@@ -313,6 +289,26 @@ version = "1.7.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "89e25b6adfb930f02d1981565a6e5d9c547ac15a96606256d3b59040e5cd4ca3"
+ 
++[[package]]
++name = "bindgen"
++version = "0.71.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5f58bf3d7db68cfbac37cfc485a8d711e87e064c3d0fe0435b92f7a407f9d6b3"
++dependencies = [
++ "bitflags 2.9.1",
++ "cexpr",
++ "clang-sys",
++ "itertools 0.12.1",
++ "log",
++ "prettyplease",
++ "proc-macro2",
++ "quote",
++ "regex",
++ "rustc-hash",
++ "shlex",
++ "syn 2.0.105",
++]
++
+ [[package]]
+ name = "bit-vec"
+ version = "0.9.1"
+@@ -425,6 +421,15 @@ version = "1.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+ 
++[[package]]
++name = "cexpr"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
++dependencies = [
++ "nom",
++]
++
+ [[package]]
+ name = "cfg-if"
+ version = "1.0.0"
+@@ -461,15 +466,24 @@ dependencies = [
+  "inout",
+ ]
+ 
++[[package]]
++name = "clang-sys"
++version = "1.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
++dependencies = [
++ "glob",
++ "libc",
++ "libloading",
++]
++
+ [[package]]
+ name = "clearadi"
+-version = "0.1.0"
++version = "1.0.0"
+ dependencies = [
+- "cc",
+- "deku 0.18.1",
+  "rand 0.8.5",
++ "sha1",
+  "sha2",
+- "thiserror 2.0.18",
+ ]
+ 
+ [[package]]
+@@ -696,38 +710,14 @@ dependencies = [
+  "cipher",
+ ]
+ 
+-[[package]]
+-name = "darling"
+-version = "0.14.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7b750cb3417fd1b327431a470f388520309479ab0bf5e323505daf0290cd3850"
+-dependencies = [
+- "darling_core 0.14.4",
+- "darling_macro 0.14.4",
+-]
+-
+ [[package]]
+ name = "darling"
+ version = "0.20.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "fc7f46116c46ff9ab3eb1597a45688b6715c6e628b5c133e288e709a29bcb4ee"
+ dependencies = [
+- "darling_core 0.20.11",
+- "darling_macro 0.20.11",
+-]
+-
+-[[package]]
+-name = "darling_core"
+-version = "0.14.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "109c1ca6e6b7f82cc233a97004ea8ed7ca123a9af07a8230878fcfda9b158bf0"
+-dependencies = [
+- "fnv",
+- "ident_case",
+- "proc-macro2",
+- "quote",
+- "strsim 0.10.0",
+- "syn 1.0.109",
++ "darling_core",
++ "darling_macro",
+ ]
+ 
+ [[package]]
+@@ -744,24 +734,13 @@ dependencies = [
+  "syn 2.0.105",
+ ]
+ 
+-[[package]]
+-name = "darling_macro"
+-version = "0.14.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a4aab4dbc9f7611d8b55048a3a16d2d010c2c8334e46304b40ac1cc14bf3b48e"
+-dependencies = [
+- "darling_core 0.14.4",
+- "quote",
+- "syn 1.0.109",
+-]
+-
+ [[package]]
+ name = "darling_macro"
+ version = "0.20.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "fc34b93ccb385b40dc71c6fceac4b2ad23662c7eeb248cf10d529b7e055b6ead"
+ dependencies = [
+- "darling_core 0.20.11",
++ "darling_core",
+  "quote",
+  "syn 2.0.105",
+ ]
+@@ -787,28 +766,6 @@ dependencies = [
+  "generic-array",
+ ]
+ 
+-[[package]]
+-name = "deku"
+-version = "0.16.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "819b87cc7a05b3abe3fc38e59b3980a5fd3162f25a247116441a9171d3e84481"
+-dependencies = [
+- "bitvec",
+- "deku_derive 0.16.0",
+-]
+-
+-[[package]]
+-name = "deku"
+-version = "0.18.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a9711031e209dc1306d66985363b4397d4c7b911597580340b93c9729b55f6eb"
+-dependencies = [
+- "bitvec",
+- "deku_derive 0.18.1",
+- "no_std_io2 0.8.1",
+- "rustversion",
+-]
+-
+ [[package]]
+ name = "deku"
+ version = "0.19.1"
+@@ -816,44 +773,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f476a022dcfbb013d1365734a42e05b6aca967ebe0d3bb38170086abd9ea3324"
+ dependencies = [
+  "bitvec",
+- "deku_derive 0.19.1",
+- "no_std_io2 0.9.4",
++ "deku_derive",
++ "no_std_io2",
+  "rustversion",
+ ]
+ 
+-[[package]]
+-name = "deku_derive"
+-version = "0.16.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4e2ca12572239215a352a74ad7c776d7e8a914f8a23511c6cbedddd887e5009e"
+-dependencies = [
+- "darling 0.14.4",
+- "proc-macro-crate 1.3.1",
+- "proc-macro2",
+- "quote",
+- "syn 1.0.109",
+-]
+-
+-[[package]]
+-name = "deku_derive"
+-version = "0.18.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "58cb0719583cbe4e81fb40434ace2f0d22ccc3e39a74bb3796c22b451b4f139d"
+-dependencies = [
+- "darling 0.20.11",
+- "proc-macro-crate 3.4.0",
+- "proc-macro2",
+- "quote",
+- "syn 2.0.105",
+-]
+-
+ [[package]]
+ name = "deku_derive"
+ version = "0.19.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "bb216d425bdf810c165a8ae1649523033e88b5f795480ccec63926295541b084"
+ dependencies = [
+- "darling 0.20.11",
++ "darling",
+  "proc-macro-crate 3.4.0",
+  "proc-macro2",
+  "quote",
+@@ -1377,10 +1308,21 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "gimli"
+-version = "0.31.1"
++name = "glob"
++version = "0.3.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
++checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
++
++[[package]]
++name = "goblin"
++version = "0.10.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "17582616a7718cca54cec18e534a76c7c4aec11a8b9a85695712f262fd15a4c8"
++dependencies = [
++ "log",
++ "plain",
++ "scroll",
++]
+ 
+ [[package]]
+ name = "group"
+@@ -1574,7 +1516,7 @@ dependencies = [
+  "httpdate",
+  "itoa",
+  "pin-project-lite",
+- "socket2",
++ "socket2 0.5.10",
+  "tokio",
+  "tower-service",
+  "tracing",
+@@ -2009,9 +1951,6 @@ name = "lazy_static"
+ version = "1.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+-dependencies = [
+- "spin 0.9.8",
+-]
+ 
+ [[package]]
+ name = "libc"
+@@ -2044,10 +1983,14 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "libm"
+-version = "0.2.15"
++name = "libloading"
++version = "0.8.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f9fbbcab51052fe104eb5e5d351cf728d30a5be1fe14d9be8a3b097481fb97de"
++checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
++dependencies = [
++ "cfg-if",
++ "windows-link 0.2.1",
++]
+ 
+ [[package]]
+ name = "libredox"
+@@ -2229,15 +2172,6 @@ dependencies = [
+  "pin-utils",
+ ]
+ 
+-[[package]]
+-name = "no_std_io2"
+-version = "0.8.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8a3564ce7035b1e4778d8cb6cacebb5d766b5e8fe5a75b9e441e33fb61a872c6"
+-dependencies = [
+- "memchr",
+-]
+-
+ [[package]]
+ name = "no_std_io2"
+ version = "0.9.4"
+@@ -2295,22 +2229,6 @@ dependencies = [
+  "num-traits",
+ ]
+ 
+-[[package]]
+-name = "num-bigint-dig"
+-version = "0.8.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e661dda6640fad38e827a6d4a310ff4763082116fe217f279885c97f511bb0b7"
+-dependencies = [
+- "lazy_static",
+- "libm",
+- "num-integer",
+- "num-iter",
+- "num-traits",
+- "rand 0.8.5",
+- "smallvec",
+- "zeroize",
+-]
+-
+ [[package]]
+ name = "num-conv"
+ version = "0.1.0"
+@@ -2326,17 +2244,6 @@ dependencies = [
+  "num-traits",
+ ]
+ 
+-[[package]]
+-name = "num-iter"
+-version = "0.1.45"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1429034a0490724d0075ebb2bc9e875d6503c3cf69e235a8941aa757d83ef5bf"
+-dependencies = [
+- "autocfg",
+- "num-integer",
+- "num-traits",
+-]
+-
+ [[package]]
+ name = "num-traits"
+ version = "0.2.19"
+@@ -2344,7 +2251,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+ dependencies = [
+  "autocfg",
+- "libm",
+ ]
+ 
+ [[package]]
+@@ -2376,15 +2282,6 @@ dependencies = [
+  "objc",
+ ]
+ 
+-[[package]]
+-name = "object"
+-version = "0.36.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+-dependencies = [
+- "memchr",
+-]
+-
+ [[package]]
+ name = "oid-registry"
+ version = "0.8.1"
+@@ -2438,15 +2335,19 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+ 
+ [[package]]
+ name = "open-absinthe"
+-version = "0.1.0"
++version = "1.0.0"
+ dependencies = [
+- "deku 0.16.0",
++ "base64 0.21.7",
++ "goblin",
++ "log",
+  "rand 0.8.5",
+- "rsa",
++ "rustls 0.23.38",
+  "serde",
++ "serde_json",
+  "sha1",
+- "thiserror 1.0.69",
+- "x509-cert",
++ "sha2",
++ "unicorn-engine",
++ "ureq",
+ ]
+ 
+ [[package]]
+@@ -2634,17 +2535,6 @@ version = "0.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
+ 
+-[[package]]
+-name = "pkcs1"
+-version = "0.7.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
+-dependencies = [
+- "der 0.7.10",
+- "pkcs8",
+- "spki 0.7.3",
+-]
+-
+ [[package]]
+ name = "pkcs7"
+ version = "0.3.0"
+@@ -2671,6 +2561,12 @@ version = "0.3.32"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
+ 
++[[package]]
++name = "plain"
++version = "0.2.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
++
+ [[package]]
+ name = "plist"
+ version = "1.7.1"
+@@ -2889,7 +2785,7 @@ dependencies = [
+  "quinn-udp",
+  "rustc-hash",
+  "rustls 0.23.28",
+- "socket2",
++ "socket2 0.5.10",
+  "thiserror 2.0.18",
+  "tokio",
+  "tracing",
+@@ -2926,7 +2822,7 @@ dependencies = [
+  "cfg_aliases",
+  "libc",
+  "once_cell",
+- "socket2",
++ "socket2 0.5.10",
+  "tracing",
+  "windows-sys 0.59.0",
+ ]
+@@ -3187,7 +3083,7 @@ dependencies = [
+  "wasm-bindgen-futures",
+  "wasm-streams",
+  "web-sys",
+- "webpki-roots",
++ "webpki-roots 0.25.4",
+  "winreg",
+ ]
+ 
+@@ -3236,27 +3132,6 @@ version = "1.0.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
+ 
+-[[package]]
+-name = "rsa"
+-version = "0.9.10"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
+-dependencies = [
+- "const-oid 0.9.6",
+- "digest",
+- "num-bigint-dig",
+- "num-integer",
+- "num-traits",
+- "pkcs1",
+- "pkcs8",
+- "rand_core 0.6.4",
+- "sha1",
+- "signature",
+- "spki 0.7.3",
+- "subtle",
+- "zeroize",
+-]
+-
+ [[package]]
+ name = "rtc-media"
+ version = "0.9.0"
+@@ -3344,12 +3219,6 @@ dependencies = [
+  "url",
+ ]
+ 
+-[[package]]
+-name = "rustc-demangle"
+-version = "0.1.24"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "719b953e2095829ee67db738b3bfa9fa368c94900df327b3f07fe6e794d2fe1f"
+-
+ [[package]]
+ name = "rustc-hash"
+ version = "2.1.2"
+@@ -3425,6 +3294,7 @@ dependencies = [
+  "aws-lc-rs",
+  "log",
+  "once_cell",
++ "ring 0.17.14",
+  "rustls-pki-types",
+  "rustls-webpki 0.103.11",
+  "subtle",
+@@ -3523,7 +3393,7 @@ dependencies = [
+  "cloudkit-derive",
+  "cloudkit-proto",
+  "ctr",
+- "deku 0.19.1",
++ "deku",
+  "flume",
+  "futures",
+  "h3",
+@@ -3567,6 +3437,8 @@ dependencies = [
+  "thiserror 1.0.69",
+  "tokio",
+  "tokio-rustls 0.26.4",
++ "tokio-util",
++ "typed-arena",
+  "uuid",
+  "x509-cert",
+  "xml-rs",
+@@ -3615,6 +3487,26 @@ version = "1.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+ 
++[[package]]
++name = "scroll"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c1257cd4248b4132760d6524d6dda4e053bc648c9070b960929bf50cfb1e7add"
++dependencies = [
++ "scroll_derive",
++]
++
++[[package]]
++name = "scroll_derive"
++version = "0.13.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e1a36a382ed65dbcc0ab47fd5e9a94112417ccd34560a392ef3b7b0f0ec39148"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
+ [[package]]
+ name = "sct"
+ version = "0.7.1"
+@@ -3711,6 +3603,7 @@ version = "1.0.140"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "20068b6e96dc6c9bd23e01df8827e6c7e1f2fddd43c21810382803c136b99373"
+ dependencies = [
++ "indexmap",
+  "itoa",
+  "memchr",
+  "ryu",
+@@ -3823,6 +3716,16 @@ dependencies = [
+  "windows-sys 0.52.0",
+ ]
+ 
++[[package]]
++name = "socket2"
++version = "0.6.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
++dependencies = [
++ "libc",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "spin"
+ version = "0.5.2"
+@@ -3924,6 +3827,17 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "syn"
++version = "3.0.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "unicode-ident",
++]
++
+ [[package]]
+ name = "sync_wrapper"
+ version = "0.1.2"
+@@ -4114,31 +4028,30 @@ dependencies = [
+ 
+ [[package]]
+ name = "tokio"
+-version = "1.45.1"
++version = "1.54.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "75ef51a33ef1da925cea3e4eb122833cb377c61439ca401b770f54902b806779"
++checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+ dependencies = [
+- "backtrace",
+  "bytes",
+  "libc",
+  "mio",
+  "parking_lot",
+  "pin-project-lite",
+  "signal-hook-registry",
+- "socket2",
++ "socket2 0.6.5",
+  "tokio-macros",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+ name = "tokio-macros"
+-version = "2.5.0"
++version = "2.7.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6e06d43f1345a3bcd39f6a56dbb7dcab2ba47e68e8ac134855e7e2bdbaf8cab8"
++checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 2.0.105",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -4183,18 +4096,20 @@ dependencies = [
+  "tokio",
+  "tokio-rustls 0.24.1",
+  "tungstenite",
+- "webpki-roots",
++ "webpki-roots 0.25.4",
+ ]
+ 
+ [[package]]
+ name = "tokio-util"
+-version = "0.7.15"
++version = "0.7.20"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "66a539a9ad6d5d281510d5bd368c973d636c02dbf8a67300bfb6b950696ad7df"
++checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+ dependencies = [
+  "bytes",
+  "futures-core",
+  "futures-sink",
++ "futures-util",
++ "libc",
+  "pin-project-lite",
+  "tokio",
+ ]
+@@ -4298,6 +4213,12 @@ dependencies = [
+  "utf-8",
+ ]
+ 
++[[package]]
++name = "typed-arena"
++version = "2.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
++
+ [[package]]
+ name = "typenum"
+ version = "1.18.0"
+@@ -4340,6 +4261,32 @@ dependencies = [
+  "tinyvec",
+ ]
+ 
++[[package]]
++name = "unicorn-engine"
++version = "2.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c16b5d5186d9400cd3bf9f892ed826cb724f69b906bbe66811527df73eaf7a33"
++dependencies = [
++ "bindgen",
++ "cc",
++ "cmake",
++ "pkg-config",
++ "unicorn-engine-sys",
++]
++
++[[package]]
++name = "unicorn-engine-sys"
++version = "2.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "685282714d35a6fbfed0ae14d81bb11c91838bc7a165cac778321679a7bb91d8"
++dependencies = [
++ "bindgen",
++ "cc",
++ "cmake",
++ "heck 0.5.0",
++ "pkg-config",
++]
++
+ [[package]]
+ name = "universal-hash"
+ version = "0.5.1"
+@@ -4362,6 +4309,24 @@ version = "0.9.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+ 
++[[package]]
++name = "ureq"
++version = "2.12.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
++dependencies = [
++ "base64 0.22.1",
++ "flate2",
++ "log",
++ "once_cell",
++ "rustls 0.23.38",
++ "rustls-pki-types",
++ "serde",
++ "serde_json",
++ "url",
++ "webpki-roots 0.26.11",
++]
++
+ [[package]]
+ name = "url"
+ version = "2.5.4"
+@@ -4599,6 +4564,24 @@ version = "0.25.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
+ 
++[[package]]
++name = "webpki-roots"
++version = "0.26.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
++dependencies = [
++ "webpki-roots 1.0.12",
++]
++
++[[package]]
++name = "webpki-roots"
++version = "1.0.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
++dependencies = [
++ "rustls-pki-types",
++]
++
+ [[package]]
+ name = "winapi"
+ version = "0.3.9"
+diff --git a/open-absinthe b/open-absinthe
+--- a/open-absinthe
++++ b/open-absinthe
+@@ -1 +1 @@
+-Subproject commit 1f8dc73a311e7b4d94a868972a6816c8a2c14e44
++Subproject commit 1f8dc73a311e7b4d94a868972a6816c8a2c14e44-dirty
 diff --git a/src/activation.rs b/src/activation.rs
 index d9b2d36..1b5b9c1 100644
 --- a/src/activation.rs
@@ -439,11 +1225,43 @@ index 817a504..149d726 100644
      }
  
      let identity_key = identity.legacy.encode()?;
+diff --git a/src/imessage/aps_client.rs b/src/imessage/aps_client.rs
+index abe6083..8910309 100644
+--- a/src/imessage/aps_client.rs
++++ b/src/imessage/aps_client.rs
+@@ -239,6 +239,7 @@ impl IMClient {
+                 cv_name: None,
+                 sender_guid: None,
+                 after_guid: None,
++                group_version: 0,
+             }), Message::Typing(true, None)).ok())
+         }
+ 
+@@ -289,6 +290,7 @@ impl IMClient {
+                 cv_name: None,
+                 sender_guid: Some(Uuid::new_v4().to_string()),
+                 after_guid: None,
++                group_version: 0,
+             }, &sender, Message::MessageReadOnDevice)).await;
+         }
+ 
 diff --git a/src/imessage/messages.rs b/src/imessage/messages.rs
-index cf9420b..7edf9a4 100644
+index cf9420b..ea6aa62 100644
 --- a/src/imessage/messages.rs
 +++ b/src/imessage/messages.rs
-@@ -1056,6 +1056,21 @@ impl ReactMessage {
+@@ -34,6 +34,11 @@ pub struct ConversationData {
+     pub cv_name: Option<String>,
+     pub sender_guid: Option<String>,
+     pub after_guid: Option<String>,
++    /// Apple's per-conversation membership counter (`pv` on the wire): bumped
++    /// on every membership change. 0 where the push carries no version
++    /// (renames, typing, synthetic events).
++    #[serde(default)]
++    pub group_version: u64,
+ }
+ 
+ impl ConversationData {
+@@ -1056,6 +1061,21 @@ impl ReactMessage {
      }
  }
  
@@ -465,7 +1283,52 @@ index cf9420b..7edf9a4 100644
  #[repr(C)]
  #[derive(Clone, Serialize, Deserialize)]
  pub struct UnsendMessage {
-@@ -2758,7 +2773,7 @@ impl MessageInst {
+@@ -2030,7 +2050,7 @@ impl MessageInst {
+                     id: Uuid::new_v4().to_string().to_uppercase(),
+                     sent_timestamp: 0,
+                     send_delivered: false,
+-                    conversation: Some(ConversationData { participants: vec![], cv_name: None, sender_guid: None, after_guid: None, }),
++                    conversation: Some(ConversationData { participants: vec![], cv_name: None, sender_guid: None, after_guid: None, group_version: 0, }),
+                     message: Message::PermanentDelete(PermanentDeleteMessage {
+                         is_scheduled: true,
+                         target: DeleteTarget::Messages(vec![self.id.clone()]),
+@@ -2559,6 +2579,7 @@ impl MessageInst {
+                     cv_name: loaded.cv_name.clone(),
+                     sender_guid: loaded.sender_guid.clone(),
+                     after_guid: None,
++                    group_version: 0, // typing pushes carry no membership version
+                 }), Message::Typing(loaded.u == Some(true), if let (Some(bid), Some(icon)) = (&loaded.bundle_id, loaded.icon) { Some(TypingApp { 
+                     bundle_id: bid.clone(), 
+                     icon: ungzip(icon.as_ref())?, 
+@@ -2649,6 +2670,7 @@ impl MessageInst {
+                 cv_name: loaded.name,
+                 sender_guid: loaded.sender_guid.clone(),
+                 after_guid: None,
++                group_version: loaded.group_version,
+             }), Message::ChangeParticipants(ChangeParticipantMessage { new_participants: add_prefix(&loaded.target_participants), group_version: loaded.group_version }))
+         }
+         if let Ok(loaded) = plist::from_value::<RawIconChangeMessage>(&value) {
+@@ -2657,6 +2679,7 @@ impl MessageInst {
+                 cv_name: loaded.cv_name.clone(),
+                 sender_guid: loaded.sender_guid.clone(),
+                 after_guid: None,
++                group_version: loaded.group_version,
+             }), Message::IconChange(IconChangeMessage {
+                 file: loaded.new_icon.map(|icon| icon.local_user_info.into()),
+                 group_version: loaded.group_version
+@@ -2694,6 +2717,7 @@ impl MessageInst {
+                 cv_name: loaded.old_name.clone(),
+                 sender_guid: loaded.sender_guid.clone(),
+                 after_guid: None,
++                group_version: 0, // renames carry no membership version
+             }), Message::RenameMessage(RenameMessage { new_name: loaded.new_name.clone() }));
+         }
+         if let Ok(loaded) = plist::from_value::<RawReactMessage>(&value) {
+@@ -2755,10 +2779,11 @@ impl MessageInst {
+                 cv_name: loaded.cv_name.clone(),
+                 sender_guid: loaded.sender_guid.clone(),
+                 after_guid: loaded.after_guid.clone(),
++                group_version: loaded.pv,
              }), Message::React(ReactMessage {
                  to_uuid,
                  to_part,
@@ -474,7 +1337,31 @@ index cf9420b..7edf9a4 100644
                  reaction: msg,
                  embedded_profile: shared_profile,
              }))
-@@ -2947,3 +2962,23 @@ impl fmt::Display for MessageInst {
+@@ -2800,6 +2825,7 @@ impl MessageInst {
+                     cv_name: None, // ha sms sux, can't believe these losers don't have an iPhone
+                     sender_guid: None,
+                     after_guid: None,
++                    group_version: 0, // SMS has no membership version
+                 }),
+                 Message::Message(NormalMessage {
+                     parts,
+@@ -2833,6 +2859,7 @@ impl MessageInst {
+                 cv_name: None, // ha sms sux, can't believe these losers don't have an iPhone
+                 sender_guid: None,
+                 after_guid: loaded.message.reply_to_guid,
++                group_version: 0, // SMS has no membership version
+             }), Message::Message(NormalMessage {
+                 parts,
+                 effect: None, // losers
+@@ -2920,6 +2947,7 @@ impl MessageInst {
+                 cv_name: loaded.cv_name.clone(),
+                 sender_guid: loaded.sender_guid.clone(),
+                 after_guid: loaded.after_guid.clone(),
++                group_version: loaded.pv,
+             }), Message::Message(NormalMessage {
+                 parts,
+                 effect: loaded.effect.clone(),
+@@ -2947,3 +2975,23 @@ impl fmt::Display for MessageInst {
          write!(f, "[{}] '{}'", self.sender.clone().unwrap_or("unknown".to_string()), self.message)
      }
  }
@@ -531,6 +1418,19 @@ index 0b64545..19ca7fe 100644
  
  
  pub struct RegisterMeta {
+diff --git a/src/test.rs b/src/test.rs
+index 50e6eb6..a63d23e 100644
+--- a/src/test.rs
++++ b/src/test.rs
+@@ -171,7 +171,7 @@ async fn handle_record(mut record: IMessageNicknameRecord, client: &IMClient, ph
+         photo.set_record(record, &mut existing).await.unwrap();
+ 
+         client.send(&mut MessageInst::new(
+-            ConversationData { participants: vec!["mailto:tag3@copper.jjtech.dev".to_string()], cv_name: None, sender_guid: None, after_guid: None }, 
++            ConversationData { participants: vec!["mailto:tag3@copper.jjtech.dev".to_string()], cv_name: None, sender_guid: None, after_guid: None, group_version: 0 },
+             "mailto:tag3@copper.jjtech.dev", Message::UpdateProfile(UpdateProfileMessage { profile: Some(existing.unwrap()), share_contacts: false }))).await.unwrap();
+         
+         // fs::write(format!("posters/{stamp}/poster.zip"), &by.package).await.unwrap();
 diff --git a/src/util.rs b/src/util.rs
 index 49cf985..e919566 100644
 --- a/src/util.rs
@@ -717,3 +1617,10 @@ index 49cf985..e919566 100644
  });
  
  pub fn get_nested_value<'s>(val: &'s Value, path: &[&str]) -> Option<&'s Value> {
+diff --git a/third_party/apple-private-apis b/third_party/apple-private-apis
+index b8598d2..645697c 160000
+--- a/third_party/apple-private-apis
++++ b/third_party/apple-private-apis
+@@ -1 +1 @@
+-Subproject commit b8598d2c1656ae73fbe0f1be1b18222ea7cadb0a
++Subproject commit 645697cee421164f947f2aa2e9827ac934f77bbb-dirty
