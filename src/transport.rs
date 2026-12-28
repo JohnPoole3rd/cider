@@ -1941,6 +1941,9 @@ impl ImessageTransport {
         let hist_lookback_s = self.cfg.history.lookback_s;
         let hist_max = self.cfg.history.max_messages;
         let hist_path = self.cfg.device.state_dir.join("history.json");
+        // Tools snapshot (config `tools.auto_rejoin`): re-add the bot
+        // automatically when a push shows it was removed from a group.
+        let auto_rejoin = self.cfg.tools.auto_rejoin;
         // Shared per-chat history: the pump records inbound messages into it,
         // and the send methods record the bot's own actions into it too.
         let history = self.history.clone();
@@ -1982,10 +1985,12 @@ impl ImessageTransport {
                                 // re-adds it immediately (fire-and-forget, like
                                 // receipts): the pushed roster is Apple's ground
                                 // truth, so the rejoin only puts the bot back.
+                                // Gated by `tools.auto_rejoin` (config).
                                 if let (Some(ev), Some(participants)) =
                                     (&inbound.event, &inbound.participants)
                                 {
-                                    if ev.kind == "members"
+                                    if auto_rejoin
+                                        && ev.kind == "members"
                                         && rejoin_roster(participants, &my_handles).is_some()
                                     {
                                         spawn_auto_rejoin(

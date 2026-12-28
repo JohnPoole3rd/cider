@@ -1637,6 +1637,7 @@ mod tests {
             unsend: false,
             vcard: false,
             members: false,
+            auto_rejoin: false,
         };
         // The one enabled tool still parses.
         let body = serde_json::json!({"action": "react", "reaction": "love"});
@@ -1693,6 +1694,7 @@ mod tests {
             unsend: false,
             vcard: false,
             members: true,
+            auto_rejoin: true,
         };
         let some = openai_system(&tools);
         assert!(some.contains("\"action\":\"react\""), "{some}");

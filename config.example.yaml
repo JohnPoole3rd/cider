@@ -57,3 +57,4 @@ tools:
   unsend: true                            # unsend messages
   vcard: true                             # share the bot's contact card
   members: true                           # add / remove people in the chat
+  auto_rejoin: true                       # re-add the bot when removed from a group
