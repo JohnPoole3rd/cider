@@ -1978,6 +1978,26 @@ impl ImessageTransport {
                                         inbound.history = window;
                                     }
                                 }
+                                // A membership change that left the bot out
+                                // re-adds it immediately (fire-and-forget, like
+                                // receipts): the pushed roster is Apple's ground
+                                // truth, so the rejoin only puts the bot back.
+                                if let (Some(ev), Some(participants)) =
+                                    (&inbound.event, &inbound.participants)
+                                {
+                                    if ev.kind == "members"
+                                        && rejoin_roster(participants, &my_handles).is_some()
+                                    {
+                                        spawn_auto_rejoin(
+                                            client.clone(),
+                                            registry.clone(),
+                                            my_handles.clone(),
+                                            inbound.chat_id,
+                                            participants.clone(),
+                                            inbound.chat_name.clone(),
+                                        );
+                                    }
+                                }
                                 // Acknowledge the message with delivery/read
                                 // receipts so senders see "Delivered"/"Read" —
                                 // proof the daemon actually got it. Group
@@ -2193,6 +2213,79 @@ fn spawn_receipts(
             if let Err(e) = client.send(&mut inst).await {
                 log::debug!("read receipt failed: {e}");
             }
+        }
+    });
+}
+
+/// The auto-rejoin decision: if a membership-change roster leaves the bot out,
+/// the target is the pushed members plus the bot added back; `None` = the bot
+/// is already in, so no rejoin. "In" is matched format-insensitively (the same
+/// `handle_key` the rest of the file uses) so URI-scheme drift can't trigger a
+/// spurious re-add.
+fn rejoin_roster(participants: &[String], my_handles: &[String]) -> Option<Vec<String>> {
+    let sender = my_handles.first()?;
+    let present = participants.iter().any(|p| handle_key(p) == handle_key(sender));
+    if present {
+        return None;
+    }
+    let mut roster = participants.to_vec();
+    roster.push(sender.clone());
+    Some(roster)
+}
+
+/// Re-add the bot to a group it was just removed from — fired by a
+/// membership-change push (c=190) whose roster excludes the bot's handle. One
+/// `ChangeParticipants` with the pushed roster plus the bot, under a bumped
+/// group version (the push's version was already adopted into the registry by
+/// `apply_member_change`). The pushed roster is Apple's ground truth, so the
+/// rejoin only puts the bot back — it never fights the group's real
+/// membership. Fire-and-forget (like receipts): on success the registry
+/// reflects the re-added roster, so the next change computes from it.
+fn spawn_auto_rejoin(
+    client: Arc<IMClient>,
+    registry: Arc<Mutex<ChatRegistry>>,
+    my_handles: Vec<String>,
+    chat_id: i64,
+    participants: Vec<String>,
+    cv_name: Option<String>,
+) {
+    tokio::spawn(async move {
+        let Some(sender) = my_handles.first().cloned() else {
+            log::warn!("no sender handle yet; skipping auto-rejoin for chat {chat_id}");
+            return;
+        };
+        // Target roster: the pushed members plus the bot added back (the pump
+        // only calls this when rejoin_roster found the bot absent).
+        let mut roster = participants.clone();
+        roster.push(sender.clone());
+        // The change goes out under a bumped version.
+        let group_version = {
+            let mut reg = registry.lock().unwrap();
+            reg.bump_group_version(chat_id)
+        };
+        // Source conversation: the pushed roster as it stands (bot removed).
+        let conv = ConversationData {
+            participants,
+            cv_name,
+            sender_guid: Some(uuid::Uuid::new_v4().to_string()),
+            after_guid: None,
+        };
+        let mut inst = MessageInst::new(
+            conv,
+            &sender,
+            Message::ChangeParticipants(ChangeParticipantMessage {
+                new_participants: roster.clone(),
+                group_version,
+            }),
+        );
+        match client.send(&mut inst).await {
+            Ok(_job) => {
+                // The registry reflects the re-added roster, so the next
+                // membership change (by anyone) computes from it.
+                registry.lock().unwrap().set_participants(chat_id, roster);
+                log::info!("auto-rejoined chat {chat_id} after removal");
+            }
+            Err(e) => log::warn!("auto-rejoin failed for chat {chat_id}: {e}"),
         }
     });
 }
@@ -3111,6 +3204,37 @@ mod tests {
         // The next inbound message for the new roster hits this entry — same id.
         assert_eq!(reg.identify(chat_key(&new_roster), new_roster, None), gid);
         assert_eq!(reg.entries.len(), 1, "no duplicate after the change");
+    }
+
+    /// The auto-rejoin decision: a membership roster that excludes every one of
+    /// the bot's handles needs a rejoin (target = the roster plus the bot's
+    /// sender handle); a roster that already includes the bot — under any of its
+    /// handles, format-insensitive — needs none.
+    #[test]
+    fn rejoin_roster_adds_the_bot_only_when_removed() {
+        let handles = vec!["mailto:bort@johnpoole.us".to_string()];
+        let roster_no_bot =
+            vec!["tel:+16143183638".to_string(), "tel:+16144011706".to_string()];
+        // Bot absent -> rejoin with the bot added.
+        let target = rejoin_roster(&roster_no_bot, &handles).expect("removed bot must rejoin");
+        assert_eq!(target.len(), 3);
+        assert!(target.contains(&"mailto:bort@johnpoole.us".to_string()));
+        // Bot present (exact) -> no rejoin.
+        let roster_with_bot = vec![
+            "mailto:bort@johnpoole.us".to_string(),
+            "tel:+16143183638".to_string(),
+        ];
+        assert!(rejoin_roster(&roster_with_bot, &handles).is_none());
+        // Bot present under a different format -> still no rejoin (no spurious
+        // re-add from URI-scheme drift).
+        let roster_alt_format =
+            vec!["bort@johnpoole.us".to_string(), "tel:+16143183638".to_string()];
+        assert!(
+            rejoin_roster(&roster_alt_format, &handles).is_none(),
+            "format drift must not trigger a spurious rejoin"
+        );
+        // No sender handle -> nothing to rejoin with.
+        assert!(rejoin_roster(&roster_no_bot, &[]).is_none());
     }
 
     /// The keystore global must be initialized before any rustpush key
