@@ -360,9 +360,8 @@ impl ChatRegistry {
     /// identifier (see [`chat_key`]). An existing entry has its display
     /// metadata refreshed (renames, participant changes) without the id moving;
     /// a key miss mints a new id. Inbound pushes normally enter through
-    /// [`ChatRegistry::resolve_inbound`], which keys a group on its wire GUID
-    /// and a DM on the other party; [`ChatRegistry::apply_member_change`]
-    /// handles Apple's c=190 push directly.
+    /// [`ChatRegistry::identify_incoming`], the linear identification cascade
+    /// (gid → message-guid history → roster → mint).
     pub fn identify(&mut self, key: String, participants: Vec<String>, chat_name: Option<String>) -> i64 {
         if let Some(e) = self.entries.get_mut(&key) {
             let mut changed = false;
@@ -446,111 +445,153 @@ impl ChatRegistry {
         }
     }
 
-    /// Apply a membership change reported by Apple (a c=190 push). Returns the
-    /// chat's id.
+    /// Identify the conversation an incoming push belongs to — one linear
+    /// cascade, each step trying the next-best identity source in order:
     ///
-    /// A group carrying Apple's stable GUID is keyed by that GUID, so the entry
-    /// never re-keys — the roster, name, and counter are metadata updated in
-    /// place beneath the conversation's fixed identity (exactly how the iPhone
-    /// keeps one Messages row stable as members join and leave). A change that
-    /// arrives while offline (no entry yet) mints one under the GUID.
+    /// 1. **gid** — the push carries Apple's stable group GUID: the chat is
+    ///    keyed `gid:<guid>`. An existing entry is refreshed; a roster-matching
+    ///    entry migrates onto the `gid:` key (keeping its id — the first GUID
+    ///    sighting); no match mints a new chat under it.
+    /// 2. **message guid** — the push carries a target message guid (an
+    ///    edit/unsend event) and no gid: find which chat holds that message in
+    ///    the shared history and use it, reading the roster/name/wire identity
+    ///    back from the entry (falling back to the push's conversation object).
+    /// 3. **roster** — the push carries a conversation object but no gid: an
+    ///    exact member-set match refreshes that entry in place (re-keying it to
+    ///    its identity key as the roster moves, keeping the chat id); no match
+    ///    mints a new chat under the roster key. `previous_participants` is the
+    ///    pre-change roster a membership change reports, so the match finds the
+    ///    chat as it was *before* the change.
+    /// 4. **drop** — nothing identified (a bare event guid with no history hit
+    ///    and no conversation object): there is no identity to attribute it to.
     ///
-    /// Without a GUID (a transitional group or a DM), the chat is found by its
-    /// pre-change roster, then re-keyed to its stable identity key while keeping
-    /// the id. If that key is already held by another chat, the two have
-    /// converged on the same members: the established entry keeps its id and
-    /// adopts the fresher roster, counter, and pushed name.
-    pub fn apply_member_change(
+    /// Returns `(chat_id, participants, chat_name, thread_guid)` — the
+    /// identified chat plus the metadata to record for it.
+    pub fn identify_incoming(
         &mut self,
         thread_guid: Option<String>,
-        pre_change: &[String],
-        new_participants: &[String],
+        target_guid: Option<&str>,
+        participants: Vec<String>,
+        previous_participants: Option<&[String]>,
         chat_name: Option<String>,
         group_version: u64,
-    ) -> i64 {
-        // A group with Apple's stable GUID: the GUID *is* the identity, so the
-        // entry lives under `gid:<guid>` and membership is metadata updated in
-        // place — the key never moves as the roster changes.
-        if let Some(guid) = thread_guid.filter(|_| !new_participants.is_empty()) {
-            let gid_key = format!("gid:{guid}");
-            if let Some(mut e) = self.entries.remove(&gid_key) {
-                e.participants = new_participants.to_vec();
-                if let Some(name) = chat_name.as_ref() {
-                    e.chat_name = Some(name.clone());
-                }
-                if group_version > e.group_version {
-                    e.group_version = group_version;
-                }
-                let chat_id = e.chat_id;
-                // The `gid:` key never moves — re-insert under the same key.
-                self.entries.insert(gid_key, e);
-                self.save();
-                return chat_id;
+        history: &Mutex<HashMap<i64, VecDeque<HistoryMessage>>>,
+    ) -> Option<(i64, Vec<String>, Option<String>, Option<String>)> {
+        // 1. gid — Apple's stable group GUID is the strongest identity: every
+        //    group push carries one, so groups are `gid:`-keyed from the first
+        //    push and the roster stays metadata beneath it.
+        if let Some(guid) = thread_guid {
+            let chat_id = self.resolve_inbound(
+                participants.clone(),
+                chat_name.clone(),
+                group_version,
+                Some(guid.clone()),
+            );
+            return Some((chat_id, participants, chat_name, Some(guid)));
+        }
+        // 2. message guid — an event's target message: the conversation is the
+        //    one that holds it. Find which chat recorded the message, and read
+        //    the chat's metadata back from the registry (one lock at a time);
+        //    if the entry is somehow missing, fall back to the push's own
+        //    conversation object.
+        if let Some(tguid) = target_guid {
+            if let Some(chat_id) = history.lock().ok().and_then(|hist| {
+                hist.iter()
+                    .find(|(_, entries)| entries.iter().any(|e| e.guid == tguid))
+                    .map(|(chat_id, _)| *chat_id)
+            }) {
+                let (participants, chat_name, thread_guid) = self
+                    .lookup(chat_id)
+                    .map(|e| {
+                        (
+                            e.participants.clone(),
+                            e.chat_name.clone(),
+                            e.thread_guid.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (participants, chat_name, None));
+                return Some((chat_id, participants, chat_name, thread_guid));
             }
-            // No entry under the GUID (the change happened while the daemon was
-            // offline): mint one, keyed by the stable GUID.
-            return self.identify_with_version(
-                gid_key,
-                new_participants.to_vec(),
-                chat_name,
-                Some(guid),
+        }
+        // 3. roster — no gid and no history hit (or no target guid). Match the
+        //    existing entry by its roster — the pre-change roster for a
+        //    membership change, else the push's roster — and refresh it with
+        //    the push's roster/name/version, re-keying to its identity key as
+        //    the roster moves (the chat id never moves). No match mints a new
+        //    chat under the roster key.
+        if !participants.is_empty() {
+            let match_roster: &[String] = previous_participants.unwrap_or(&participants);
+            let canonical = canonical_participants(match_roster);
+            let old_key = self
+                .entries
+                .iter()
+                .filter(|(_, e)| canonical_participants(&e.participants) == canonical)
+                .min_by_key(|(_, e)| e.chat_id)
+                .map(|(k, _)| k.clone());
+            if let Some(old_key) = old_key {
+                let mut entry = self.entries.remove(&old_key).expect("key just matched");
+                let moving_id = entry.chat_id;
+                entry.participants = participants.clone();
+                if chat_name.is_some() {
+                    entry.chat_name = chat_name.clone();
+                }
+                if group_version > entry.group_version {
+                    entry.group_version = group_version;
+                }
+                // Re-key to the conversation's identity key, keeping the id: a
+                // GUID-bearing group keeps its `gid:` key; a roster-keyed chat
+                // re-keys to its new canonical member set; a DM to the other
+                // party. On a collision (another chat already holds the new
+                // key) the two have converged on the same members: the
+                // established entry keeps the lower (older) id and adopts the
+                // fresher roster/counter/name; the moving id is retired (never
+                // reused).
+                let new_key = conversation_key(
+                    &entry.participants,
+                    entry.thread_guid.as_deref(),
+                    &self.self_handles,
+                );
+                let surviving_id = match self.entries.entry(new_key) {
+                    Entry::Vacant(v) => {
+                        v.insert(entry);
+                        moving_id
+                    }
+                    Entry::Occupied(mut o) => {
+                        let keep = o.get_mut();
+                        let established_id = keep.chat_id;
+                        let surviving_id = established_id.min(moving_id);
+                        keep.chat_id = surviving_id;
+                        keep.participants = std::mem::take(&mut entry.participants);
+                        if entry.group_version > keep.group_version {
+                            keep.group_version = entry.group_version;
+                        }
+                        if entry.chat_name.is_some() {
+                            keep.chat_name = entry.chat_name.take();
+                        }
+                        log::info!(
+                            "converged chats {established_id} and {moving_id} share one member \
+                             set; kept id {surviving_id}"
+                        );
+                        surviving_id
+                    }
+                };
+                self.save();
+                return Some((surviving_id, participants, chat_name, None));
+            }
+            // No match: a genuinely new conversation — mint under the roster key.
+            let key = conversation_key(&participants, None, &self.self_handles);
+            let chat_id = self.identify_with_version(
+                key,
+                participants.clone(),
+                chat_name.clone(),
+                None,
                 group_version,
             );
+            return Some((chat_id, participants, chat_name, None));
         }
-        // Without a GUID (a transitional group or a DM): find the chat by its
-        // pre-change roster, then re-key it to its stable identity key while
-        // keeping the id. If it isn't in the registry, identify mints one.
-        let find_key = conversation_key(pre_change, None, &self.self_handles);
-        let moving_id = match self.entries.get(&find_key) {
-            Some(e) => e.chat_id,
-            None => self.identify(find_key.clone(), pre_change.to_vec(), chat_name.clone()),
-        };
-        if let Some(mut e) = self.entries.remove(&find_key) {
-            // Refresh the moving entry with the new roster + pushed metadata.
-            e.participants = new_participants.to_vec();
-            if chat_name.is_some() {
-                e.chat_name = chat_name;
-            }
-            if group_version > e.group_version {
-                e.group_version = group_version;
-            }
-            // Re-key to the conversation's stable identity key, keeping the id.
-            let new_key =
-                conversation_key(&e.participants, e.thread_guid.as_deref(), &self.self_handles);
-            let surviving_id = match self.entries.entry(new_key) {
-                // No collision: clean re-key — the moving chat keeps its id.
-                Entry::Vacant(v) => {
-                    let id = e.chat_id;
-                    v.insert(e);
-                    id
-                }
-                // The key is already held: the two chats have converged on the
-                // same members. The established entry keeps its id and adopts
-                // the fresher roster, counter, and pushed name; the moving id
-                // is retired (never reused).
-                Entry::Occupied(mut o) => {
-                    let keep = o.get_mut();
-                    let established_id = keep.chat_id;
-                    let surviving_id = established_id.min(moving_id);
-                    keep.chat_id = surviving_id;
-                    keep.participants = std::mem::take(&mut e.participants);
-                    if e.group_version > keep.group_version {
-                        keep.group_version = e.group_version;
-                    }
-                    if e.chat_name.is_some() {
-                        keep.chat_name = e.chat_name.take();
-                    }
-                    log::info!(
-                        "converged chats {established_id} and {moving_id} share one member set; \
-                         kept id {surviving_id}"
-                    );
-                    surviving_id
-                }
-            };
-            self.save();
-            return surviving_id;
-        }
-        moving_id
+        // 4. drop — nothing identified: a bare event guid with no history hit
+        //    and no conversation object carries no identity to attribute it to.
+        None
     }
 
     /// Resolve an inbound push to a chat id. The id is assigned once and never
@@ -2633,8 +2674,8 @@ fn rejoin_roster(participants: &[String], my_handles: &[String]) -> Option<Vec<S
 /// membership-change push (c=190) whose roster excludes the bot's handle. One
 /// `ChangeParticipants` with the pushed roster plus the bot, under a bumped
 /// group version (the push's version was already adopted into the registry by
-/// `apply_member_change`). The pushed roster is Apple's ground truth, so the
-/// rejoin only puts the bot back — it never fights the group's real
+/// the identification cascade). The pushed roster is Apple's ground truth, so
+/// the rejoin only puts the bot back — it never fights the group's real
 /// membership. Fire-and-forget (like receipts): on success the registry
 /// reflects the re-added roster, so the next change computes from it.
 fn spawn_auto_rejoin(
@@ -2834,197 +2875,168 @@ async fn to_inbound(
     conn: &APSConnection,
     history: &Mutex<HashMap<i64, VecDeque<HistoryMessage>>>,
 ) -> Option<InboundMessage> {
-    // The conversation's stable wire identity (Apple's group GUID on the
-    // wire), carried on every push that has a conversation object. DMs and
-    // guid-less groups fall back to roster keying (see `conversation_key`).
+    // The conversation's identity hints, exactly as the push carries them:
+    // Apple's stable group GUID, the roster, and the name — all from the
+    // push's conversation object (an event may carry none of these).
     let thread_guid = inst.conversation.as_ref().and_then(|c| c.sender_guid.clone());
+    let roster = inst
+        .conversation
+        .as_ref()
+        .map(|c| c.participants.clone())
+        .unwrap_or_default();
+    let cv_name = inst.conversation.as_ref().and_then(|c| c.cv_name.clone());
+    let group_version = inst
+        .conversation
+        .as_ref()
+        .map(|c| c.group_version)
+        .unwrap_or(0);
 
+    // The message-type-specific payload, plus the identification inputs the
+    // cascade needs: the event's target message guid (edit/unsend), the roster
+    // to record, the name, the membership counter, and (for a membership
+    // change) the pre-change roster to match the chat by.
     let (
         text,
         reaction,
         attachments,
-        participants,
-        cv_name,
+        target_guid,
         reply_guid,
         event,
+        participants,
+        cv_name,
         group_version,
-        resolved_chat_id,
-        resolved_thread_guid,
+        previous_participants,
     ) = match &inst.message {
-            Message::Message(nm) => {
-                let text = normal_message_text(nm);
-                let attachments = extract_attachments(nm, conn).await;
-                let conv = inst.conversation.as_ref()?;
-                (
-                    text,
-                    None,
-                    attachments,
-                    conv.participants.clone(),
-                    conv.cv_name.clone(),
-                    nm.reply_guid.clone(),
-                    None,
-                    conv.group_version,
-                    None,
-                    None,
-                )
-            }
-            Message::React(rm) => {
-                let conv = inst.conversation.as_ref()?;
-                // A reaction's "reply target" is the message it reacted to — the
-                // gate's inline-reply rule then engages when someone taps back on
-                // one of the bot's own messages.
-                (
-                    None,
-                    Some(reaction_info(rm)),
-                    Vec::new(),
-                    conv.participants.clone(),
-                    conv.cv_name.clone(),
-                    Some(rm.to_uuid.clone()),
-                    None,
-                    conv.group_version,
-                    None,
-                    None,
-                )
-            }
-            Message::Edit(e) => {
-                // An edit event carries the message's *new* content as its
-                // text (so a wake word in it still matches, and the agent can
-                // read what it became); the reply target is the edited
-                // message, so the gate engages when one of the bot's own is
-                // changed. Apple gives the event only the target message's
-                // guid (not the group id), so the conversation is resolved by
-                // finding which chat holds that message — see
-                // `event_conversation`.
-                let text = e.new_parts.raw_text();
-                let (resolved_chat_id, participants, cv_name, resolved_thread_guid) =
-                    event_conversation(inst, &e.tuuid, history, registry)?;
-                (
-                    Some(text).filter(|t| !t.trim().is_empty()),
-                    None,
-                    Vec::new(),
-                    participants,
-                    cv_name,
-                    Some(e.tuuid.clone()),
-                    Some(MessageEventInfo {
-                        kind: "edit".to_string(),
-                        target_guid: e.tuuid.clone(),
-                    }),
-                    0, // no conversation data: version-less event
-                    resolved_chat_id,
-                    resolved_thread_guid,
-                )
-            }
-            Message::Unsend(u) => {
-                // An unsend event carries no content (the message is gone) —
-                // the event itself is the signal. Same guid -> conversation
-                // resolution as the edit arm.
-                let (resolved_chat_id, participants, cv_name, resolved_thread_guid) =
-                    event_conversation(inst, &u.tuuid, history, registry)?;
-                (
-                    None,
-                    None,
-                    Vec::new(),
-                    participants,
-                    cv_name,
-                    Some(u.tuuid.clone()),
-                    Some(MessageEventInfo {
-                        kind: "unsend".to_string(),
-                        target_guid: u.tuuid.clone(),
-                    }),
-                    0, // no conversation data: version-less event
-                    resolved_chat_id,
-                    resolved_thread_guid,
-                )
-            }
-            Message::ChangeParticipants(cp) => {
-                // Apple's ground truth for membership: the push carries the
-                // group's pre-change roster (as its conversation) and the
-                // complete new roster (`new_participants`, not a diff). Update
-                // the registry deterministically — find the chat by the
-                // pre-change roster, re-key it to the new one while keeping the
-                // chat id — so it never goes stale and the next send is
-                // addressed to the current members (no phantom thread).
-                let pre_change = inst
-                    .conversation
-                    .as_ref()
-                    .map(|c| c.participants.clone())
-                    .unwrap_or_default();
-                let participants = if cp.new_participants.is_empty() {
-                    pre_change.clone()
-                } else {
-                    cp.new_participants.clone()
-                };
-                let cv_name = inst.conversation.as_ref().and_then(|c| c.cv_name.clone());
-                if let Ok(mut reg) = registry.lock() {
-                    reg.apply_member_change(
-                        thread_guid.clone(),
-                        &pre_change,
-                        &participants,
-                        cv_name.clone(),
-                        cp.group_version,
-                    );
-                }
-                (
-                    None,
-                    None,
-                    Vec::new(),
-                    participants,
-                    cv_name,
-                    None,
-                    Some(MessageEventInfo {
-                        kind: "members".to_string(),
-                        target_guid: inst.id.clone(),
-                    }),
-                    cp.group_version,
-                    None,
-                    None,
-                )
-            }
-            Message::RenameMessage(rn) => {
-                // A rename is pure metadata: the chat's name updates in place
-                // under the same id (the roster is unchanged, so the exact-key
-                // path in resolve_inbound just refreshes the name). The event
-                // lets agents see the group was renamed.
-                let conv = inst.conversation.as_ref()?;
-                (
-                    None,
-                    None,
-                    Vec::new(),
-                    conv.participants.clone(),
-                    Some(rn.new_name.clone()),
-                    None,
-                    Some(MessageEventInfo {
-                        kind: "rename".to_string(),
-                        target_guid: inst.id.clone(),
-                    }),
-                    conv.group_version,
-                    None,
-                    None,
-                )
-            }
-            _ => return None, // skip typing / receipts / errors
-        };
-
-    // The conversation's wire identity: an event resolved from history
-    // carries its entry's guid; otherwise it's the push's conversation guid
-    // (none for a guid-less group/DM).
-    let effective_thread_guid = resolved_thread_guid.or(thread_guid);
-    let is_group = participants.len() > 2;
-    let key = conversation_key(&participants, effective_thread_guid.as_deref(), my_handles);
-    // An event resolved directly from history (by the target message's guid)
-    // already knows its chat; everything else is keyed by `resolve_inbound`.
-    let chat_id = match resolved_chat_id {
-        Some(id) => id,
-        None => registry
-            .lock()
-            .ok()?
-            .resolve_inbound(
-                participants.clone(),
-                cv_name.clone(),
-                group_version,
-                effective_thread_guid,
-            ),
+        Message::Message(nm) => (
+            normal_message_text(nm),
+            None,
+            extract_attachments(nm, conn).await,
+            None,
+            nm.reply_guid.clone(),
+            None,
+            roster,
+            cv_name,
+            group_version,
+            None,
+        ),
+        Message::React(rm) => (
+            // A reaction's "reply target" is the message it reacted to — the
+            // gate's inline-reply rule then engages when someone taps back on
+            // one of the bot's own messages.
+            None,
+            Some(reaction_info(rm)),
+            Vec::new(),
+            None,
+            Some(rm.to_uuid.clone()),
+            None,
+            roster,
+            cv_name,
+            group_version,
+            None,
+        ),
+        Message::Edit(e) => (
+            // An edit event carries the message's *new* content as its text (so
+            // a wake word in it still matches, and the agent can read what it
+            // became); the reply target is the edited message, so the gate
+            // engages when one of the bot's own is changed. The target guid
+            // drives the cascade's history lookup.
+            Some(e.new_parts.raw_text()).filter(|t| !t.trim().is_empty()),
+            None,
+            Vec::new(),
+            Some(e.tuuid.clone()),
+            Some(e.tuuid.clone()),
+            Some(MessageEventInfo {
+                kind: "edit".to_string(),
+                target_guid: e.tuuid.clone(),
+            }),
+            roster,
+            cv_name,
+            0, // an event is version-less: it never moves the membership counter
+            None,
+        ),
+        Message::Unsend(u) => (
+            // An unsend event carries no content (the message is gone) — the
+            // event itself is the signal. Same target-guid resolution as edit.
+            None,
+            None,
+            Vec::new(),
+            Some(u.tuuid.clone()),
+            Some(u.tuuid.clone()),
+            Some(MessageEventInfo {
+                kind: "unsend".to_string(),
+                target_guid: u.tuuid.clone(),
+            }),
+            roster,
+            cv_name,
+            0,
+            None,
+        ),
+        Message::ChangeParticipants(cp) => {
+            // Apple's ground truth for membership: the push carries the
+            // group's pre-change roster (as its conversation) and the complete
+            // new roster (`new_participants`, not a diff). The cascade
+            // identifies the chat by the pre-change roster and records the new
+            // one — the chat id never moves, so the next send is addressed to
+            // the current members (no phantom thread).
+            let participants = if cp.new_participants.is_empty() {
+                roster.clone()
+            } else {
+                cp.new_participants.clone()
+            };
+            (
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                Some(MessageEventInfo {
+                    kind: "members".to_string(),
+                    target_guid: inst.id.clone(),
+                }),
+                participants,
+                cv_name,
+                cp.group_version,
+                Some(roster),
+            )
+        }
+        Message::RenameMessage(rn) => (
+            // A rename is pure metadata: the chat's name updates in place under
+            // the same id (the roster is unchanged). The event lets agents see
+            // the group was renamed.
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            Some(MessageEventInfo {
+                kind: "rename".to_string(),
+                target_guid: inst.id.clone(),
+            }),
+            roster,
+            Some(rn.new_name.clone()),
+            group_version,
+            None,
+        ),
+        _ => return None, // skip typing / receipts / errors
     };
+
+    // Identify the conversation — the one linear cascade: gid → message-guid
+    // history → roster → mint (drop if there's no identity at all).
+    let (chat_id, participants, cv_name, thread_guid) = registry
+        .lock()
+        .ok()?
+        .identify_incoming(
+            thread_guid,
+            target_guid.as_deref(),
+            participants,
+            previous_participants.as_deref(),
+            cv_name,
+            group_version,
+            history,
+        )?;
+
+    let is_group = participants.len() > 2;
+    let key = conversation_key(&participants, thread_guid.as_deref(), my_handles);
 
     // A message sent by one of the bot's own handles is an echo of its own send
     // (e.g. redelivered via push) — flag it so CIDER_SKIP_FROM_ME filters it
@@ -3061,75 +3073,6 @@ async fn to_inbound(
         // nothing.
         history: Vec::new(),
     })
-}
-
-/// Resolve the conversation an edit/unsend event belongs to. Apple's edit and
-/// unsend pushes carry only the target message's guid — no participants, no
-/// chat name — so resolve the conversation the way the iPhone does: an event
-/// references a *message*, and the message belongs to a thread, so find which
-/// chat holds that message in the shared history (the edited/unsent message is
-/// already recorded there) and use that chat directly. Only when the target
-/// message isn't in history (older than the context window, or a restart wiped
-/// it) fall back to the push's conversation object, which the caller keys via
-/// [`ChatRegistry::resolve_inbound`].
-///
-/// Returns `(chat_id, participants, cv_name, thread_guid)`:
-/// - `chat_id` is `Some` when the conversation was resolved directly from
-///   history — the caller uses it as-is; `None` when the caller should resolve
-///   it from the roster/guid via `resolve_inbound`.
-/// - `thread_guid` is the conversation's wire identity (Apple's `gid`), from
-///   the registry entry (history path) or the conversation object (fallback),
-///   so the caller can key the chat consistently.
-fn event_conversation(
-    inst: &MessageInst,
-    target_guid: &str,
-    history: &Mutex<HashMap<i64, VecDeque<HistoryMessage>>>,
-    registry: &Arc<Mutex<ChatRegistry>>,
-) -> Option<(Option<i64>, Vec<String>, Option<String>, Option<String>)> {
-    // 1. Direct message-guid -> conversation lookup: find which chat holds the
-    //    target message in the shared history, and use that chat.
-    if let Some(chat_id) = history.lock().ok().and_then(|hist| {
-        hist.iter()
-            .find(|(_, entries)| entries.iter().any(|e| e.guid == target_guid))
-            .map(|(chat_id, _)| *chat_id)
-    }) {
-        // Read the chat's metadata (roster/name/wire identity) back from the
-        // registry. The two locks are taken one at a time (never nested). If
-        // the entry is somehow missing, fall back to the conversation object.
-        let (participants, cv_name, thread_guid) = registry
-            .lock()
-            .ok()
-            .and_then(|reg| {
-                reg.lookup(chat_id).map(|e| {
-                    (
-                        e.participants.clone(),
-                        e.chat_name.clone(),
-                        e.thread_guid.clone(),
-                    )
-                })
-            })
-            .or_else(|| {
-                inst.conversation.as_ref().map(|conv| {
-                    (
-                        conv.participants.clone(),
-                        conv.cv_name.clone(),
-                        conv.sender_guid.clone(),
-                    )
-                })
-            })
-            .unwrap_or_default();
-        return Some((Some(chat_id), participants, cv_name, thread_guid));
-    }
-    // 2. Fallback: the target message isn't in history — use the push's
-    //    conversation object (roster/guid); the caller keys it via
-    //    `resolve_inbound`.
-    let conv = inst.conversation.as_ref()?;
-    Some((
-        None,
-        conv.participants.clone(),
-        conv.cv_name.clone(),
-        conv.sender_guid.clone(),
-    ))
 }
 
 /// Extract plain text from a `NormalMessage`: its `parts` are an ordered list of
@@ -3438,31 +3381,26 @@ mod tests {
     }
 
     /// Edit/unsend pushes arrive without conversation data (Apple's payload
-    /// carries only the target guid): the chat is resolved by finding the
-    /// target in the shared history; an unfindable guid drops the event.
+    /// carries only the target guid): the cascade's message-guid step resolves
+    /// the chat by finding the target in the shared history; a bare guid with
+    /// no history hit and no conversation object drops the event.
     #[test]
-    fn event_conversation_resolves_chat_without_conversation_data() {
-        let unsend = MessageInst {
-            id: "PUSH-1".into(),
-            sender: Some("tel:+16143183638".into()),
-            conversation: None, // what Apple's edit/unsend pushes actually carry
-            message: Message::Unsend(UnsendMessage {
-                tuuid: "MSG-GUID".into(),
-                edit_part: 0,
-            }),
-            sent_timestamp: 0,
-            target: None,
-            send_delivered: false,
-            verification_failed: false,
-            certified_context: None,
-        };
-        let registry = Arc::new(Mutex::new(ChatRegistry::new()));
-        let chat_id = registry.lock().unwrap().identify(
-            "group:a,b,c".into(),
-            vec!["a".into(), "b".into(), "c".into()],
-            Some("The Group".into()),
-        );
+    fn identify_incoming_resolves_event_chat_from_history() {
+        let mut reg = ChatRegistry::new();
         let history = Mutex::new(HashMap::new());
+        // Establish a group with no gid (roster-keyed), named.
+        let chat_id = reg
+            .identify_incoming(
+                None,
+                None,
+                vec!["a".into(), "b".into(), "c".into()],
+                None,
+                Some("The Group".into()),
+                1,
+                &history,
+            )
+            .unwrap()
+            .0;
         history.lock().unwrap().insert(
             chat_id,
             VecDeque::from([HistoryMessage {
@@ -3477,36 +3415,46 @@ mod tests {
             }]),
         );
 
-        // Guid found in history -> the chat is resolved directly by the target
-        // message's guid (not by recomputing its roster), with its real
-        // participants and name.
-        let (resolved_id, participants, name, _thread_guid) =
-            event_conversation(&unsend, "MSG-GUID", &history, &registry).unwrap();
-        assert_eq!(resolved_id, Some(chat_id), "resolved straight from the guid");
+        // An event push with only the target guid: found in history -> the chat
+        // is resolved directly by the target message's guid (not by
+        // recomputing its roster), with its real participants and name.
+        let (resolved_id, participants, name, _thread_guid) = reg
+            .identify_incoming(None, Some("MSG-GUID"), Vec::new(), None, None, 0, &history)
+            .unwrap();
+        assert_eq!(resolved_id, chat_id, "resolved straight from the guid");
         assert_eq!(participants, vec!["a", "b", "c"]);
         assert_eq!(name.as_deref(), Some("The Group"));
 
-        // Unknown guid -> dropped: the push carries nothing to attribute it to.
-        assert!(event_conversation(&unsend, "OLD-GUID", &history, &registry).is_none());
+        // Unknown guid, no conversation object -> dropped: the push carries
+        // nothing to attribute it to.
+        assert!(reg
+            .identify_incoming(None, Some("OLD-GUID"), Vec::new(), None, None, 0, &history)
+            .is_none());
     }
 
     /// The common case: an established gid-keyed group receives an unsend
     /// event that carries only the target message's guid (no conversation
-    /// object). The conversation is resolved by finding which chat holds that
-    /// message — not by recomputing its roster — so the event lands on the
-    /// group's existing chat id, and the entry's wire identity comes back with
-    /// it (so the caller keys the chat consistently).
+    /// object). The cascade's message-guid step resolves the event by finding
+    /// which chat holds that message — not by recomputing its roster — so the
+    /// event lands on the group's existing chat id, and the entry's wire
+    /// identity comes back with it (so the caller keys the chat consistently).
     #[test]
-    fn event_conversation_resolves_gid_keyed_group_by_message_guid() {
-        let registry = Arc::new(Mutex::new(ChatRegistry::new()));
-        // An established group, keyed on Apple's stable wire GUID.
-        let chat_id = registry.lock().unwrap().resolve_inbound(
-            vec!["a@x.com".into(), "b@x.com".into(), "c@x.com".into()],
-            Some("Team".into()),
-            7,
-            Some("GROUP-GUID".into()),
-        );
+    fn identify_incoming_resolves_gid_group_by_message_guid() {
+        let mut reg = ChatRegistry::new();
         let history = Mutex::new(HashMap::new());
+        // An established group, keyed on Apple's stable wire GUID.
+        let chat_id = reg
+            .identify_incoming(
+                Some("GROUP-GUID".into()),
+                None,
+                vec!["a@x.com".into(), "b@x.com".into(), "c@x.com".into()],
+                None,
+                Some("Team".into()),
+                7,
+                &history,
+            )
+            .unwrap()
+            .0;
         history.lock().unwrap().insert(
             chat_id,
             VecDeque::from([HistoryMessage {
@@ -3521,23 +3469,10 @@ mod tests {
             }]),
         );
         // An unsend push with no conversation object — only the message guid.
-        let unsend = MessageInst {
-            id: "PUSH-2".into(),
-            sender: Some("tel:+16143183638".into()),
-            conversation: None,
-            message: Message::Unsend(UnsendMessage {
-                tuuid: "THE-MESSAGE".into(),
-                edit_part: 0,
-            }),
-            sent_timestamp: 0,
-            target: None,
-            send_delivered: false,
-            verification_failed: false,
-            certified_context: None,
-        };
-        let (resolved_id, participants, name, thread_guid) =
-            event_conversation(&unsend, "THE-MESSAGE", &history, &registry).unwrap();
-        assert_eq!(resolved_id, Some(chat_id), "resolved straight from the guid");
+        let (resolved_id, participants, name, thread_guid) = reg
+            .identify_incoming(None, Some("THE-MESSAGE"), Vec::new(), None, None, 0, &history)
+            .unwrap();
+        assert_eq!(resolved_id, chat_id, "resolved straight from the guid");
         assert_eq!(participants, vec!["a@x.com", "b@x.com", "c@x.com"]);
         assert_eq!(name.as_deref(), Some("Team"));
         assert_eq!(
@@ -3653,7 +3588,8 @@ mod tests {
 
     /// `identify` is idempotent for the same key (metadata refreshes, the id
     /// holds) and mints a new id for a different conversation. Membership
-    /// changes that must keep the id go through `apply_member_change` (c=190).
+    /// changes that must keep the id go through the identification cascade
+    /// (`identify_incoming`, c=190).
     #[test]
     fn identify_reuses_the_id_for_the_same_key() {
         let mut reg = ChatRegistry::new();
@@ -3695,6 +3631,7 @@ mod tests {
     #[test]
     fn membership_change_push_rekeys_chat_without_splitting() {
         let mut reg = ChatRegistry::new();
+        let history = Mutex::new(HashMap::new());
         let group = vec![
             "alice@x.com".to_string(),
             "bob@x.com".to_string(),
@@ -3705,15 +3642,26 @@ mod tests {
         assert_eq!(reg.entries.len(), 1);
 
         // Apple pushes a change (a "grok"-style removal): carol is out, dave
-        // is in, under membership version 3. The arm finds the chat by the
-        // pre-change roster and re-keys it to the new one.
+        // is in, under membership version 3. The cascade's roster step finds
+        // the chat by the pre-change roster and re-keys it to the new one.
         let new_roster = vec![
             "alice@x.com".to_string(),
             "bob@x.com".to_string(),
             "dave@x.com".to_string(),
             "bort@x.com".to_string(),
         ];
-        let id = reg.apply_member_change(None, &group, &new_roster, Some("Team".into()), 3);
+        let id = reg
+            .identify_incoming(
+                None,
+                None,
+                new_roster.clone(),
+                Some(&group),
+                Some("Team".into()),
+                3,
+                &history,
+            )
+            .unwrap()
+            .0;
         assert_eq!(id, gid, "a member change must keep the chat id (no phantom thread)");
         assert_eq!(
             reg.entries.len(),
@@ -3735,7 +3683,10 @@ mod tests {
             "frank@x.com".to_string(),
             "bort@x.com".to_string(),
         ];
-        let id2 = reg.apply_member_change(None, &new_roster, &reshuffled, None, 4);
+        let id2 = reg
+            .identify_incoming(None, None, reshuffled.clone(), Some(&new_roster), None, 4, &history)
+            .unwrap()
+            .0;
         assert_eq!(id2, gid, "a large change must still keep the chat id");
         assert_eq!(reg.entries.len(), 1, "a large change must not split the chat");
         assert_eq!(reg.lookup(gid).unwrap().participants, reshuffled);
@@ -3751,6 +3702,7 @@ mod tests {
     #[test]
     fn member_change_folds_on_roster_collision() {
         let mut reg = ChatRegistry::new();
+        let history = Mutex::new(HashMap::new());
         // Two distinct chats: an established 3-person group, and a 4-person
         // group that shares all of its members plus one.
         let established = vec![
@@ -3770,13 +3722,24 @@ mod tests {
         assert_eq!(reg.entries.len(), 2);
 
         // The 4-person group loses dave, converging onto the established
-        // group's exact roster/key. apply_member_change must fold, not clobber.
+        // group's exact roster/key. The cascade must fold, not clobber.
         let converged = vec![
             "alice@x.com".to_string(),
             "bob@x.com".to_string(),
             "carol@x.com".to_string(),
         ];
-        let id = reg.apply_member_change(None, &bigger, &converged, Some("Beta".into()), 7);
+        let id = reg
+            .identify_incoming(
+                None,
+                None,
+                converged.clone(),
+                Some(&bigger),
+                Some("Beta".into()),
+                7,
+                &history,
+            )
+            .unwrap()
+            .0;
 
         // The lower (older) id survives the fold; the other is retired.
         assert_eq!(id, gid1.min(gid2), "the lower id survives a roster collision");
@@ -4125,8 +4088,9 @@ mod tests {
     /// place under its `gid:` key — the identity never re-keys as members come
     /// and go (the iPhone's one-stable-Messages-row behavior).
     #[test]
-    fn apply_member_change_keys_guid_group_in_place() {
+    fn identify_incoming_keys_guid_group_membership_in_place() {
         let mut reg = ChatRegistry::new();
+        let history = Mutex::new(HashMap::new());
         let guid = "GUID-CCCC".to_string();
         let pre = vec![
             "mailto:a@x.com".to_string(),
@@ -4144,13 +4108,18 @@ mod tests {
             "mailto:b@x.com".to_string(),
             "mailto:d@x.com".to_string(),
         ];
-        let id = reg.apply_member_change(
-            Some(guid.clone()),
-            &pre,
-            &post,
-            Some("Team Renamed".into()),
-            5,
-        );
+        let id = reg
+            .identify_incoming(
+                Some(guid.clone()),
+                None,
+                post.clone(),
+                Some(&pre),
+                Some("Team Renamed".into()),
+                5,
+                &history,
+            )
+            .unwrap()
+            .0;
         assert_eq!(
             id, gid,
             "a guid-bearing group keeps its id across membership changes"
