@@ -310,9 +310,10 @@ async fn cmd_run() -> Result<()> {
 /// The bridge's basic filtering policy: skip the bot's own echo (always —
 /// the agent sees the bot's own actions in the history window instead),
 /// honor group_only + chat_filter, and require *some* content — text,
-/// attachments, a tapback reaction, or a message event (edit / unsend; an
-/// image-only, reaction-only, or event-only message is still a message).
-/// (Security + engagement gating happens after this, in the forwarder.)
+/// attachments, a tapback reaction, or a message event (edit / unsend /
+/// membership change; an image-only, reaction-only, or event-only message is
+/// still a message). (Security + engagement gating happens after this, in the
+/// forwarder.)
 fn should_forward(cfg: &SidecarConfig, m: &InboundMessage) -> bool {
     if m.is_from_me {
         return false;

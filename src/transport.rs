@@ -120,16 +120,17 @@ pub struct Mention {
 }
 
 /// A message *event* as an inbound event: someone edited or unsent a message
-/// instead of writing a new one. The change itself engages the gate (whoever
-/// changed the message wakes the bot); `reply_guid` carries the
-/// edited/unsent message's guid, so the agent can reply to / edit / unsend
-/// exactly that message. For edits, the message's new content rides in the
-/// inbound `text`.
+/// instead of writing a new one, or the group's membership changed. The change
+/// itself engages the gate (whoever changed things wakes the bot); `reply_guid`
+/// carries the edited/unsent message's guid, so the agent can reply to / edit /
+/// unsend exactly that message. For edits, the message's new content rides in
+/// the inbound `text`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageEventInfo {
-    /// "edit" or "unsend".
+    /// "edit", "unsend", or "members" (a group membership change).
     pub kind: String,
-    /// guid of the message that was edited or unsent.
+    /// guid of the message that was edited or unsent (for "members", the
+    /// change push's own guid — there is no message to target).
     pub target_guid: String,
 }
 
@@ -389,6 +390,42 @@ impl ChatRegistry {
             e.participants = participants;
             self.save();
         }
+    }
+
+    /// Apply a membership change reported by Apple (a c=190 push). Finds the
+    /// chat by its *pre-change* roster — which matches the registry's current
+    /// state, a reliable exact hit with no overlap guessing — then re-keys it
+    /// to the new full roster while keeping the chat id, and adopts Apple's
+    /// membership counter (never backwards). Returns the chat's id.
+    pub fn apply_member_change(
+        &mut self,
+        pre_change: &[String],
+        new_participants: &[String],
+        chat_name: Option<String>,
+        group_version: u64,
+    ) -> i64 {
+        // Find the chat by the pre-change roster. If it isn't in the registry
+        // (e.g. the change happened while the daemon was offline), fall back
+        // to identify's overlap merge / new-id path.
+        let find_key = chat_key(pre_change);
+        let chat_id = match self.entries.get(&find_key) {
+            Some(e) => e.chat_id,
+            None => self.identify(find_key.clone(), pre_change.to_vec(), chat_name.clone()),
+        };
+        // Re-key to the new roster, keeping the id, and adopt Apple's counter.
+        let new_key = chat_key(new_participants);
+        if let Some(mut e) = self.entries.remove(&find_key) {
+            e.participants = new_participants.to_vec();
+            if chat_name.is_some() {
+                e.chat_name = chat_name;
+            }
+            if group_version > e.group_version {
+                e.group_version = group_version;
+            }
+            self.entries.insert(new_key, e);
+            self.save();
+        }
+        chat_id
     }
 
     /// Persist the registry (no-op for in-memory registries). Best-effort: a
@@ -2423,6 +2460,41 @@ async fn to_inbound(
                     }),
                 )
             }
+            Message::ChangeParticipants(cp) => {
+                // Apple's ground truth for membership: the push carries the
+                // group's pre-change roster (as its conversation) and the
+                // complete new roster (`new_participants`, not a diff). Update
+                // the registry deterministically — find the chat by the
+                // pre-change roster, re-key it to the new one while keeping the
+                // chat id — so it never goes stale and the next send is
+                // addressed to the current members (no phantom thread).
+                let pre_change = inst
+                    .conversation
+                    .as_ref()
+                    .map(|c| c.participants.clone())
+                    .unwrap_or_default();
+                let participants = if cp.new_participants.is_empty() {
+                    pre_change.clone()
+                } else {
+                    cp.new_participants.clone()
+                };
+                let cv_name = inst.conversation.as_ref().and_then(|c| c.cv_name.clone());
+                if let Ok(mut reg) = registry.lock() {
+                    reg.apply_member_change(&pre_change, &participants, cv_name.clone(), cp.group_version);
+                }
+                (
+                    None,
+                    None,
+                    Vec::new(),
+                    participants,
+                    cv_name,
+                    None,
+                    Some(MessageEventInfo {
+                        kind: "members".to_string(),
+                        target_guid: inst.id.clone(),
+                    }),
+                )
+            }
             _ => return None, // skip typing / receipts / errors
         };
 
@@ -3019,6 +3091,61 @@ mod tests {
         let v = reg.bump_group_version(gid);
         assert_eq!(v, 1);
         assert_eq!(reg.lookup(gid).unwrap().group_version, 1);
+    }
+
+    /// A membership-change push (c=190) carries Apple's ground-truth rosters:
+    /// the pre-change list (to find the chat) and the complete new list. The
+    /// chat is re-keyed to the new membership while keeping its id (no phantom
+    /// split), and the membership counter adopts Apple's version (never
+    /// backwards) — even for a large change the overlap heuristic would split.
+    #[test]
+    fn membership_change_push_rekeys_chat_without_splitting() {
+        let mut reg = ChatRegistry::new();
+        let group = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+            "bort@x.com".to_string(),
+        ];
+        let gid = reg.identify(chat_key(&group), group.clone(), Some("Team".into()));
+        assert_eq!(reg.entries.len(), 1);
+
+        // Apple pushes a change (a "grok"-style removal): carol is out, dave
+        // is in, under membership version 3. The arm finds the chat by the
+        // pre-change roster and re-keys it to the new one.
+        let new_roster = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "dave@x.com".to_string(),
+            "bort@x.com".to_string(),
+        ];
+        let id = reg.apply_member_change(&group, &new_roster, Some("Team".into()), 3);
+        assert_eq!(id, gid, "a member change must keep the chat id (no phantom thread)");
+        assert_eq!(
+            reg.entries.len(),
+            1,
+            "a member change must not split the chat into two entries"
+        );
+        let entry = reg.lookup(gid).unwrap();
+        assert_eq!(entry.participants, new_roster, "registry adopts the new roster");
+        assert_eq!(entry.group_version, 3, "counter adopts the version from the push");
+        // Re-keyed under the new roster's key; the old one is gone (not a dup).
+        assert!(reg.entries.contains_key(&chat_key(&new_roster)));
+        assert!(!reg.entries.contains_key(&chat_key(&group)));
+
+        // A change that barely overlaps the old roster still keeps the id
+        // (the pre-change roster is what finds the chat, not the overlap).
+        let reshuffled = vec![
+            "alice@x.com".to_string(),
+            "erin@x.com".to_string(),
+            "frank@x.com".to_string(),
+            "bort@x.com".to_string(),
+        ];
+        let id2 = reg.apply_member_change(&new_roster, &reshuffled, None, 4);
+        assert_eq!(id2, gid, "a large change must still keep the chat id");
+        assert_eq!(reg.entries.len(), 1, "a large change must not split the chat");
+        assert_eq!(reg.lookup(gid).unwrap().participants, reshuffled);
+        assert_eq!(reg.lookup(gid).unwrap().group_version, 4);
     }
 
     /// Overlap is format-insensitive (the same `handle_key` matching the echo

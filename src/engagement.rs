@@ -159,12 +159,13 @@ impl EngagementGate {
             return Engagement::Skip;
         }
 
-        // 3. A message event — an edit or unsend — wakes the bot on the
-        //    change itself, in groups and DMs alike, even when the changed
-        //    message isn't one of the bot's (e.g. you fixing or removing
-        //    your own text). The event's target guid travels with the
-        //    message, so the agent can reply to / edit / unsend exactly
-        //    that message; the bot then decides whether to act on it.
+        // 3. A message event — an edit, an unsend, or a membership change —
+        //    wakes the bot on the change itself, in groups and DMs alike, even
+        //    when the changed thing isn't one of the bot's (e.g. you fixing or
+        //    removing your own text, or someone joining/leaving the group). For
+        //    edits/unsens the event's target guid travels with the message, so
+        //    the agent can reply to / edit / unsend exactly that message; the
+        //    bot then decides whether to act on it.
         if m.event.is_some() {
             self.open_window(m.chat_id, now);
             return Engagement::Engage;

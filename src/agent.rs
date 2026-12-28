@@ -387,7 +387,7 @@ fn openai_system(tools: &ToolsConfig) -> String {
         s.push_str("- (Messaging \"Unsent!\" does nothing; {\"action\":\"unsend\",...} actually removes it.)\n");
     }
     s.push_str("- The recent-messages list shows your own past messages as [bot] with their guids — when someone asks you to fix, change, or remove one of your messages, emit the matching action with that message's target_guid.\n");
-    s.push_str("- The triggering message may also be a tapback reaction (someone reacting to a message instead of writing one) or a message event (someone EDITING or UNSENDING a message) — the prompt says what happened and to which message; you may act on it or stay silent.\n");
+    s.push_str("- The triggering message may also be a tapback reaction (someone reacting to a message instead of writing one), a message event (someone EDITING or UNSENDING a message), or a group MEMBERSHIP CHANGE (someone joined or left) — the prompt says what happened; you may act on it or stay silent.\n");
     s.push_str("- Images and voice messages arrive with their bytes inline (image_url / input_audio content parts) — look at them before replying; other attachments (files, oversized media) are described in the text by name, type, and size.\n");
     s.push_str("- In JSON strings, escape line breaks as \\n — a literal newline makes the JSON invalid.\n");
     s.push_str("Keep replies concise — this is a chat, not an essay.");
@@ -448,13 +448,13 @@ fn history_body(h: &HistoryMessage) -> String {
             None => format!("{verb} {} to a message", r.reaction),
         }
     } else if let Some(ev) = &h.event {
-        if ev.kind == "edit" {
-            format!(
+        match ev.kind.as_str() {
+            "edit" => format!(
                 "edited a message to \"{}\"",
                 h.text.as_deref().unwrap_or("").trim()
-            )
-        } else {
-            "unsent a message".to_string()
+            ),
+            "members" => "the group's membership changed".to_string(),
+            _ => "unsent a message".to_string(),
         }
     } else if let Some(text) = h.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         text.to_string()
@@ -502,6 +502,9 @@ fn openai_prompt(m: &InboundMessage) -> String {
                 "{header}: edited a message to \"{}\"\n",
                 m.text.as_deref().unwrap_or("").trim()
             ),
+            Some(ev) if ev.kind == "members" => {
+                format!("{header}: changed the group's membership\n")
+            }
             Some(_) => format!("{header}: unsent a message\n"),
             None => match m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                 Some(t) => format!("{header}: {t}\n"),
@@ -527,6 +530,9 @@ fn openai_prompt(m: &InboundMessage) -> String {
         (Some(r), _) => s.push_str(&format!(
             "Message guid: {guid}\nReacted-to message guid: {} (actions without a target_guid apply to it)",
             r.target_guid
+        )),
+        (None, Some(ev)) if ev.kind == "members" => s.push_str(&format!(
+            "Message guid: {guid}\nMembership change — the group roster is now the current participants (no message to target)"
         )),
         (None, Some(ev)) => {
             let verb = if ev.kind == "edit" { "Edited" } else { "Unsent" };
