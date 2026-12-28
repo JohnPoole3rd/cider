@@ -29,7 +29,7 @@
 //! `vendor/RUSTPUSH_REV`); rustpush has no stable API, so re-check them when you
 //! bump the vendor pin.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -395,6 +395,13 @@ impl ChatRegistry {
     /// state, a reliable exact hit with no overlap guessing — then re-keys it
     /// to the new full roster while keeping the chat id, and adopts Apple's
     /// membership counter (never backwards). Returns the chat's id.
+    ///
+    /// If the new roster's key is already held by a *different* chat, the two
+    /// have converged on the same member set. Rather than silently overwriting,
+    /// the moving chat is folded into the established one: the container keeps
+    /// the lower (older, more canonical) id, adopts the fresher roster and
+    /// counter, and takes the pushed name only when the change carried one. The
+    /// retired id is never reused.
     pub fn apply_member_change(
         &mut self,
         pre_change: &[String],
@@ -406,13 +413,15 @@ impl ChatRegistry {
         // (e.g. the change happened while the daemon was offline), fall back
         // to identify, which mints a new id for the unknown chat.
         let find_key = chat_key(pre_change);
-        let chat_id = match self.entries.get(&find_key) {
+        let moving_id = match self.entries.get(&find_key) {
             Some(e) => e.chat_id,
             None => self.identify(find_key.clone(), pre_change.to_vec(), chat_name.clone()),
         };
-        // Re-key to the new roster, keeping the id, and adopt Apple's counter.
+        // Re-key to the new roster, with an explicit collision policy instead
+        // of a bare overwrite.
         let new_key = chat_key(new_participants);
         if let Some(mut e) = self.entries.remove(&find_key) {
+            // Refresh the moving entry with the new roster + pushed metadata.
             e.participants = new_participants.to_vec();
             if chat_name.is_some() {
                 e.chat_name = chat_name;
@@ -420,10 +429,41 @@ impl ChatRegistry {
             if group_version > e.group_version {
                 e.group_version = group_version;
             }
-            self.entries.insert(new_key, e);
+            let surviving_id = match self.entries.entry(new_key) {
+                // No collision: clean re-key — the moving chat keeps its id.
+                Entry::Vacant(v) => {
+                    let id = e.chat_id;
+                    v.insert(e);
+                    id
+                }
+                // Collision: fold the moving chat into the established one.
+                Entry::Occupied(mut o) => {
+                    let keep = o.get_mut();
+                    let established_id = keep.chat_id;
+                    // id: the lower (older, more canonical) id survives; the
+                    // other is retired (never reused).
+                    let surviving_id = established_id.min(moving_id);
+                    keep.chat_id = surviving_id;
+                    // roster + counter: adopt the fresher state.
+                    keep.participants = std::mem::take(&mut e.participants);
+                    if e.group_version > keep.group_version {
+                        keep.group_version = e.group_version;
+                    }
+                    // name: take the pushed name only when the change carried
+                    // one; otherwise the established name stands.
+                    if e.chat_name.is_some() {
+                        keep.chat_name = e.chat_name.take();
+                    }
+                    log::info!(
+                        "roster collision: chats {established_id} and {moving_id} converged on the same member set; kept id {surviving_id}"
+                    );
+                    surviving_id
+                }
+            };
             self.save();
+            return surviving_id;
         }
-        chat_id
+        moving_id
     }
 
     /// Resolve an inbound push to a chat id, reproducing Apple's invariant: the
@@ -3397,6 +3437,57 @@ mod tests {
         assert_eq!(reg.entries.len(), 1, "a large change must not split the chat");
         assert_eq!(reg.lookup(gid).unwrap().participants, reshuffled);
         assert_eq!(reg.lookup(gid).unwrap().group_version, 4);
+    }
+
+    /// When a membership change re-keys a chat onto a roster whose canonical key
+    /// is *already held by another chat*, the two have converged on the same
+    /// member set. The fold must keep the lower (older, more canonical) id,
+    /// adopt the fresher roster + counter, and take the pushed name only when
+    /// the change carried one — never a silent overwrite, and the retired id is
+    /// not reused.
+    #[test]
+    fn member_change_folds_on_roster_collision() {
+        let mut reg = ChatRegistry::new();
+        // Two distinct chats: an established 3-person group, and a 4-person
+        // group that shares all of its members plus one.
+        let established = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+        ];
+        let gid1 = reg.identify(chat_key(&established), established.clone(), Some("Alpha".into()));
+        let bigger = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+            "dave@x.com".to_string(),
+        ];
+        let gid2 = reg.identify(chat_key(&bigger), bigger.clone(), None);
+        assert_ne!(gid1, gid2, "two distinct rosters start as two chats");
+        assert_eq!(reg.entries.len(), 2);
+
+        // The 4-person group loses dave, converging onto the established
+        // group's exact roster/key. apply_member_change must fold, not clobber.
+        let converged = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+        ];
+        let id = reg.apply_member_change(&bigger, &converged, Some("Beta".into()), 7);
+
+        // The lower (older) id survives the fold; the other is retired.
+        assert_eq!(id, gid1.min(gid2), "the lower id survives a roster collision");
+        assert_eq!(reg.entries.len(), 1, "converging chats fold into one entry");
+        let entry = reg.lookup(id).unwrap();
+        assert_eq!(entry.participants, converged, "survivor holds the new roster");
+        assert_eq!(entry.group_version, 7, "counter adopts the newer push");
+        assert_eq!(
+            entry.chat_name.as_deref(),
+            Some("Beta"),
+            "pushed name adopted when the change carried one"
+        );
+        // The retired id is gone — not reused, not left dangling.
+        assert!(reg.lookup(gid1.max(gid2)).is_none(), "the retired id is gone");
     }
 
     /// The cider-initiated mirror of the c=190 arm: after cider adds or removes
