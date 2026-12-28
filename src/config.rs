@@ -294,9 +294,8 @@ impl Default for ReceiptsConfig {
 
 /// What the bot can do. Each flag gates one behavior: most are actions the
 /// agent emits (a disabled one is left out of the action contract shown to
-/// the model and skipped silently if it emits it anyway), while `auto_rejoin`
-/// is performed by the bridge on its own. `none` (stay silent) isn't a tool —
-/// it stays available regardless.
+/// the model and skipped silently if it emits it anyway). `none` (stay
+/// silent) isn't a tool — it stays available regardless.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolsConfig {
@@ -314,12 +313,6 @@ pub struct ToolsConfig {
     pub vcard: bool,
     /// Adding / removing people in the chat (`members`).
     pub members: bool,
-    /// Re-add the bot to a group immediately when a membership-change push
-    /// shows it was removed. The pushed roster is Apple's ground truth, so
-    /// the rejoin only puts the bot back — it never fights the group's real
-    /// membership. Fire-and-forget (like receipts). `false` = stay out when
-    /// removed (re-add by hand or via the `members` tool).
-    pub auto_rejoin: bool,
 }
 
 impl Default for ToolsConfig {
@@ -332,7 +325,6 @@ impl Default for ToolsConfig {
             unsend: true,
             vcard: true,
             members: true,
-            auto_rejoin: true,
         }
     }
 }
@@ -484,10 +476,6 @@ impl SidecarConfig {
         if let Some(v) = env_bool("CIDER_TOOL_MEMBERS") {
             self.tools.members = v;
         }
-
-        if let Some(v) = env_bool("CIDER_TOOL_AUTO_REJOIN") {
-            self.tools.auto_rejoin = v;
-        }
     }
 }
 
@@ -578,7 +566,6 @@ receipts:
 tools:
   send: false
   members: true
-  auto_rejoin: false
 "#;
         let cfg = SidecarConfig::from_yaml(yaml).expect("yaml parses");
         assert_eq!(cfg.device.name, "cider");
@@ -601,7 +588,6 @@ tools:
         assert!(!cfg.tools.send);
         assert!(cfg.tools.members);
         assert!(cfg.tools.react && cfg.tools.vcard); // defaults kept
-        assert!(!cfg.tools.auto_rejoin);
         // Untouched sections keep their defaults.
         assert!(cfg.engagement.require_wake_word);
         assert!(cfg.engagement.dm_always_engages);
@@ -642,8 +628,6 @@ tools:
                 && cfg.tools.vcard
                 && cfg.tools.members
         );
-        // Auto-rejoin ships on by default.
-        assert!(cfg.tools.auto_rejoin);
     }
 
     /// Env vars override the tools toggles (`CIDER_TOOL_*`).

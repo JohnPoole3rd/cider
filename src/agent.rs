@@ -487,6 +487,11 @@ fn openai_prompt(m: &InboundMessage) -> String {
         (true, None) => format!("[iMessage] group chat from {} ({})", sender, owner),
         _ => format!("[iMessage] DM from {} ({})", sender, owner),
     };
+    // Tell the agent his own handle so he knows which address is himself.
+    let mut s = String::new();
+    if let Some(bot_handle) = &m.bot_handle {
+        s.push_str(&format!("Your handle: {bot_handle}\n"));
+    }
     // What the sender did: a reaction, a message event (edit/unsend), a
     // message with text, or an attachment-only message.
     let what = match &m.reaction {
@@ -503,7 +508,14 @@ fn openai_prompt(m: &InboundMessage) -> String {
                 m.text.as_deref().unwrap_or("").trim()
             ),
             Some(ev) if ev.kind == "members" => {
-                format!("{header}: changed the group's membership\n")
+                let mut desc = format!("{header}: changed the group's membership");
+                if !ev.removed.is_empty() {
+                    desc.push_str(&format!(" — removed {}", ev.removed.join(", ")));
+                }
+                if !ev.added.is_empty() {
+                    desc.push_str(&format!(" — added {}", ev.added.join(", ")));
+                }
+                format!("{desc}\n")
             }
             Some(_) => format!("{header}: unsent a message\n"),
             None => match m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -945,6 +957,7 @@ mod tests {
             event: None,
             is_owner: false,
             owner_addresses: vec![],
+            bot_handle: None,
             history: vec![],
         }
     }
@@ -1331,6 +1344,8 @@ mod tests {
         m.event = Some(crate::transport::MessageEventInfo {
             kind: "unsend".into(),
             target_guid: "TARGET-GUID".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         let p = generic_payload(&m, "");
         assert_eq!(p["event"]["kind"], "unsend");
@@ -1351,6 +1366,8 @@ mod tests {
         m.event = Some(crate::transport::MessageEventInfo {
             kind: "edit".into(),
             target_guid: "TARGET-GUID2".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         let pr = openai_prompt(&m);
         assert!(
@@ -1637,7 +1654,6 @@ mod tests {
             unsend: false,
             vcard: false,
             members: false,
-            auto_rejoin: false,
         };
         // The one enabled tool still parses.
         let body = serde_json::json!({"action": "react", "reaction": "love"});
@@ -1694,7 +1710,6 @@ mod tests {
             unsend: false,
             vcard: false,
             members: true,
-            auto_rejoin: true,
         };
         let some = openai_system(&tools);
         assert!(some.contains("\"action\":\"react\""), "{some}");

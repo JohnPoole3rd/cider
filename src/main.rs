@@ -351,6 +351,7 @@ mod tests {
             event: None,
             is_owner: false,
             owner_addresses: Vec::new(),
+            bot_handle: None,
             history: Vec::new(),
         }
     }
@@ -388,6 +389,8 @@ mod tests {
         ev.event = Some(crate::transport::MessageEventInfo {
             kind: "unsend".into(),
             target_guid: "TARGET".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         assert!(should_forward(&cfg, &ev), "event-only message must pass");
         // Nothing at all: drop.

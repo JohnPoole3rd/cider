@@ -244,6 +244,7 @@ mod tests {
             event: None,
             is_owner: false,
             owner_addresses: Vec::new(),
+            bot_handle: None,
             history: Vec::new(),
         }
     }
@@ -553,6 +554,8 @@ mod tests {
         edit.event = Some(crate::transport::MessageEventInfo {
             kind: "edit".into(),
             target_guid: "BOT-MSG".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         edit.reply_guid = Some("BOT-MSG".into()); // transport sets this for events
         assert_eq!(
@@ -580,6 +583,8 @@ mod tests {
         un.event = Some(crate::transport::MessageEventInfo {
             kind: "unsend".into(),
             target_guid: "BOT-MSG2".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         un.reply_guid = Some("BOT-MSG2".into());
         assert_eq!(
@@ -596,6 +601,8 @@ mod tests {
         other.event = Some(crate::transport::MessageEventInfo {
             kind: "edit".into(),
             target_guid: "SOMEONE-ELSES-GUID".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         other.reply_guid = Some("SOMEONE-ELSES-GUID".into());
         assert_eq!(

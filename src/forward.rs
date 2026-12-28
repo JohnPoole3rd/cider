@@ -730,6 +730,7 @@ mod tests {
             event: None,
             is_owner: false,
             owner_addresses: vec![],
+            bot_handle: None,
             history: vec![],
         }
     }
@@ -1011,6 +1012,8 @@ mod tests {
         m.event = Some(crate::transport::MessageEventInfo {
             kind: "unsend".into(),
             target_guid: "UNSNT-MSG".into(),
+            added: Vec::new(),
+            removed: Vec::new(),
         });
         // No target -> the unsent message.
         assert_eq!(
