@@ -348,13 +348,14 @@ fn inbound_summary(m: &InboundMessage) -> String {
             None => format!("{verb} {} to a message", r.reaction),
         }
     } else if let Some(ev) = &m.event {
-        if ev.kind == "edit" {
-            format!(
+        match ev.kind.as_str() {
+            "edit" => format!(
                 "edited a message to \"{}\"",
                 m.text.as_deref().unwrap_or("").trim()
-            )
-        } else {
-            "unsent a message".to_string()
+            ),
+            "members" => "changed the member list".to_string(),
+            "rename" => "renamed the group".to_string(),
+            _ => "unsent a message".to_string(),
         }
     } else if let Some(t) = m.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         t.chars().take(80).collect()
