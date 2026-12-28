@@ -2839,8 +2839,18 @@ async fn to_inbound(
     // guid-less groups fall back to roster keying (see `conversation_key`).
     let thread_guid = inst.conversation.as_ref().and_then(|c| c.sender_guid.clone());
 
-    let (text, reaction, attachments, participants, cv_name, reply_guid, event, group_version) =
-        match &inst.message {
+    let (
+        text,
+        reaction,
+        attachments,
+        participants,
+        cv_name,
+        reply_guid,
+        event,
+        group_version,
+        resolved_chat_id,
+        resolved_thread_guid,
+    ) = match &inst.message {
             Message::Message(nm) => {
                 let text = normal_message_text(nm);
                 let attachments = extract_attachments(nm, conn).await;
@@ -2854,6 +2864,8 @@ async fn to_inbound(
                     nm.reply_guid.clone(),
                     None,
                     conv.group_version,
+                    None,
+                    None,
                 )
             }
             Message::React(rm) => {
@@ -2870,6 +2882,8 @@ async fn to_inbound(
                     Some(rm.to_uuid.clone()),
                     None,
                     conv.group_version,
+                    None,
+                    None,
                 )
             }
             Message::Edit(e) => {
@@ -2877,10 +2891,12 @@ async fn to_inbound(
                 // text (so a wake word in it still matches, and the agent can
                 // read what it became); the reply target is the edited
                 // message, so the gate engages when one of the bot's own is
-                // changed. The push may carry no conversation (only the target
-                // guid) — resolve the chat from the shared history then.
+                // changed. Apple gives the event only the target message's
+                // guid (not the group id), so the conversation is resolved by
+                // finding which chat holds that message — see
+                // `event_conversation`.
                 let text = e.new_parts.raw_text();
-                let (participants, cv_name) =
+                let (resolved_chat_id, participants, cv_name, resolved_thread_guid) =
                     event_conversation(inst, &e.tuuid, history, registry)?;
                 (
                     Some(text).filter(|t| !t.trim().is_empty()),
@@ -2894,13 +2910,15 @@ async fn to_inbound(
                         target_guid: e.tuuid.clone(),
                     }),
                     0, // no conversation data: version-less event
+                    resolved_chat_id,
+                    resolved_thread_guid,
                 )
             }
             Message::Unsend(u) => {
                 // An unsend event carries no content (the message is gone) —
-                // the event itself is the signal. Same conversation fallback
-                // as the edit arm.
-                let (participants, cv_name) =
+                // the event itself is the signal. Same guid -> conversation
+                // resolution as the edit arm.
+                let (resolved_chat_id, participants, cv_name, resolved_thread_guid) =
                     event_conversation(inst, &u.tuuid, history, registry)?;
                 (
                     None,
@@ -2914,6 +2932,8 @@ async fn to_inbound(
                         target_guid: u.tuuid.clone(),
                     }),
                     0, // no conversation data: version-less event
+                    resolved_chat_id,
+                    resolved_thread_guid,
                 )
             }
             Message::ChangeParticipants(cp) => {
@@ -2956,6 +2976,8 @@ async fn to_inbound(
                         target_guid: inst.id.clone(),
                     }),
                     cp.group_version,
+                    None,
+                    None,
                 )
             }
             Message::RenameMessage(rn) => {
@@ -2976,17 +2998,33 @@ async fn to_inbound(
                         target_guid: inst.id.clone(),
                     }),
                     conv.group_version,
+                    None,
+                    None,
                 )
             }
             _ => return None, // skip typing / receipts / errors
         };
 
+    // The conversation's wire identity: an event resolved from history
+    // carries its entry's guid; otherwise it's the push's conversation guid
+    // (none for a guid-less group/DM).
+    let effective_thread_guid = resolved_thread_guid.or(thread_guid);
     let is_group = participants.len() > 2;
-    let key = conversation_key(&participants, thread_guid.as_deref(), my_handles);
-    let chat_id = registry
-        .lock()
-        .ok()?
-        .resolve_inbound(participants.clone(), cv_name.clone(), group_version, thread_guid);
+    let key = conversation_key(&participants, effective_thread_guid.as_deref(), my_handles);
+    // An event resolved directly from history (by the target message's guid)
+    // already knows its chat; everything else is keyed by `resolve_inbound`.
+    let chat_id = match resolved_chat_id {
+        Some(id) => id,
+        None => registry
+            .lock()
+            .ok()?
+            .resolve_inbound(
+                participants.clone(),
+                cv_name.clone(),
+                group_version,
+                effective_thread_guid,
+            ),
+    };
 
     // A message sent by one of the bot's own handles is an echo of its own send
     // (e.g. redelivered via push) — flag it so CIDER_SKIP_FROM_ME filters it
@@ -3027,30 +3065,71 @@ async fn to_inbound(
 
 /// Resolve the conversation an edit/unsend event belongs to. Apple's edit and
 /// unsend pushes carry only the target message's guid — no participants, no
-/// chat name — so when `inst.conversation` is absent, find the chat by
-/// scanning the shared history for the target guid (the edited/unsent message
-/// is already recorded there). An event whose guid can't be found (message
-/// older than the context window) is dropped — the push carries nothing to
-/// attribute it to.
+/// chat name — so resolve the conversation the way the iPhone does: an event
+/// references a *message*, and the message belongs to a thread, so find which
+/// chat holds that message in the shared history (the edited/unsent message is
+/// already recorded there) and use that chat directly. Only when the target
+/// message isn't in history (older than the context window, or a restart wiped
+/// it) fall back to the push's conversation object, which the caller keys via
+/// [`ChatRegistry::resolve_inbound`].
+///
+/// Returns `(chat_id, participants, cv_name, thread_guid)`:
+/// - `chat_id` is `Some` when the conversation was resolved directly from
+///   history — the caller uses it as-is; `None` when the caller should resolve
+///   it from the roster/guid via `resolve_inbound`.
+/// - `thread_guid` is the conversation's wire identity (Apple's `gid`), from
+///   the registry entry (history path) or the conversation object (fallback),
+///   so the caller can key the chat consistently.
 fn event_conversation(
     inst: &MessageInst,
     target_guid: &str,
     history: &Mutex<HashMap<i64, VecDeque<HistoryMessage>>>,
     registry: &Arc<Mutex<ChatRegistry>>,
-) -> Option<(Vec<String>, Option<String>)> {
-    if let Some(conv) = inst.conversation.as_ref() {
-        return Some((conv.participants.clone(), conv.cv_name.clone()));
-    }
-    // Find which chat holds the target message, then read its metadata back
-    // from the registry. The two locks are taken one at a time (never nested).
-    let found = history.lock().ok().and_then(|hist| {
+) -> Option<(Option<i64>, Vec<String>, Option<String>, Option<String>)> {
+    // 1. Direct message-guid -> conversation lookup: find which chat holds the
+    //    target message in the shared history, and use that chat.
+    if let Some(chat_id) = history.lock().ok().and_then(|hist| {
         hist.iter()
             .find(|(_, entries)| entries.iter().any(|e| e.guid == target_guid))
             .map(|(chat_id, _)| *chat_id)
-    })?;
-    let reg = registry.lock().ok()?;
-    let entry = reg.lookup(found)?;
-    Some((entry.participants.clone(), entry.chat_name.clone()))
+    }) {
+        // Read the chat's metadata (roster/name/wire identity) back from the
+        // registry. The two locks are taken one at a time (never nested). If
+        // the entry is somehow missing, fall back to the conversation object.
+        let (participants, cv_name, thread_guid) = registry
+            .lock()
+            .ok()
+            .and_then(|reg| {
+                reg.lookup(chat_id).map(|e| {
+                    (
+                        e.participants.clone(),
+                        e.chat_name.clone(),
+                        e.thread_guid.clone(),
+                    )
+                })
+            })
+            .or_else(|| {
+                inst.conversation.as_ref().map(|conv| {
+                    (
+                        conv.participants.clone(),
+                        conv.cv_name.clone(),
+                        conv.sender_guid.clone(),
+                    )
+                })
+            })
+            .unwrap_or_default();
+        return Some((Some(chat_id), participants, cv_name, thread_guid));
+    }
+    // 2. Fallback: the target message isn't in history — use the push's
+    //    conversation object (roster/guid); the caller keys it via
+    //    `resolve_inbound`.
+    let conv = inst.conversation.as_ref()?;
+    Some((
+        None,
+        conv.participants.clone(),
+        conv.cv_name.clone(),
+        conv.sender_guid.clone(),
+    ))
 }
 
 /// Extract plain text from a `NormalMessage`: its `parts` are an ordered list of
@@ -3398,14 +3477,74 @@ mod tests {
             }]),
         );
 
-        // Guid found in history -> the chat's real participants and name.
-        let (participants, name) =
+        // Guid found in history -> the chat is resolved directly by the target
+        // message's guid (not by recomputing its roster), with its real
+        // participants and name.
+        let (resolved_id, participants, name, _thread_guid) =
             event_conversation(&unsend, "MSG-GUID", &history, &registry).unwrap();
+        assert_eq!(resolved_id, Some(chat_id), "resolved straight from the guid");
         assert_eq!(participants, vec!["a", "b", "c"]);
         assert_eq!(name.as_deref(), Some("The Group"));
 
         // Unknown guid -> dropped: the push carries nothing to attribute it to.
         assert!(event_conversation(&unsend, "OLD-GUID", &history, &registry).is_none());
+    }
+
+    /// The common case: an established gid-keyed group receives an unsend
+    /// event that carries only the target message's guid (no conversation
+    /// object). The conversation is resolved by finding which chat holds that
+    /// message — not by recomputing its roster — so the event lands on the
+    /// group's existing chat id, and the entry's wire identity comes back with
+    /// it (so the caller keys the chat consistently).
+    #[test]
+    fn event_conversation_resolves_gid_keyed_group_by_message_guid() {
+        let registry = Arc::new(Mutex::new(ChatRegistry::new()));
+        // An established group, keyed on Apple's stable wire GUID.
+        let chat_id = registry.lock().unwrap().resolve_inbound(
+            vec!["a@x.com".into(), "b@x.com".into(), "c@x.com".into()],
+            Some("Team".into()),
+            7,
+            Some("GROUP-GUID".into()),
+        );
+        let history = Mutex::new(HashMap::new());
+        history.lock().unwrap().insert(
+            chat_id,
+            VecDeque::from([HistoryMessage {
+                sender: None,
+                text: None,
+                guid: "THE-MESSAGE".into(),
+                timestamp: None,
+                is_from_me: false,
+                attachments: Vec::new(),
+                reaction: None,
+                event: None,
+            }]),
+        );
+        // An unsend push with no conversation object — only the message guid.
+        let unsend = MessageInst {
+            id: "PUSH-2".into(),
+            sender: Some("tel:+16143183638".into()),
+            conversation: None,
+            message: Message::Unsend(UnsendMessage {
+                tuuid: "THE-MESSAGE".into(),
+                edit_part: 0,
+            }),
+            sent_timestamp: 0,
+            target: None,
+            send_delivered: false,
+            verification_failed: false,
+            certified_context: None,
+        };
+        let (resolved_id, participants, name, thread_guid) =
+            event_conversation(&unsend, "THE-MESSAGE", &history, &registry).unwrap();
+        assert_eq!(resolved_id, Some(chat_id), "resolved straight from the guid");
+        assert_eq!(participants, vec!["a@x.com", "b@x.com", "c@x.com"]);
+        assert_eq!(name.as_deref(), Some("Team"));
+        assert_eq!(
+            thread_guid.as_deref(),
+            Some("GROUP-GUID"),
+            "the wire identity comes from the entry"
+        );
     }
 
     /// The persisted-handle check reuses a choice only while it is still one of
