@@ -339,11 +339,23 @@ impl ChatRegistry {
         1
     }
 
-    /// Replace a chat's participant list (after a member change succeeded),
-    /// so subsequent changes compute from the current membership.
+    /// Replace a chat's participant list (after a member change succeeded), so
+    /// subsequent changes compute from the current membership. This is the
+    /// cider-initiated mirror of a c=190 push: the same chat keeps its id while
+    /// its roster is updated, and the entry is re-keyed to the new roster so the
+    /// registry key still matches membership (otherwise the next inbound message
+    /// would miss the stale key and mint a duplicate chat).
     pub fn set_participants(&mut self, chat_id: i64, participants: Vec<String>) {
-        if let Some(e) = self.entries.values_mut().find(|e| e.chat_id == chat_id) {
-            e.participants = participants;
+        let old_key = self
+            .entries
+            .iter()
+            .find(|(_, e)| e.chat_id == chat_id)
+            .map(|(k, _)| k.clone());
+        if let Some(old_key) = old_key {
+            let mut entry = self.entries.remove(&old_key).expect("key just found");
+            entry.participants = participants;
+            let new_key = chat_key(&entry.participants);
+            self.entries.insert(new_key, entry);
             self.save();
         }
     }
@@ -3057,6 +3069,48 @@ mod tests {
         assert_eq!(reg.entries.len(), 1, "a large change must not split the chat");
         assert_eq!(reg.lookup(gid).unwrap().participants, reshuffled);
         assert_eq!(reg.lookup(gid).unwrap().group_version, 4);
+    }
+
+    /// The cider-initiated mirror of the c=190 arm: after cider adds or removes
+    /// a member (`manage_members`), `set_participants` updates the *same*
+    /// chat's info — the id holds, the entry is re-keyed to the new
+    /// membership, and the bumped group version and name survive — so the next
+    /// inbound message for that chat hits the existing entry instead of
+    /// minting a duplicate.
+    #[test]
+    fn set_participants_rekeys_to_the_new_roster() {
+        let mut reg = ChatRegistry::new();
+        let group = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "carol@x.com".to_string(),
+        ];
+        let gid = reg.identify(chat_key(&group), group.clone(), Some("Team".into()));
+        // Bump the version the way manage_members does before the send.
+        reg.bump_group_version(gid);
+
+        // Cider swaps carol for dave: the roster updates in place.
+        let new_roster = vec![
+            "alice@x.com".to_string(),
+            "bob@x.com".to_string(),
+            "dave@x.com".to_string(),
+        ];
+        reg.set_participants(gid, new_roster.clone());
+
+        assert_eq!(reg.entries.len(), 1, "a member change must not split the chat");
+        assert!(
+            reg.entries.contains_key(&chat_key(&new_roster)),
+            "re-keyed to the new roster"
+        );
+        assert!(!reg.entries.contains_key(&chat_key(&group)), "stale key removed");
+        let entry = reg.lookup(gid).unwrap();
+        assert_eq!(entry.participants, new_roster, "the registry reflects the change");
+        assert_eq!(entry.group_version, 1, "the bumped version survives the re-key");
+        assert_eq!(entry.chat_name.as_deref(), Some("Team"), "the name survives");
+
+        // The next inbound message for the new roster hits this entry — same id.
+        assert_eq!(reg.identify(chat_key(&new_roster), new_roster, None), gid);
+        assert_eq!(reg.entries.len(), 1, "no duplicate after the change");
     }
 
     /// The keystore global must be initialized before any rustpush key
