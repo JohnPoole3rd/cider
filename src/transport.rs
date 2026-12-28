@@ -29,7 +29,7 @@
 //! `vendor/RUSTPUSH_REV`); rustpush has no stable API, so re-check them when you
 //! bump the vendor pin.
 
-use std::collections::{hash_map::Entry, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -246,6 +246,14 @@ pub struct InboundMessage {
 pub struct ChatRegistry {
     entries: HashMap<String, ChatEntry>,
     next_id: i64,
+    /// The bot's own handles, learned at sign-in (see
+    /// [`ChatRegistry::set_self_handles`]). A DM's identity is the *other*
+    /// party, so these are excluded from the DM key (see [`conversation_key`]);
+    /// a group's key is its wire GUID, so they don't affect it. Not persisted —
+    /// re-set each run. Empty until sign-in, when DMs fall back to keying on
+    /// the whole roster.
+    #[serde(skip)]
+    self_handles: Vec<String>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -274,7 +282,12 @@ pub struct ChatEntry {
 impl ChatRegistry {
     /// In-memory-only registry (ids start at 1 and are not persisted).
     pub fn new() -> Self {
-        Self { entries: HashMap::new(), next_id: 1, path: None }
+        Self {
+            entries: HashMap::new(),
+            next_id: 1,
+            self_handles: Vec::new(),
+            path: None,
+        }
     }
 
     /// Persistent registry: loads `path` if it exists (a missing or corrupt
@@ -300,6 +313,20 @@ impl ChatRegistry {
         reg
     }
 
+    /// Record the bot's own handles (learned at sign-in). A DM's identity is the
+    /// *other* party, so these handles are excluded from the DM key (see
+    /// [`conversation_key`]); a group's key is its wire GUID, so they don't touch
+    /// it. Re-keys existing entries so any DMs already keyed on the whole roster
+    /// adopt the other-party key — ids never move. No-op on an empty list (the
+    /// not-yet-signed-in fallback keys DMs on the roster).
+    pub fn set_self_handles(&mut self, handles: Vec<String>) {
+        if handles.is_empty() {
+            return;
+        }
+        self.self_handles = handles;
+        self.migrate_keys();
+    }
+
     /// Re-key every persisted entry to its canonical [`chat_key`], preserving
     /// each chat's id, so a registry written by an older key scheme upgrades
     /// cleanly (ids — what agents key per-chat state on — never move). Two
@@ -312,7 +339,8 @@ impl ChatRegistry {
             let Some(entry) = self.entries.remove(&old_key) else {
                 continue;
             };
-            let new_key = conversation_key(&entry.participants, entry.thread_guid.as_deref());
+            let new_key =
+                conversation_key(&entry.participants, entry.thread_guid.as_deref(), &self.self_handles);
             if new_key != old_key {
                 migrated += 1;
             }
@@ -332,9 +360,9 @@ impl ChatRegistry {
     /// identifier (see [`chat_key`]). An existing entry has its display
     /// metadata refreshed (renames, participant changes) without the id moving;
     /// a key miss mints a new id. Inbound pushes normally enter through
-    /// [`ChatRegistry::resolve_inbound`], which layers the membership-variant
-    /// and name rules on top; [`ChatRegistry::apply_member_change`] handles
-    /// Apple's c=190 push directly.
+    /// [`ChatRegistry::resolve_inbound`], which keys a group on its wire GUID
+    /// and a DM on the other party; [`ChatRegistry::apply_member_change`]
+    /// handles Apple's c=190 push directly.
     pub fn identify(&mut self, key: String, participants: Vec<String>, chat_name: Option<String>) -> i64 {
         if let Some(e) = self.entries.get_mut(&key) {
             let mut changed = false;
@@ -395,9 +423,10 @@ impl ChatRegistry {
     /// Replace a chat's participant list (after a member change succeeded), so
     /// subsequent changes compute from the current membership. This is the
     /// cider-initiated mirror of a c=190 push: the same chat keeps its id while
-    /// its roster is updated, and the entry is re-keyed to the new roster so the
-    /// registry key still matches membership (otherwise the next inbound message
-    /// would miss the stale key and mint a duplicate chat).
+    /// its roster is updated, and the entry is re-keyed to its stable identity
+    /// key (`gid:` for a GUID-bearing group, the other party for a DM, the
+    /// canonical roster otherwise) so the next inbound message still hits the
+    /// existing entry instead of minting a duplicate.
     pub fn set_participants(&mut self, chat_id: i64, participants: Vec<String>) {
         let old_key = self
             .entries
@@ -408,8 +437,10 @@ impl ChatRegistry {
             let mut entry = self.entries.remove(&old_key).expect("key just found");
             entry.participants = participants;
             // A GUID-bearing group keeps its `gid:` key (its identity is stable);
-            // a roster-keyed chat re-keys to its new canonical member set.
-            let new_key = conversation_key(&entry.participants, entry.thread_guid.as_deref());
+            // a roster-keyed chat re-keys to its new canonical member set; a DM
+            // re-keys onto the other party.
+            let new_key =
+                conversation_key(&entry.participants, entry.thread_guid.as_deref(), &self.self_handles);
             self.entries.insert(new_key, entry);
             self.save();
         }
@@ -424,14 +455,11 @@ impl ChatRegistry {
     /// keeps one Messages row stable as members join and leave). A change that
     /// arrives while offline (no entry yet) mints one under the GUID.
     ///
-    /// Without a GUID (a legacy group or a DM), the chat is found by its
-    /// *pre-change* roster — a reliable exact hit with no overlap guessing —
-    /// then re-keyed to the new roster while keeping the id. If the new roster's
-    /// key is already held by a *different* chat, the two have converged on the
-    /// same member set: rather than silently overwriting, the moving chat is
-    /// folded into the established one (the lower id survives, the fresher
-    /// roster and counter are adopted, and the pushed name is taken only when
-    /// the change carried one). The retired id is never reused.
+    /// Without a GUID (a transitional group or a DM), the chat is found by its
+    /// pre-change roster, then re-keyed to its stable identity key while keeping
+    /// the id. If that key is already held by another chat, the two have
+    /// converged on the same members: the established entry keeps its id and
+    /// adopts the fresher roster, counter, and pushed name.
     pub fn apply_member_change(
         &mut self,
         thread_guid: Option<String>,
@@ -454,11 +482,8 @@ impl ChatRegistry {
                     e.group_version = group_version;
                 }
                 let chat_id = e.chat_id;
-                // Re-key only if the change altered the conversation's shape
-                // (e.g. it shrank below group size); a GUID-bearing group keeps
-                // its `gid:` key otherwise.
-                let new_key = conversation_key(new_participants, Some(guid.as_str()));
-                self.entries.insert(new_key, e);
+                // The `gid:` key never moves — re-insert under the same key.
+                self.entries.insert(gid_key, e);
                 self.save();
                 return chat_id;
             }
@@ -472,15 +497,14 @@ impl ChatRegistry {
                 group_version,
             );
         }
-        // Group without a GUID (or a DM): re-key by roster, with the explicit
-        // collision fold. Find the chat by the pre-change roster; if it isn't in
-        // the registry, identify mints a new id for the unknown chat.
-        let find_key = chat_key(pre_change);
+        // Without a GUID (a transitional group or a DM): find the chat by its
+        // pre-change roster, then re-key it to its stable identity key while
+        // keeping the id. If it isn't in the registry, identify mints one.
+        let find_key = conversation_key(pre_change, None, &self.self_handles);
         let moving_id = match self.entries.get(&find_key) {
             Some(e) => e.chat_id,
             None => self.identify(find_key.clone(), pre_change.to_vec(), chat_name.clone()),
         };
-        let new_key = chat_key(new_participants);
         if let Some(mut e) = self.entries.remove(&find_key) {
             // Refresh the moving entry with the new roster + pushed metadata.
             e.participants = new_participants.to_vec();
@@ -490,6 +514,9 @@ impl ChatRegistry {
             if group_version > e.group_version {
                 e.group_version = group_version;
             }
+            // Re-key to the conversation's stable identity key, keeping the id.
+            let new_key =
+                conversation_key(&e.participants, e.thread_guid.as_deref(), &self.self_handles);
             let surviving_id = match self.entries.entry(new_key) {
                 // No collision: clean re-key — the moving chat keeps its id.
                 Entry::Vacant(v) => {
@@ -497,26 +524,25 @@ impl ChatRegistry {
                     v.insert(e);
                     id
                 }
-                // Collision: fold the moving chat into the established one.
+                // The key is already held: the two chats have converged on the
+                // same members. The established entry keeps its id and adopts
+                // the fresher roster, counter, and pushed name; the moving id
+                // is retired (never reused).
                 Entry::Occupied(mut o) => {
                     let keep = o.get_mut();
                     let established_id = keep.chat_id;
-                    // id: the lower (older, more canonical) id survives; the
-                    // other is retired (never reused).
                     let surviving_id = established_id.min(moving_id);
                     keep.chat_id = surviving_id;
-                    // roster + counter: adopt the fresher state.
                     keep.participants = std::mem::take(&mut e.participants);
                     if e.group_version > keep.group_version {
                         keep.group_version = e.group_version;
                     }
-                    // name: take the pushed name only when the change carried
-                    // one; otherwise the established name stands.
                     if e.chat_name.is_some() {
                         keep.chat_name = e.chat_name.take();
                     }
                     log::info!(
-                        "roster collision: chats {established_id} and {moving_id} converged on the same member set; kept id {surviving_id}"
+                        "converged chats {established_id} and {moving_id} share one member set; \
+                         kept id {surviving_id}"
                     );
                     surviving_id
                 }
@@ -527,30 +553,24 @@ impl ChatRegistry {
         moving_id
     }
 
-    /// Resolve an inbound push to a chat id, reproducing Apple's invariant: the
-    /// id is assigned once and never re-derived from the roster. Membership and
-    /// name are metadata that move *in place* under the same id.
+    /// Resolve an inbound push to a chat id. The id is assigned once and never
+    /// re-derived from the roster: a group carrying Apple's stable GUID is keyed
+    /// by that GUID (`gid:`), so its key never moves as membership changes — the
+    /// roster, name, and version are metadata beneath the conversation's fixed
+    /// identity. A DM is keyed by the other party.
     ///
-    /// A group carrying Apple's group GUID is keyed by that GUID (`gid:`), so
-    /// its key is stable across membership changes — the roster, name, and
-    /// version are metadata beneath the conversation's fixed identity. A group
-    /// without a GUID, and DMs, fall back to the canonical member set
-    /// (`group:`/`dm:`), which does re-key on membership drift.
-    ///
-    /// Decision ladder (strict rules, no scoring):
+    /// Decision (strict rules, no scoring):
     /// 1. Exact identity-key hit -> refresh the entry's metadata in place.
-    /// 2. Roster moved without a clean c=190 (the change rode a normal message,
-    ///    or the c=190 was missed / the daemon was offline): find the chat whose
-    ///    canonical roster is an exact or pure add/remove variant of the
-    ///    incoming one; closest lineage wins. Re-key in place, keep the id.
-    /// 3. Mixed change (some added AND some removed — neither roster contains the
-    ///    other): the group name disambiguates (metadata, never the key).
-    /// 4. No match -> a genuinely new conversation: mint an id.
+    /// 2. First GUID sighting: a roster-keyed group with the same members is the
+    ///    same conversation — migrate it onto its `gid:` key, keeping the id
+    ///    (exact roster match only; no variant/name guessing).
+    /// 3. No match -> a genuinely new conversation: mint an id.
     ///
-    /// Versioned pushes (`group_version` > 0, i.e. Apple's `pv`) adopt the
-    /// roster and counter only when at least as fresh as the stored version
-    /// (monotonic — a stale redelivery can't roll state back); version-less
-    /// pushes (synthetic events, renames) refresh the name only.
+    /// Roster/name freshness is monotonic: a *stale* versioned push (an older
+    /// Apple `pv` than stored) keeps the entry's roster and name — a redelivery
+    /// can't roll state back — while a fresh or version-less push (synthetic
+    /// events, renames) adopts the push's roster and name. The counter and wire
+    /// GUID are recorded monotonically either way.
     pub fn resolve_inbound(
         &mut self,
         participants: Vec<String>,
@@ -560,9 +580,9 @@ impl ChatRegistry {
     ) -> i64 {
         // The conversation's identity key: a group carrying Apple's stable GUID
         // is keyed by that GUID (`gid:`), so its id never moves as membership
-        // changes; a group without a GUID, and DMs, fall back to the canonical
-        // member set (`group:`/`dm:`).
-        let key = conversation_key(&participants, thread_guid.as_deref());
+        // changes; a group without a GUID falls back to its canonical member set
+        // (`group:`); a DM is keyed by the other party (`dm:`).
+        let key = conversation_key(&participants, thread_guid.as_deref(), &self.self_handles);
         // 1. Exact identity-key hit: refresh the entry's metadata in place.
         if self.entries.contains_key(&key) {
             return self.identify_with_version(
@@ -573,55 +593,55 @@ impl ChatRegistry {
                 group_version,
             );
         }
-        // 2/3. Roster moved (or the GUID just arrived): find the chat the
-        // update belongs to — by exact/membership-variant roster, or by name
-        // for a mixed change.
-        let canonical = canonical_participants(&participants);
-        match self.find_inplace_target(&canonical, chat_name.as_deref()) {
-            Some(target_key) => {
-                let mut entry = self.entries.remove(&target_key).expect("key just matched");
-                let chat_id = entry.chat_id;
-                // Name is unversioned metadata: always refresh when the push
-                // carries one. Roster + counter move only when the push is at
-                // least as fresh as the stored version (monotonic adoption).
-                if chat_name.is_some() {
-                    entry.chat_name = chat_name;
-                }
-                if group_version >= entry.group_version {
-                    entry.participants = participants;
-                    if group_version > entry.group_version {
-                        entry.group_version = group_version;
-                    }
-                }
-                // Back-fill the wire identity so the next push (and every send)
-                // keys on the GUID, not the roster. A roster-keyed chat keeps
-                // its existing GUID when this push carries none.
-                if thread_guid.is_some() {
+        // 2. First GUID sighting of a group: a roster-keyed group with the same
+        //    members is the same conversation — migrate it onto its `gid:` key,
+        //    keeping the id, rather than minting a duplicate. (Exact roster match
+        //    only; no variant/name guessing.)
+        if thread_guid.is_some() {
+            let canonical = canonical_participants(&participants);
+            if canonical.len() > 2 {
+                let old_key = self
+                    .entries
+                    .iter()
+                    .find(|(_, e)| {
+                        e.thread_guid.is_none()
+                            && canonical_participants(&e.participants) == canonical
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(old_key) = old_key {
+                    let mut entry = self.entries.remove(&old_key).expect("key just matched");
+                    let chat_id = entry.chat_id;
+                    // Back-fill the wire identity, then refresh the metadata
+                    // under the monotonic-freshness rule.
                     entry.thread_guid = thread_guid;
+                    if chat_name.is_some() {
+                        entry.chat_name = chat_name;
+                    }
+                    if group_version >= entry.group_version {
+                        entry.participants = participants;
+                        if group_version > entry.group_version {
+                            entry.group_version = group_version;
+                        }
+                    }
+                    self.entries.insert(key, entry);
+                    self.save();
+                    return chat_id;
                 }
-                // Re-key under the conversation's stable identity: a
-                // GUID-bearing group keeps `gid:` (its identity never moves);
-                // a roster-keyed chat re-keys to its new canonical member set.
-                let new_key = conversation_key(&entry.participants, entry.thread_guid.as_deref());
-                self.entries.insert(new_key, entry);
-                self.save();
-                chat_id
             }
-            // 4. No match: a genuinely new conversation.
-            None => self.identify_with_version(
-                key,
-                participants,
-                chat_name,
-                thread_guid,
-                group_version,
-            ),
         }
+        // 3. No match: a genuinely new conversation — mint an id.
+        self.identify_with_version(key, participants, chat_name, thread_guid, group_version)
     }
 
     /// Like [`ChatRegistry::identify`], but also records the conversation's
     /// wire identity (Apple's group GUID when the push carried one) and adopts
     /// Apple's membership counter (`pv`) monotonically, so exact-key hits keep
     /// both current (a version of 0 never moves a stored counter backwards).
+    ///
+    /// Roster/name freshness follows the same monotonic rule: a *stale*
+    /// versioned push (an older `pv` than the stored one) keeps the entry's
+    /// existing roster and name — a redelivery can't roll state backwards —
+    /// while a fresh or version-less push adopts the push's roster and name.
     fn identify_with_version(
         &mut self,
         key: String,
@@ -630,6 +650,13 @@ impl ChatRegistry {
         thread_guid: Option<String>,
         group_version: u64,
     ) -> i64 {
+        // Stale versioned push: keep the stored roster/name (no rollback).
+        let (participants, chat_name) = match self.entries.get(&key) {
+            Some(e) if group_version > 0 && group_version < e.group_version => {
+                (e.participants.clone(), e.chat_name.clone())
+            }
+            _ => (participants, chat_name),
+        };
         let chat_id = self.identify(key, participants, chat_name);
         let mut changed = false;
         if let Some(e) = self.entries.values_mut().find(|e| e.chat_id == chat_id) {
@@ -650,59 +677,6 @@ impl ChatRegistry {
             self.save();
         }
         chat_id
-    }
-
-    /// The chat an in-place update belongs to when the exact key misses: an
-    /// exact roster match (the first GUID sighting of a roster-keyed chat —
-    /// same members, now carrying the wire identity, so it migrates to its
-    /// `gid:` key), a pure add/remove membership variant (one roster strictly
-    /// contains the other), or — failing both — a group-name match (mixed
-    /// change). Closest lineage wins among candidates (highest stored version,
-    /// then lowest chat id). Version-agnostic — the caller gates *adoption* by
-    /// freshness. `None` -> mint a new id.
-    fn find_inplace_target(
-        &self,
-        canonical: &[String],
-        chat_name: Option<&str>,
-    ) -> Option<String> {
-        if canonical.is_empty() {
-            return None;
-        }
-        // Lineage rank: highest version wins, ties broken by lowest id.
-        let rank = |e: &ChatEntry| (e.group_version, std::cmp::Reverse(e.chat_id));
-        // Exact roster match (the first GUID sighting of a roster-keyed chat:
-        // same members, now carrying the wire identity, so it migrates to its
-        // `gid:` key instead of minting a duplicate) or a pure add/remove
-        // variant.
-        let mut best: Option<(String, (u64, std::cmp::Reverse<i64>))> = None;
-        for (k, e) in &self.entries {
-            let stored = canonical_participants(&e.participants);
-            if stored.is_empty()
-                || !(stored == canonical || is_membership_variant(&stored, canonical))
-            {
-                continue;
-            }
-            if best.as_ref().map_or(true, |(_, b)| rank(e) > *b) {
-                best = Some((k.clone(), rank(e)));
-            }
-        }
-        if best.is_some() {
-            return best.map(|(k, _)| k);
-        }
-        // Mixed change: the group name disambiguates (metadata, never the key).
-        if let Some(name) = chat_name {
-            let mut matches: Vec<((u64, std::cmp::Reverse<i64>), String)> = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.chat_name.as_deref() == Some(name))
-                .map(|(k, e)| (rank(e), k.clone()))
-                .collect();
-            matches.sort_by(|a, b| b.0.cmp(&a.0));
-            if let Some((_, k)) = matches.into_iter().next() {
-                return Some(k);
-            }
-        }
-        None
     }
 
     /// Persist the registry (no-op for in-memory registries). Best-effort: a
@@ -759,40 +733,56 @@ fn canonical_handle(h: &str) -> String {
 
 /// The registry key for a conversation — its stable identity.
 ///
-/// A group carrying Apple's group GUID is keyed by that GUID (`gid:<guid>`): the
-/// GUID *is* the conversation's identity (the very thing the iPhone keys its
-/// Messages database row by), so the key never moves as membership changes — the
-/// roster is metadata beneath it. A group without a GUID, and DMs, fall back to
-/// the canonical member set (`group:`/`dm:`), which does re-key on membership
-/// drift. DMs ignore the GUID because Apple reuses one across unrelated
-/// two-party chats, so it isn't a conversation identity there.
-fn conversation_key(participants: &[String], thread_guid: Option<&str>) -> String {
+/// A group carrying Apple's group GUID is keyed by that GUID (`gid:<guid>`):
+/// the GUID *is* the conversation's identity (the very thing the iPhone keys
+/// its Messages database row by), so the key never moves as membership
+/// changes — the roster is metadata beneath it. A group without a GUID falls
+/// back to its canonical member set (`group:<roster>`). A DM is keyed by the
+/// *other* party alone (`dm:<other>`): the bot's own handles (`self_handles`)
+/// are excluded, since the identity of a 1:1 is the person on the other end —
+/// not the pair. (Apple reuses one `gid` across unrelated 1:1 chats, so the
+/// GUID isn't a DM identity.)
+fn conversation_key(
+    participants: &[String],
+    thread_guid: Option<&str>,
+    self_handles: &[String],
+) -> String {
     let p = canonical_participants(participants);
     if p.len() > 2 {
+        // Group: Apple's stable GUID once known, else the canonical roster.
         match thread_guid {
             Some(g) => format!("gid:{g}"),
             None => format!("group:{}", p.join(",")),
         }
     } else {
-        format!("dm:{}", p.join(","))
+        // DM (two or fewer parties): keyed by the other party alone.
+        format!("dm:{}", dm_other_party(&p, self_handles))
     }
 }
 
-/// The roster-only key (no wire GUID): [`conversation_key`] with `None`. Used by
-/// the membership-variant ladder and by callers that key purely on the member
-/// set (a group whose GUID isn't known yet, or a DM).
-fn chat_key(participants: &[String]) -> String {
-    conversation_key(participants, None)
+/// The identity of a DM: the roster minus the bot's own handles. Normally that
+/// leaves the single other party; if the bot's handles aren't known yet (or the
+/// roster is degenerate) it falls back to the whole canonical roster.
+fn dm_other_party(canonical: &[String], self_handles: &[String]) -> String {
+    let others: Vec<&str> = canonical
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|h| !self_handles.iter().any(|me| handle_key(h) == handle_key(me)))
+        .collect();
+    if others.is_empty() {
+        canonical.join(",") // only the bot (degenerate) — key on the roster
+    } else {
+        others.join(",") // the other party (normally exactly one)
+    }
 }
 
-/// True when one roster strictly contains the other — a pure add or pure
-/// remove (the membership-variant shape a c=190 push carries). Equal sets are
-/// not a variant (that's the exact-key path).
-fn is_membership_variant(a: &[String], b: &[String]) -> bool {
-    let sa: HashSet<&str> = a.iter().map(|s| s.as_str()).collect();
-    let sb: HashSet<&str> = b.iter().map(|s| s.as_str()).collect();
-    (a.len() < b.len() && a.iter().all(|h| sb.contains(h.as_str())))
-        || (b.len() < a.len() && b.iter().all(|h| sa.contains(h.as_str())))
+/// Test convenience: the roster-only key ([`conversation_key`] with no wire
+/// GUID and no known self handles, so DMs key on the whole roster). Production
+/// code calls [`conversation_key`] directly — it knows the bot's handles, so a
+/// DM keys on the other party.
+#[cfg(test)]
+fn chat_key(participants: &[String]) -> String {
+    conversation_key(participants, None, &[])
 }
 
 // ------------------------------------------------------------------ TTY input
@@ -1852,12 +1842,17 @@ impl ImessageTransport {
         })?;
         let my_handle = my_handle.unwrap_or_default();
 
-        // Remember the bot's own handle so outbound messages have a `sender`.
+        // Remember the bot's own handle so outbound messages have a `sender`,
+        // and so DMs key on the *other* party (the bot's handles are excluded
+        // from the DM identity — see `conversation_key`).
         {
             let mut handles = self.my_handles.lock().unwrap();
             if !handles.contains(&my_handle) {
                 handles.push(my_handle);
             }
+            let snapshot = handles.clone();
+            drop(handles);
+            self.registry.lock().unwrap().set_self_handles(snapshot);
         }
 
         // --- 5. Store the client + start the inbound pump ------------------------
@@ -2971,7 +2966,7 @@ async fn to_inbound(
         };
 
     let is_group = participants.len() > 2;
-    let key = conversation_key(&participants, thread_guid.as_deref());
+    let key = conversation_key(&participants, thread_guid.as_deref(), my_handles);
     let chat_id = registry
         .lock()
         .ok()?
@@ -3764,99 +3759,51 @@ mod tests {
         );
     }
 
-    /// A pure add or pure remove (one roster strictly contains the other) is a
-    /// membership variant; equal or disjoint sets are not.
-    #[test]
-    fn membership_variant_detects_pure_add_remove() {
-        let base = vec!["a".to_string(), "b".to_string()];
-        let add = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let disjoint = vec!["x".to_string(), "y".to_string(), "z".to_string()];
-        assert!(is_membership_variant(&base, &add), "subset is a pure add");
-        assert!(is_membership_variant(&add, &base), "superset is a pure remove");
-        assert!(!is_membership_variant(&base, &base), "equal sets are not a variant");
-        assert!(
-            !is_membership_variant(&base, &disjoint),
-            "disjoint sets are not a variant"
-        );
-    }
-
     /// `resolve_inbound` is the deterministic identity rule for inbound pushes:
     /// the chat id is assigned once and never re-derived from the roster. A
-    /// roster that moves without a clean c=190 (the change rode a normal
-    /// message, or the c=190 was missed) still resolves to the *same* chat via
-    /// the membership-variant rule — no phantom duplicate.
+    /// guid-bearing group keeps that id as its roster rides along a normal
+    /// message (an add or remove with no clean c=190) — the roster and version
+    /// are metadata updated in place beneath the fixed `gid:` identity, so no
+    /// phantom duplicate ever appears.
     #[test]
     fn resolve_inbound_rides_along_membership_changes() {
         let mut reg = ChatRegistry::new();
-        // A group at version 109.
+        let guid = "GUID-RIDE".to_string();
+        // A guid-bearing group at version 109.
         let v109 = vec![
             "mailto:owner@x.com".to_string(),
             "mailto:bort@x.com".to_string(),
             "tel:+15550001111".to_string(),
         ];
-        let gid = reg.resolve_inbound(v109.clone(), Some("W.G.T.L. II".into()), 109, None);
+        let gid = reg.resolve_inbound(v109.clone(), Some("W.G.T.L. II".into()), 109, Some(guid.clone()));
         assert_eq!(reg.entries.len(), 1);
 
         // Rides along a normal message (no c=190): someone is ADDED, version
-        // bumps to 110. Pure add (subset) -> same chat, roster + version in place.
+        // bumps to 110. The `gid:` key is stable -> same chat, roster + version
+        // updated in place.
         let v110 = {
             let mut r = v109.clone();
             r.push("tel:+15550002222".to_string());
             r
         };
-        let id = reg.resolve_inbound(v110.clone(), Some("W.G.T.L. II".into()), 110, None);
+        let id = reg.resolve_inbound(v110.clone(), Some("W.G.T.L. II".into()), 110, Some(guid.clone()));
         assert_eq!(id, gid, "a rides-along add must keep the chat id");
         assert_eq!(reg.entries.len(), 1, "no phantom duplicate");
         let entry = reg.lookup(gid).unwrap();
-        assert_eq!(entry.participants, v110, "roster adopts the new members");
+        assert_eq!(entry.participants, v110, "roster adopts the new members in place");
         assert_eq!(entry.group_version, 110, "version adopts Apple's pv");
-        assert!(
-            reg.entries.contains_key(&chat_key(&v110)),
-            "re-keyed to the new roster"
-        );
-        assert!(
-            !reg.entries.contains_key(&chat_key(&v109)),
-            "stale key removed"
-        );
 
-        // Rides along a REMOVAL (superset), version 111: same chat, id holds.
+        // Rides along a REMOVAL, version 111: same chat, id holds.
         let v111 = vec![
             "mailto:owner@x.com".to_string(),
             "mailto:bort@x.com".to_string(),
             "tel:+15550002222".to_string(),
         ]; // dropped 1111
-        let id = reg.resolve_inbound(v111.clone(), Some("W.G.T.L. II".into()), 111, None);
+        let id = reg.resolve_inbound(v111.clone(), Some("W.G.T.L. II".into()), 111, Some(guid.clone()));
         assert_eq!(id, gid, "a rides-along removal must keep the chat id");
         assert_eq!(reg.entries.len(), 1);
         assert_eq!(reg.lookup(gid).unwrap().participants, v111);
         assert_eq!(reg.lookup(gid).unwrap().group_version, 111);
-    }
-
-    /// A mixed change (some added AND some removed — neither roster contains the
-    /// other) can't match the variant rule; the group name (metadata, never the
-    /// key) disambiguates it to the same chat.
-    #[test]
-    fn resolve_inbound_name_tiebreak_for_mixed_change() {
-        let mut reg = ChatRegistry::new();
-        let roster = vec![
-            "mailto:a@x.com".to_string(),
-            "mailto:b@x.com".to_string(),
-            "mailto:c@x.com".to_string(),
-        ];
-        let gid = reg.resolve_inbound(roster.clone(), Some("Team".into()), 5, None);
-        // a is out, d+e are in: disjoint enough that no roster contains the
-        // other, so only the name ties it back to the same conversation.
-        let mixed = vec![
-            "mailto:b@x.com".to_string(),
-            "mailto:c@x.com".to_string(),
-            "mailto:d@x.com".to_string(),
-            "mailto:e@x.com".to_string(),
-        ];
-        let id = reg.resolve_inbound(mixed.clone(), Some("Team".into()), 6, None);
-        assert_eq!(id, gid, "a mixed change resolves by name, keeping the id");
-        assert_eq!(reg.entries.len(), 1);
-        assert_eq!(reg.lookup(gid).unwrap().participants, mixed);
-        assert_eq!(reg.lookup(gid).unwrap().group_version, 6);
     }
 
     /// A stale redelivery (older version, older roster) still routes to the
@@ -3864,15 +3811,21 @@ mod tests {
     #[test]
     fn resolve_inbound_ignores_stale_version() {
         let mut reg = ChatRegistry::new();
+        let guid = "GUID-STALE".to_string();
         let fresh = vec![
             "mailto:a@x.com".to_string(),
             "mailto:b@x.com".to_string(),
             "mailto:c@x.com".to_string(),
         ];
-        let gid = reg.resolve_inbound(fresh.clone(), Some("Team".into()), 112, None);
-        // A stale push (version 109, a 2-person subset) routes to the chat…
-        let stale = vec!["mailto:a@x.com".to_string(), "mailto:b@x.com".to_string()];
-        let id = reg.resolve_inbound(stale, Some("Team".into()), 109, None);
+        let gid = reg.resolve_inbound(fresh.clone(), Some("Team".into()), 112, Some(guid.clone()));
+        // A stale redelivery of the SAME conversation (same guid -> same
+        // identity key): an older roster, an older version…
+        let stale = vec![
+            "mailto:a@x.com".to_string(),
+            "mailto:b@x.com".to_string(),
+            "tel:+15550009999".to_string(),
+        ];
+        let id = reg.resolve_inbound(stale, Some("Team".into()), 109, Some(guid));
         assert_eq!(id, gid, "a stale push still routes to the chat");
         // …but the fresher state is kept (no rollback).
         let entry = reg.lookup(gid).unwrap();
@@ -4019,6 +3972,42 @@ mod tests {
             Some("Team Renamed"),
             "name adopts the push"
         );
+    }
+
+    /// A DM's identity is the *other* party, not the pair: the bot's own handles
+    /// are excluded from the key, so the chat is `dm:<other>` and stays stable
+    /// no matter how the roster is spelled. (Apple reuses one `gid` across
+    /// unrelated 1:1 chats, so the DM key ignores the wire GUID.)
+    #[test]
+    fn dm_keyed_on_the_other_party() {
+        let mut reg = ChatRegistry::new();
+        reg.set_self_handles(vec!["mailto:bort@johnpoole.us".to_string()]);
+        // A DM: the bot plus one other party.
+        let roster = vec!["mailto:bort@johnpoole.us".to_string(), "dave@x.com".to_string()];
+        let gid = reg.resolve_inbound(roster, Some("Dave".into()), 0, None);
+        assert_eq!(reg.entries.len(), 1);
+        // Keyed on the other party alone — the bot's handle is excluded.
+        assert!(
+            reg.entries.contains_key("dm:mailto:dave@x.com"),
+            "a DM is keyed on the other party, not the bot-inclusive pair"
+        );
+        let entry = reg.lookup(gid).unwrap();
+        assert_eq!(
+            entry.participants.len(),
+            2,
+            "the roster is still metadata (bot + other party)"
+        );
+
+        // The same DM with the bot's handle spelled differently still keys on
+        // the other party — format drift must not move the key or split it.
+        let gid2 = reg.resolve_inbound(
+            vec!["bort@johnpoole.us".to_string(), "dave@x.com".to_string()],
+            Some("Dave".into()),
+            0,
+            None,
+        );
+        assert_eq!(gid2, gid, "format drift must not split the DM");
+        assert_eq!(reg.entries.len(), 1, "no phantom duplicate DM");
     }
 
     /// A registry written by an older key scheme upgrades cleanly on load:
