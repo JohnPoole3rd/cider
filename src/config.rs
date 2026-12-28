@@ -171,11 +171,11 @@ impl Default for EngagementConfig {
     }
 }
 
-/// The chat's recent-message history: recorded always (edit/unsend events
-/// resolve their chat from it), and — when `context` is on — attached to each
-/// webhook POST (oldest first, each entry with its guid) so the agent knows
-/// what was said before and can react to / quote-reply to specific past
-/// messages instead of only the one that triggered it.
+/// The chat's history: recorded in full (retention is unbounded — edit/unsend
+/// events resolve their chat from it), and — when `context` is on — a bounded
+/// slice attached to each webhook POST (oldest first, each entry with its guid)
+/// so the agent knows what was said before and can react to / quote-reply to
+/// specific past messages instead of only the one that triggered it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoryConfig {
@@ -183,9 +183,11 @@ pub struct HistoryConfig {
     /// — off means the agent only ever sees the triggering message; the
     /// history is still recorded for edit/unsend resolution either way).
     pub context: bool,
-    /// How far back to look, in seconds (e.g. 86400 = the past day).
+    /// How far back the context window reaches, in seconds (e.g. 86400 = the
+    /// past day). Bounds the slice attached to a call; retention is unbounded.
     pub lookback_s: u64,
-    /// Cap on how many recent messages are kept; the newest are kept.
+    /// Cap on the context window's message count (newest kept). Bounds the
+    /// slice attached to a call; retention is unbounded.
     pub max_messages: usize,
 }
 

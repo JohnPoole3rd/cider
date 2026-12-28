@@ -319,7 +319,7 @@ impl ChatRegistry {
         }
         // Key miss: same conversation with drifted membership (someone joined
         // or left)? Merge into the closest existing chat rather than splitting
-        // it into a second entry.
+        // it into a second entry. Fallback — Apple's c=190 push is primary.
         if let Some((old_key, chat_id)) = self.best_merge_candidate(&participants) {
             let mut entry = self.entries.remove(&old_key).expect("candidate was just found");
             entry.participants = participants;
@@ -2065,20 +2065,14 @@ impl ImessageTransport {
     /// Record one of the bot's own actions (a send, edit, unsend, or
     /// reaction) in a chat's shared history, so the agent's context window
     /// shows what the bot did — even when Apple never echoes the send back
-    /// as a push. Same aging/cap rules as the pump's inbound recording.
+    /// as a push. Retention is unbounded, like the pump's inbound recording;
+    /// the bounded context window is sliced at attach time.
     fn record_bot_history(&self, chat_id: i64, entry: HistoryMessage) {
-        let now = now_ms();
         let mut history = self.history.lock().unwrap();
         let entries = history.entry(chat_id).or_default();
         entries.push_back(entry);
-        trim_history(
-            entries,
-            now,
-            self.cfg.history.lookback_s,
-            self.cfg.history.max_messages,
-        );
-        // Persist the window (best-effort) so the bot's own actions survive
-        // the next restart too.
+        // Persist (best-effort) so the bot's own actions survive the next
+        // restart too.
         save_history(&self.cfg.device.state_dir.join("history.json"), &history);
     }
 }
@@ -2259,10 +2253,7 @@ fn receipt_envelope_id(msg_guid: &str) -> String {
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string().to_uppercase())
 }
 
-/// Record `m` in the per-chat history and return the context window to attach
-/// to it: entries within `lookback_s` of `now_ms`, newest `max` kept, oldest
-/// first. A redelivered guid (APNs can repeat a push) is not recorded twice.
-/// Load the persisted context window from disk. A missing file (first run) or
+/// Load the persisted chat history from disk. A missing file (first run) or
 /// an unreadable one starts fresh — history is best-effort context, not
 /// contract data like the chat ids.
 fn load_history(path: &Path) -> HashMap<i64, VecDeque<HistoryMessage>> {
@@ -2282,7 +2273,7 @@ fn load_history(path: &Path) -> HashMap<i64, VecDeque<HistoryMessage>> {
     }
 }
 
-/// Persist the context window (best-effort: a failed write only costs
+/// Persist the chat history (best-effort: a failed write only costs
 /// cross-restart memory, never the conversation itself). Called after every
 /// recorded message, same as the chat registry.
 fn save_history(path: &Path, history: &HashMap<i64, VecDeque<HistoryMessage>>) {
@@ -2296,6 +2287,10 @@ fn save_history(path: &Path, history: &HashMap<i64, VecDeque<HistoryMessage>>) {
     }
 }
 
+/// Record `m` in the per-chat history. Retention is unbounded — every message
+/// is kept — while the context window returned to attach to a call is a
+/// bounded slice (see [`context_window`]). A redelivered guid (APNs can repeat
+/// a push) is not recorded twice.
 fn push_history(
     history: &mut HashMap<i64, VecDeque<HistoryMessage>>,
     m: &InboundMessage,
@@ -2314,7 +2309,7 @@ fn push_history(
             Some(g) => (g.clone(), true),
             None => {
                 // No guid and no event: nothing to key a history entry on.
-                return attach_history(entries, now_ms, lookback_s, max);
+                return context_window(entries, now_ms, lookback_s, max);
             }
         },
     };
@@ -2340,31 +2335,35 @@ fn push_history(
             event: m.event.clone(),
         });
     }
-    attach_history(entries, now_ms, lookback_s, max)
+    context_window(entries, now_ms, lookback_s, max)
 }
 
-/// Age out and cap a chat's history entries, returning the context window
-/// (oldest first) to attach to the triggering message.
-fn attach_history(
-    entries: &mut VecDeque<HistoryMessage>,
+/// The context window to attach to a call: entries within `lookback_s` of
+/// `now_ms`, newest `max` kept, oldest first. Read-only — retention keeps
+/// everything, this is just the bounded slice the agent sees.
+fn context_window(
+    entries: &VecDeque<HistoryMessage>,
     now_ms: u64,
     lookback_s: u64,
     max: usize,
 ) -> Vec<HistoryMessage> {
-    trim_history(entries, now_ms, lookback_s, max);
-    entries.iter().cloned().collect()
-}
-
-/// Age out anything older than the lookback window (entries with no
-/// timestamp can't be aged — they stay), then cap the count.
-fn trim_history(entries: &mut VecDeque<HistoryMessage>, now_ms: u64, lookback_s: u64, max: usize) {
-    if lookback_s > 0 {
-        let cutoff = now_ms.saturating_sub(lookback_s.saturating_mul(1000));
-        entries.retain(|e| e.timestamp.map_or(true, |t| t >= cutoff));
-    }
-    while entries.len() > max.max(1) {
-        entries.pop_front();
-    }
+    let cutoff = if lookback_s > 0 {
+        Some(now_ms.saturating_sub(lookback_s.saturating_mul(1000)))
+    } else {
+        None
+    };
+    // Within the lookback window (a missing timestamp can't be aged, so it
+    // always qualifies); keep the newest `max`, oldest first.
+    let kept: Vec<HistoryMessage> = entries
+        .iter()
+        .filter(|e| match cutoff {
+            Some(c) => e.timestamp.map_or(true, |t| t >= c),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let start = kept.len().saturating_sub(max.max(1));
+    kept[start..].to_vec()
 }
 
 /// Milliseconds since the Unix epoch (0 on clock failure).
