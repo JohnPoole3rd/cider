@@ -561,9 +561,12 @@ impl ChatRegistry {
     ///
     /// Decision (strict rules, no scoring):
     /// 1. Exact identity-key hit -> refresh the entry's metadata in place.
-    /// 2. First GUID sighting: a roster-keyed group with the same members is the
-    ///    same conversation — migrate it onto its `gid:` key, keeping the id
-    ///    (exact roster match only; no variant/name guessing).
+    /// 2. Exact roster match: the push's members exactly match an existing
+    ///    conversation — same chat, no mint. The entry's identity key wins:
+    ///    a roster-keyed entry migrates onto its `gid:` key on the first GUID
+    ///    sighting; a guid-less push (e.g. an edit/unsend event carrying no
+    ///    conversation object) refreshes a gid-keyed entry in place. Exact
+    ///    roster match only; no variant/name guessing.
     /// 3. No match -> a genuinely new conversation: mint an id.
     ///
     /// Roster/name freshness is monotonic: a *stale* versioned push (an older
@@ -593,40 +596,53 @@ impl ChatRegistry {
                 group_version,
             );
         }
-        // 2. First GUID sighting of a group: a roster-keyed group with the same
-        //    members is the same conversation — migrate it onto its `gid:` key,
-        //    keeping the id, rather than minting a duplicate. (Exact roster match
-        //    only; no variant/name guessing.)
-        if thread_guid.is_some() {
-            let canonical = canonical_participants(&participants);
-            if canonical.len() > 2 {
-                let old_key = self
-                    .entries
-                    .iter()
-                    .find(|(_, e)| {
-                        e.thread_guid.is_none()
-                            && canonical_participants(&e.participants) == canonical
-                    })
-                    .map(|(k, _)| k.clone());
-                if let Some(old_key) = old_key {
-                    let mut entry = self.entries.remove(&old_key).expect("key just matched");
-                    let chat_id = entry.chat_id;
-                    // Back-fill the wire identity, then refresh the metadata
-                    // under the monotonic-freshness rule.
+        // 2. Exact roster match: the push's members exactly match an existing
+        //    conversation — same chat, no mint. The entry's identity key wins
+        //    over the key this push would compute:
+        //    - push has a guid, entry is roster-keyed -> migrate the entry onto
+        //      its `gid:` key, keeping the id (the first GUID sighting);
+        //    - push has no guid (e.g. an edit/unsend event carrying no
+        //      conversation object), entry is gid-keyed -> refresh the entry
+        //      in place under its `gid:` key (no re-key, no mint).
+        //    Exact roster match only; no variant/name guessing. Ties among
+        //    equal rosters: lowest chat id — the established conversation.
+        let canonical = canonical_participants(&participants);
+        if canonical.len() > 2 {
+            let old_key = self
+                .entries
+                .iter()
+                .filter(|(_, e)| canonical_participants(&e.participants) == canonical)
+                .min_by_key(|(_, e)| e.chat_id)
+                .map(|(k, _)| k.clone());
+            if let Some(old_key) = old_key {
+                let mut entry = self.entries.remove(&old_key).expect("key just matched");
+                let chat_id = entry.chat_id;
+                // The entry's identity key wins: a first GUID sighting
+                // (roster-keyed entry + guid-bearing push) migrates the entry
+                // onto its `gid:` key; a guid-less push (or an entry that
+                // already carries a guid) keeps the entry where it is — no
+                // re-key, no mint.
+                let migrate = thread_guid.is_some() && entry.thread_guid.is_none();
+                if migrate {
                     entry.thread_guid = thread_guid;
-                    if chat_name.is_some() {
-                        entry.chat_name = chat_name;
-                    }
-                    if group_version >= entry.group_version {
-                        entry.participants = participants;
-                        if group_version > entry.group_version {
-                            entry.group_version = group_version;
-                        }
-                    }
-                    self.entries.insert(key, entry);
-                    self.save();
-                    return chat_id;
                 }
+                // Refresh the metadata under the monotonic-freshness rule
+                // (same rule as `identify_with_version`: a version-less push
+                // is always fresh enough; a stale `pv` keeps the stored
+                // roster).
+                if chat_name.is_some() {
+                    entry.chat_name = chat_name;
+                }
+                if group_version == 0 || group_version >= entry.group_version {
+                    entry.participants = participants;
+                    if group_version > entry.group_version {
+                        entry.group_version = group_version;
+                    }
+                }
+                let new_key = if migrate { key } else { old_key };
+                self.entries.insert(new_key, entry);
+                self.save();
+                return chat_id;
             }
         }
         // 3. No match: a genuinely new conversation — mint an id.
@@ -3922,6 +3938,47 @@ mod tests {
             entry.thread_guid.as_deref(),
             Some(guid.as_str()),
             "the GUID is back-filled"
+        );
+    }
+
+    /// A guid-less group push — e.g. an edit/unsend event that carries no
+    /// conversation object (only the target message's guid) — still matches the
+    /// conversation it belongs to: the exact-roster match refreshes the
+    /// gid-keyed entry in place instead of minting a duplicate.
+    #[test]
+    fn resolve_inbound_guidless_event_matches_gid_keyed_group() {
+        let mut reg = ChatRegistry::new();
+        let guid = "GUID-EVENT".to_string();
+        let roster = vec![
+            "mailto:a@x.com".to_string(),
+            "mailto:b@x.com".to_string(),
+            "mailto:c@x.com".to_string(),
+        ];
+        // The group is established by a regular push carrying its guid.
+        let gid = reg.resolve_inbound(roster.clone(), Some("Team".into()), 112, Some(guid.clone()));
+        assert_eq!(reg.entries.len(), 1);
+
+        // A guid-less, version-less event push (the edit/unsend shape): same
+        // members — it must refresh the existing entry, not mint a duplicate.
+        let id = reg.resolve_inbound(roster.clone(), Some("Team".into()), 0, None);
+        assert_eq!(
+            id, gid,
+            "a guid-less event push belongs to the same chat"
+        );
+        assert_eq!(reg.entries.len(), 1, "no phantom duplicate");
+        assert!(
+            reg.entries.contains_key(&format!("gid:{guid}")),
+            "the entry stays under its `gid:` key"
+        );
+        let entry = reg.lookup(gid).unwrap();
+        assert_eq!(
+            entry.group_version, 112,
+            "the version-less push does not roll the counter back"
+        );
+        assert_eq!(
+            entry.thread_guid.as_deref(),
+            Some(guid.as_str()),
+            "the wire identity is kept"
         );
     }
 
